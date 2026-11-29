@@ -74,6 +74,12 @@ Result<void> AlgebraRuleRegistry::registerVerifiedRule(
     }
   }
 
+  for (auto& existing : rules_) {
+    if (existing.name == name) {
+      existing.rewrite = std::move(rewrite);
+      return {};
+    }
+  }
   rules_.push_back(RegisteredAlgebraRule{std::move(name), std::move(rewrite)});
   return {};
 }

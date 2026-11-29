@@ -64,14 +64,14 @@ class RecoverTailCall final : public pass::FunctionPass {
 
   Result<bool> run(pass::Context& context) override {
     il::Function& function = context.function();
-    argRoots_.clear();
+    std::set<il::RegId> argRoots;
     for (unsigned index = 0; index < 8; ++index) {
       const il::RegId reg = function.registers().find(std::format("x{}", index));
       if (reg.valid()) {
-        argRoots_.insert(function.registers().rootOf(reg));
+        argRoots.insert(function.registers().rootOf(reg));
       }
     }
-    if (argRoots_.empty()) {
+    if (argRoots.empty()) {
       // An architecture whose argument registers are not named this way says
       // nothing about what a caller passed, and the whole decision rests on
       // that. Nothing is claimed and nothing is rewritten.
@@ -98,13 +98,14 @@ class RecoverTailCall final : public pass::FunctionPass {
           !function.targets(terminator).empty()) {
         continue;
       }
-      changed |= recoverOne(context, blockId, terminatorId);
+      changed |= recoverOne(context, blockId, terminatorId, argRoots);
     }
     return changed;
   }
 
  private:
-  bool recoverOne(pass::Context& context, il::BlockId blockId, il::OpId terminatorId) {
+  static bool recoverOne(pass::Context& context, il::BlockId blockId, il::OpId terminatorId,
+                         const std::set<il::RegId>& argRoots) {
     il::Function& function = context.function();
     const auto operands = function.operands(function.op(terminatorId));
     if (operands.empty()) {
@@ -116,7 +117,7 @@ class RecoverTailCall final : public pass::FunctionPass {
     Origin origin;
     std::set<uint32_t> visited;
     // The target starts in address position: it is where control goes.
-    walk(context, function, target, 0, true, visited, origin);
+    walk(context, function, argRoots, target, 0, true, visited, origin);
     origin.writableGlobalSlot = isWritableGlobalSlotTarget(context, function, target);
 
     if (!classify(origin)) {
@@ -238,8 +239,9 @@ class RecoverTailCall final : public pass::FunctionPass {
   /// property survives Add, Sub, Or and casts; every other operator computes a
   /// number, and a constant under one of those is a scale, a mask or a stride
   /// whatever its value.
-  void walk(const pass::Context& context, const il::Function& function, il::ExprId id,
-            unsigned depth, bool addressing, std::set<uint32_t>& visited, Origin& out) const {
+  static void walk(const pass::Context& context, const il::Function& function,
+                   const std::set<il::RegId>& argRoots, il::ExprId id, unsigned depth,
+                   bool addressing, std::set<uint32_t>& visited, Origin& out) {
     // Keyed on the expression and the position it was reached in: the same
     // interned constant can be a base in one parent and a stride in another.
     const uint32_t key = (id.index() << 1) | static_cast<uint32_t>(addressing);
@@ -249,7 +251,7 @@ class RecoverTailCall final : public pass::FunctionPass {
     const il::Expr expr = function.expr(id);  // by value: interning may dangle
     switch (expr.op) {
       case il::ExprOp::EntryReg:
-        if (addressing && argRoots_.contains(il::RegId{static_cast<uint32_t>(expr.immediate)})) {
+        if (addressing && argRoots.contains(il::RegId{static_cast<uint32_t>(expr.immediate)})) {
           out.callerValue = true;
         }
         return;
@@ -284,7 +286,7 @@ class RecoverTailCall final : public pass::FunctionPass {
             return;
           }
         }
-        walk(context, function, address[0], depth + 1, true, visited, out);
+        walk(context, function, argRoots, address[0], depth + 1, true, visited, out);
         return;
       }
       case il::ExprOp::Select:
@@ -294,16 +296,16 @@ class RecoverTailCall final : public pass::FunctionPass {
         // counting a parameter there as "the caller supplied the destination" is
         // what would call `fn = cond ? f : g; return fn(a, b)` a tail call
         // through a caller's pointer when both arms are addresses right here.
-        walk(context, function, expr.operands[0], depth + 1, false, visited, out);
-        walk(context, function, expr.operands[1], depth + 1, addressing, visited, out);
-        walk(context, function, expr.operands[2], depth + 1, addressing, visited, out);
+        walk(context, function, argRoots, expr.operands[0], depth + 1, false, visited, out);
+        walk(context, function, argRoots, expr.operands[1], depth + 1, addressing, visited, out);
+        walk(context, function, argRoots, expr.operands[2], depth + 1, addressing, visited, out);
         return;
       default:
         break;
     }
     const bool inherit = addressing && addressForming(expr.op);
     for (unsigned index = 0; index < expr.operandCount; ++index) {
-      walk(context, function, expr.operands[index], depth + 1, inherit, visited, out);
+      walk(context, function, argRoots, expr.operands[index], depth + 1, inherit, visited, out);
     }
   }
 
@@ -348,8 +350,6 @@ class RecoverTailCall final : public pass::FunctionPass {
     std::byte probe{};
     return (*image)(value, std::span<std::byte>{&probe, 1}).hasValue();
   }
-
-  std::set<il::RegId> argRoots_;
 };
 
 }  // namespace

@@ -11,11 +11,14 @@
 // resolve-indirect exists to consume.
 #include <catch2/catch_test_macros.hpp>
 
+#include <atomic>
 #include <cstdint>
 #include <map>
 #include <memory>
 #include <span>
 #include <string>
+#include <thread>
+#include <vector>
 
 #include "xdec/il/printer.h"
 #include "xdec/il/verify.h"
@@ -369,4 +372,52 @@ TEST_CASE("a branch through a writable global pointer slot is a tail call",
   const Ran ran = run(space, Maturity::Ssa, /*boundSlot=*/false, /*withImmutableTest=*/true);
   const TailCall tail = expectTailCall(ran);
   CHECK(tail.note.starts_with("tail call through a writable global pointer"));
+}
+
+// Built-in passes must carry no per-run mutable instance state so even a
+// shared pass::Registry stays data-race free under concurrent worker threads.
+TEST_CASE("builtin pipeline is thread-safe when shared across concurrent workers",
+          "[passes][tailcall][concurrency]") {
+  Space tailSpace;
+  tailSpace.word(0x1000, movReg(1, 2));
+  tailSpace.word(0x1004, br(0));
+
+  Space indirectSpace;
+  indirectSpace.word(0x1000, movImm(9, Space::kSlot));
+  indirectSpace.word(0x1004, ldr(8, 9));
+  indirectSpace.word(0x1008, br(8));
+  indirectSpace.slot(Space::kSlot, Space::kCode);
+
+  xdec::pass::Registry sharedRegistry;
+  xdec::passes::registerBuiltinPasses(sharedRegistry);
+
+  constexpr unsigned kThreads = 8;
+  constexpr unsigned kIterations = 40;
+  std::atomic<unsigned> failures{0};
+  std::vector<std::thread> pool;
+  pool.reserve(kThreads);
+  for (unsigned t = 0; t < kThreads; ++t) {
+    pool.emplace_back([&, t] {
+      for (unsigned iter = 0; iter < kIterations; ++iter) {
+        const Space& space = ((t + iter) % 2 == 0) ? tailSpace : indirectSpace;
+        auto lifted = xdec::spec::liftFunction(engine(), space.reader(), Space::kCode);
+        if (!lifted) {
+          failures.fetch_add(1, std::memory_order_relaxed);
+          continue;
+        }
+        xdec::pass::Manager manager;
+        manager.setImage(space.reader());
+        manager.setMemoryFacts(Space::facts(false, true));
+        manager.setSealUnresolvedBranches(true);
+        auto res = manager.runTo(*lifted->function, sharedRegistry, Maturity::Vars);
+        if (!res) {
+          failures.fetch_add(1, std::memory_order_relaxed);
+        }
+      }
+    });
+  }
+  for (auto& th : pool) {
+    th.join();
+  }
+  CHECK(failures.load() == 0);
 }

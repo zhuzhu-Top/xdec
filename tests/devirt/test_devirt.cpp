@@ -265,4 +265,27 @@ TEST_CASE("AlgebraRuleRegistry validates custom MBA rules against concrete oracl
   INFO(goodErr);
   REQUIRE(good.hasValue());
   CHECK(reg.size() == 1);
+
+  // Re-registering the same rule name (e.g. per-worker plugin init) replaces
+  // in place instead of accumulating duplicates.
+  auto goodAgain = reg.registerVerifiedRule(
+      "and_plus_or_to_add", 2, 64,
+      [](il::Function& f, const std::vector<ExprId>& vars) {
+        return f.binary(ExprOp::Add, f.binary(ExprOp::And, vars[0], vars[1]),
+                        f.binary(ExprOp::Or, vars[0], vars[1]));
+      },
+      [](il::Function& f, ExprId id) {
+        const il::Expr& e = f.expr(id);
+        if (e.op == ExprOp::Add) {
+          const il::Expr& l = f.expr(e.operands[0]);
+          const il::Expr& r = f.expr(e.operands[1]);
+          if (l.op == ExprOp::And && r.op == ExprOp::Or &&
+              l.operands[0] == r.operands[0] && l.operands[1] == r.operands[1]) {
+            return f.binary(ExprOp::Add, l.operands[0], l.operands[1]);
+          }
+        }
+        return id;
+      });
+  REQUIRE(goodAgain.hasValue());
+  CHECK(reg.size() == 1);
 }

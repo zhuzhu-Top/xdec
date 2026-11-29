@@ -63,7 +63,6 @@ class ResolveIndirect final : public pass::FunctionPass {
     }
 
     il::Function& function = context.function();
-    image_ = image;
     analysis::ImageEval eval(function, *image, context.entryRegFacts());
     // One tree for the whole pass, matching the edges as they stand now: this
     // pass does not rebuild them until it is done, so the snapshot stays
@@ -98,7 +97,7 @@ class ResolveIndirect final : public pass::FunctionPass {
       XDEC_SPAN(branchSpan, "resolve", "branch", "va", obs::hex(terminator.va));
       resolveAttempts().add();
       const bool resolved =
-          resolveOne(context, eval, dominators, pathExplorer, blockId, terminatorId);
+          resolveOne(context, *image, eval, dominators, pathExplorer, blockId, terminatorId);
       branchSpan.set("resolved", resolved);
       if (resolved) {
         resolveResolved().add();
@@ -232,9 +231,10 @@ class ResolveIndirect final : public pass::FunctionPass {
   /// Collect candidates from both paths, then resolve all-or-nothing: every
   /// candidate must land on an existing block, or the branch keeps its
   /// unresolved state and every missing address is reported for the driver.
-  bool resolveOne(pass::Context& context, analysis::ImageEval& eval,
-                  const analysis::Dominators& dominators, analysis::PathExplorer& pathExplorer,
-                  il::BlockId blockId, il::OpId terminatorId) {
+  static bool resolveOne(pass::Context& context, const ByteReader& image,
+                         analysis::ImageEval& eval, const analysis::Dominators& dominators,
+                         analysis::PathExplorer& pathExplorer, il::BlockId blockId,
+                         il::OpId terminatorId) {
     il::Function& function = context.function();
     const auto operands = function.operands(function.op(terminatorId));
     if (operands.empty()) {
@@ -273,13 +273,13 @@ class ResolveIndirect final : public pass::FunctionPass {
 
     std::vector<uint64_t> candidates = [&] {
       XDEC_SPAN(span, "resolve", "table");
-      return tableCandidates(context, eval, dominators, blockId, operands[0]);
+      return tableCandidates(context, image, eval, dominators, blockId, operands[0]);
     }();
     std::erase_if(candidates, skipsOwnTableRead);
     const std::size_t fromTable = candidates.size();
     if (candidates.empty()) {
       XDEC_SPAN(span, "resolve", "value-set");
-      candidates = valueSetCandidates(eval, operands[0]);
+      candidates = valueSetCandidates(image, eval, operands[0]);
       std::erase_if(candidates, skipsOwnTableRead);
     }
     if (candidates.empty()) {
@@ -352,8 +352,9 @@ class ResolveIndirect final : public pass::FunctionPass {
 
   /// Path one: the bounded value set, for selects over a handful of tables
   /// and single global pointers.
-  std::vector<uint64_t> valueSetCandidates(analysis::ImageEval& eval,
-                                           il::ExprId target) {
+  static std::vector<uint64_t> valueSetCandidates(const ByteReader& image,
+                                                  analysis::ImageEval& eval,
+                                                  il::ExprId target) {
     const analysis::ValueSet set = eval.eval(target);
     if (set.isTop() || set.values().empty()) {
       return {};
@@ -366,7 +367,7 @@ class ResolveIndirect final : public pass::FunctionPass {
       if (va == 0) {
         continue;
       }
-      if (readable(va)) {
+      if (readable(image, va)) {
         out.push_back(va);
         continue;
       }
@@ -374,7 +375,8 @@ class ResolveIndirect final : public pass::FunctionPass {
       // a value this evaluator read straight out of image bytes may be a
       // shared-cache table entry that the table matcher itself did not
       // recognise as a table.
-      if (const uint64_t decoded = kCachePointer.decode(va); decoded != va && readable(decoded)) {
+      if (const uint64_t decoded = kCachePointer.decode(va);
+          decoded != va && readable(image, decoded)) {
         out.push_back(decoded);
       }
     }
@@ -389,7 +391,8 @@ class ResolveIndirect final : public pass::FunctionPass {
   /// read back on another. Explored once per pass, not per branch (see
   /// run()'s single PathExplorer instance); this only pays the walk's cost on
   /// the first branch that actually needs it.
-  std::vector<uint64_t> pathEvalCandidates(analysis::PathExplorer& explorer, uint64_t branchVa) {
+  static std::vector<uint64_t> pathEvalCandidates(analysis::PathExplorer& explorer,
+                                                  uint64_t branchVa) {
     explorer.explore();
     if (const std::vector<uint64_t>* found = explorer.targetsFor(branchVa)) {
       return *found;
@@ -438,9 +441,10 @@ class ResolveIndirect final : public pass::FunctionPass {
   /// There is no third path that scans until bytes stop looking like targets --
   /// that guesswork claimed hundreds of spurious edges (absd @0x100023688) and
   /// tripped discovery caps without ever matching the branch's real arity.
-  std::vector<uint64_t> tableCandidates(pass::Context& context, analysis::ImageEval& eval,
-                                        const analysis::Dominators& dominators,
-                                        il::BlockId blockId, il::ExprId target) {
+  static std::vector<uint64_t> tableCandidates(pass::Context& context, const ByteReader& image,
+                                               analysis::ImageEval& eval,
+                                               const analysis::Dominators& dominators,
+                                               il::BlockId blockId, il::ExprId target) {
     const il::Function& function = context.function();
     const auto table = [&] {
       XDEC_SPAN(span, "resolve", "match-table");
@@ -466,7 +470,6 @@ class ResolveIndirect final : public pass::FunctionPass {
       XDEC_SPAN(span, "resolve", "index-bound");
       return analysis::boundOnIndex(function, dominators, blockId, table->index);
     }();
-    const ByteReader& image = *context.image();
 
     // The precise paths: enumerate the entries the index can actually select,
     // rather than every entry a length admits. A value the structural bound
@@ -512,9 +515,10 @@ class ResolveIndirect final : public pass::FunctionPass {
         // 64 MiB; the tag starts above bit 34, comfortably clear of any
         // carry). Only kept when the decoded address itself checks out; a
         // table that was genuinely misread stays misread.
-        if (va != kNoTarget && !isCode(context, va)) {
+        if (va != kNoTarget && !isCode(context, image, va)) {
           static constexpr binary::CachePointerDecoder kCachePointer;
-          if (const uint64_t decoded = kCachePointer.decode(va); decoded != va && isCode(context, decoded)) {
+          if (const uint64_t decoded = kCachePointer.decode(va);
+              decoded != va && isCode(context, image, decoded)) {
             XDEC_LOG_DEBUG(resolveLog(),
                            "table at {:#x}: entry {} ({:#x}) is not code, but its low bits "
                            "({:#x}) are -- treating it as a tagged shared-cache pointer "
@@ -523,7 +527,7 @@ class ResolveIndirect final : public pass::FunctionPass {
             va = decoded;
           }
         }
-        if (va == kNoTarget || !isCode(context, va)) {
+        if (va == kNoTarget || !isCode(context, image, va)) {
           if (tolerateDeadCombinations) {
             XDEC_LOG_DEBUG(resolveLog(),
                            "table at {:#x}: entry {} from {} is not code; treated as a "
@@ -640,9 +644,9 @@ class ResolveIndirect final : public pass::FunctionPass {
     return va;
   }
 
-  [[nodiscard]] bool readable(uint64_t va) const {
+  [[nodiscard]] static bool readable(const ByteReader& image, uint64_t va) {
     std::array<std::byte, 4> word{};
-    return (*image_)(va, word).hasValue();
+    return image(va, word).hasValue();
   }
 
   /// Whether `va` could be a branch target: the program executes it.
@@ -657,12 +661,11 @@ class ResolveIndirect final : public pass::FunctionPass {
   /// a caller that wires no facts would otherwise resolve nothing at all — the
   /// bound is then as weak as it was, which is a caller's choice and not a wrong
   /// answer.
-  [[nodiscard]] bool isCode(const pass::Context& context, uint64_t va) const {
+  [[nodiscard]] static bool isCode(const pass::Context& context, const ByteReader& image,
+                                   uint64_t va) {
     const MemoryFacts& facts = context.memoryFacts();
-    return facts.executable ? facts.isExecutable(va) : readable(va);
+    return facts.executable ? facts.isExecutable(va) : readable(image, va);
   }
-
-  const ByteReader* image_ = nullptr;
 
   /// Not a valid target under any reading: no instruction is at an odd address.
   static constexpr uint64_t kNoTarget = 1;

@@ -867,7 +867,7 @@ int commandDecompile(std::string_view path, std::span<const std::string_view> op
   std::atomic<std::size_t> failCount{0};
   std::mutex ioMutex;
 
-  const auto runBatchWorker = [&]() {
+  const auto runBatchWorker = [&](xdec::pass::Registry& workerRegistry) {
     for (;;) {
       const std::size_t idx = nextIndex.fetch_add(1, std::memory_order_relaxed);
       if (idx >= targetAddresses.size()) {
@@ -883,7 +883,8 @@ int commandDecompile(std::string_view path, std::span<const std::string_view> op
         failCount.fetch_add(1, std::memory_order_relaxed);
         continue;
       }
-      auto result = xdec::decompile::decompileToC(engine, reader, address, registry, toCOptions);
+      auto result =
+          xdec::decompile::decompileToC(engine, reader, address, workerRegistry, toCOptions);
       if (!result) {
         std::lock_guard<std::mutex> lock(ioMutex);
         printError("[{:#x}] {}", address, result.error().format());
@@ -906,8 +907,8 @@ int commandDecompile(std::string_view path, std::span<const std::string_view> op
             label.empty() ? std::format("sub_{:x}.c", address)
                           : std::format("0x{:x}_{}.c", address, sanitizeFilename(label));
         const std::filesystem::path fileOut = outDir / fname;
-        std::ofstream stream(fileOut, std::ios::binary | std::ios::trunc);
         std::lock_guard<std::mutex> lock(ioMutex);
+        std::ofstream stream(fileOut, std::ios::binary | std::ios::trunc);
         if (!stream) {
           printError("cannot write '{}'", fileOut.string());
           failCount.fetch_add(1, std::memory_order_relaxed);
@@ -923,12 +924,32 @@ int commandDecompile(std::string_view path, std::span<const std::string_view> op
   };
 
   if (workers == 1) {
-    runBatchWorker();
+    runBatchWorker(registry);
   } else {
+    // Each worker gets its own pass::Registry (built on the main thread before
+    // spawning threads) so neither built-in nor plugin-supplied Pass instances
+    // are shared across threads. `workerRegistries` outlives `pool` and is
+    // destroyed before `plugins`, keeping plugin vtables valid until teardown.
+    std::vector<xdec::pass::Registry> workerRegistries;
+    workerRegistries.reserve(workers);
+    workerRegistries.push_back(std::move(registry));
+    for (unsigned t = 1; t < workers; ++t) {
+      xdec::pass::Registry workerRegistry;
+      xdec::passes::registerBuiltinPasses(workerRegistry);
+      for (const std::string& pluginPath : pluginPaths) {
+        auto plugin = xdec::plugin::Plugin::load(pluginPath, workerRegistry);
+        if (!plugin) {
+          return reportError(plugin.error());
+        }
+        plugins.push_back(std::move(*plugin));
+      }
+      workerRegistries.push_back(std::move(workerRegistry));
+    }
+
     std::vector<std::thread> pool;
     pool.reserve(workers);
     for (unsigned t = 0; t < workers; ++t) {
-      pool.emplace_back(runBatchWorker);
+      pool.emplace_back([&, t] { runBatchWorker(workerRegistries[t]); });
     }
     for (auto& th : pool) {
       th.join();
