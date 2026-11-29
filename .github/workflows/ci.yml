@@ -10,7 +10,7 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: "Release tag (leave empty to update rolling 'latest' pre-release)"
+        description: "Release tag (leave empty to update rolling 'latest' release)"
         required: false
         type: string
 
@@ -324,8 +324,8 @@ jobs:
           else
             TAG="latest"
             ROLLING="true"
-            PRERELEASE="true"
-            MAKE_LATEST="false"
+            PRERELEASE="false"
+            MAKE_LATEST="true"
           fi
           echo "tag=${TAG}" >> "${GITHUB_OUTPUT}"
           echo "rolling=${ROLLING}" >> "${GITHUB_OUTPUT}"
@@ -365,14 +365,14 @@ jobs:
           All 5 platform test suites and Linux ARM64 ThreadSanitizer concurrency checks passed before publishing.
           EOF
 
-      - name: Publish Rolling Pre-Release
+      - name: Publish Rolling Release
         if: steps.ver.outputs.rolling == 'true'
         uses: softprops/action-gh-release@v2
         with:
           tag_name: latest
           name: "Rolling Build (latest)"
-          prerelease: true
-          make_latest: false
+          prerelease: false
+          make_latest: true
           body_path: release-body.md
           files: |
             release-assets/*
