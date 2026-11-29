@@ -1,44 +1,55 @@
-name: CI
+name: Build & Release
 
 on:
   push:
     branches: [master, main]
+    tags:
+      - "v*"
   pull_request:
     branches: [master, main]
   workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release tag (leave empty to update rolling 'latest' pre-release)"
+        required: false
+        type: string
+
+permissions:
+  contents: read
 
 concurrency:
-  group: ci-${{ github.workflow }}-${{ github.ref }}
-  cancel-in-progress: true
+  group: build-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ !startsWith(github.ref, 'refs/tags/') }}
 
 jobs:
   build-and-test:
-    name: ${{ matrix.name }}
+    name: ${{ matrix.target }}
     runs-on: ${{ matrix.os }}
     strategy:
       fail-fast: false
       matrix:
         include:
-          - name: linux-x86_64
-            os: ubuntu-24.04
+          - os: ubuntu-24.04
             target: linux-x86_64
             archive: tar.gz
             plugin_ext: so
             python_test: true
-          - name: macos-arm64
-            os: macos-15
+          - os: ubuntu-24.04-arm
+            target: linux-arm64
+            archive: tar.gz
+            plugin_ext: so
+            python_test: false
+          - os: macos-15
             target: macos-arm64
             archive: tar.gz
             plugin_ext: dylib
             python_test: false
-          - name: macos-x86_64
-            os: macos-15-intel
+          - os: macos-15-intel
             target: macos-x86_64
             archive: tar.gz
             plugin_ext: dylib
             python_test: false
-          - name: windows-x86_64
-            os: windows-latest
+          - os: windows-latest
             target: windows-x86_64
             archive: zip
             plugin_ext: dll
@@ -48,18 +59,40 @@ jobs:
       - name: Checkout
         uses: actions/checkout@v4
 
+      - name: Resolve Release Tag
+        id: ver
+        shell: bash
+        run: |
+          if [[ "${GITHUB_REF}" == refs/tags/* ]]; then
+            TAG="${GITHUB_REF#refs/tags/}"
+          elif [[ -n "${{ inputs.tag }}" ]]; then
+            TAG="${{ inputs.tag }}"
+          else
+            TAG="latest"
+          fi
+          echo "tag=${TAG}" >> "${GITHUB_OUTPUT}"
+
+      - name: Restore ccache
+        uses: actions/cache@v4
+        with:
+          path: .ccache
+          key: ccache-${{ matrix.target }}-${{ hashFiles('CMakeLists.txt', 'cmake/**', 'src/**/CMakeLists.txt') }}-${{ github.sha }}
+          restore-keys: |
+            ccache-${{ matrix.target }}-${{ hashFiles('CMakeLists.txt', 'cmake/**', 'src/**/CMakeLists.txt') }}-
+            ccache-${{ matrix.target }}-
+
       - name: Install Linux dependencies
         if: runner.os == 'Linux'
         run: |
           sudo apt-get update
-          sudo apt-get install -y ninja-build
+          sudo apt-get install -y ninja-build ccache
           if [ "${{ matrix.python_test }}" = "true" ]; then
             python3 -m pip install --break-system-packages pybind11 pytest
           fi
 
       - name: Install macOS dependencies
         if: runner.os == 'macOS'
-        run: brew install ninja
+        run: brew install ninja ccache
 
       - name: Setup MSYS2 UCRT64 (Windows)
         if: runner.os == 'Windows'
@@ -71,19 +104,29 @@ jobs:
             mingw-w64-ucrt-x86_64-gcc
             mingw-w64-ucrt-x86_64-cmake
             mingw-w64-ucrt-x86_64-ninja
+            mingw-w64-ucrt-x86_64-ccache
 
       - name: Configure and Build (Linux / macOS)
         if: runner.os != 'Windows'
         run: |
+          export CCACHE_DIR="${GITHUB_WORKSPACE}/.ccache"
+          export CCACHE_BASEDIR="${GITHUB_WORKSPACE}"
+          export CCACHE_MAXSIZE="512M"
+          export CCACHE_COMPRESS="1"
+          ccache --zero-stats
+
           PY_OPT="-DXDEC_BUILD_PYTHON=OFF"
           if [ "${{ matrix.python_test }}" = "true" ]; then
             PY_OPT="-DXDEC_BUILD_PYTHON=ON"
           fi
           cmake -B build -G Ninja \
-            -DCMAKE_BUILD_TYPE=RelWithDebInfo \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DCMAKE_C_COMPILER_LAUNCHER=ccache \
+            -DCMAKE_CXX_COMPILER_LAUNCHER=ccache \
             -DXDEC_BUILD_TESTS=ON \
             ${PY_OPT}
           cmake --build build --parallel
+          ccache --show-stats
 
       - name: Run Tests (Linux / macOS)
         if: runner.os != 'Windows'
@@ -97,7 +140,8 @@ jobs:
       - name: Package & Smoke-Test Portable Bundle (Linux / macOS)
         if: runner.os != 'Windows'
         run: |
-          STAGE="dist/xdec-${{ matrix.target }}"
+          PKG_NAME="xdec-${{ steps.ver.outputs.tag }}-${{ matrix.target }}"
+          STAGE="dist/${PKG_NAME}"
           mkdir -p "${STAGE}"
           cp build/bin/xdec "${STAGE}/"
           cp build/bin/objc_libcxx.${{ matrix.plugin_ext }} "${STAGE}/"
@@ -117,21 +161,32 @@ jobs:
           )
           rm -rf "${TMP_RUN}"
 
-          tar -C dist -czf "dist/xdec-${{ matrix.target }}.tar.gz" "xdec-${{ matrix.target }}"
+          tar -C dist -czf "dist/${PKG_NAME}.tar.gz" "${PKG_NAME}"
 
       - name: Configure, Build, Test & Package (Windows UCRT64)
         if: runner.os == 'Windows'
         shell: msys2 {0}
         run: |
           set -euo pipefail
+          export CCACHE_DIR="$(cygpath -u "$GITHUB_WORKSPACE")/.ccache"
+          export CCACHE_BASEDIR="$(cygpath -u "$GITHUB_WORKSPACE")"
+          export CCACHE_MAXSIZE="512M"
+          export CCACHE_COMPRESS="1"
+          ccache --zero-stats
+
           cmake -B build -G Ninja \
-            -DCMAKE_BUILD_TYPE=RelWithDebInfo \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DCMAKE_C_COMPILER_LAUNCHER=ccache \
+            -DCMAKE_CXX_COMPILER_LAUNCHER=ccache \
             -DXDEC_BUILD_TESTS=ON \
             -DXDEC_BUILD_PYTHON=OFF
           cmake --build build --parallel
+          ccache --show-stats
+
           ctest --test-dir build --output-on-failure --parallel 4
 
-          STAGE="dist/xdec-${{ matrix.target }}"
+          PKG_NAME="xdec-${{ steps.ver.outputs.tag }}-${{ matrix.target }}"
+          STAGE="dist/${PKG_NAME}"
           mkdir -p "${STAGE}"
           cp build/bin/xdec.exe "${STAGE}/"
           cp build/bin/objc_libcxx.dll "${STAGE}/"
@@ -158,11 +213,177 @@ jobs:
         if: runner.os == 'Windows'
         shell: pwsh
         run: |
-          Compress-Archive -Path "dist/xdec-${{ matrix.target }}" -DestinationPath "dist/xdec-${{ matrix.target }}.zip" -Force
+          $pkg = "xdec-${{ steps.ver.outputs.tag }}-${{ matrix.target }}"
+          Compress-Archive -Path "dist/$pkg" -DestinationPath "dist/$pkg.zip" -Force
 
       - name: Upload Build Artifact
         uses: actions/upload-artifact@v4
         with:
           name: xdec-${{ matrix.target }}
-          path: dist/xdec-${{ matrix.target }}.${{ matrix.archive }}
+          path: dist/xdec-${{ steps.ver.outputs.tag }}-${{ matrix.target }}.${{ matrix.archive }}
           retention-days: 14
+
+  tsan:
+    name: tsan (linux-arm64)
+    runs-on: ubuntu-24.04-arm
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Restore TSan ccache
+        uses: actions/cache@v4
+        with:
+          path: .ccache
+          key: ccache-tsan-linux-arm64-${{ hashFiles('CMakeLists.txt', 'cmake/**', 'src/**/CMakeLists.txt') }}-${{ github.sha }}
+          restore-keys: |
+            ccache-tsan-linux-arm64-${{ hashFiles('CMakeLists.txt', 'cmake/**', 'src/**/CMakeLists.txt') }}-
+            ccache-tsan-linux-arm64-
+
+      - name: Install dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y ninja-build ccache
+
+      - name: Build with ThreadSanitizer
+        run: |
+          export CCACHE_DIR="${GITHUB_WORKSPACE}/.ccache"
+          export CCACHE_BASEDIR="${GITHUB_WORKSPACE}"
+          export CCACHE_MAXSIZE="512M"
+          export CCACHE_COMPRESS="1"
+          ccache --zero-stats
+
+          cmake -B build-tsan -G Ninja \
+            -DCMAKE_BUILD_TYPE=RelWithDebInfo \
+            -DCMAKE_C_COMPILER_LAUNCHER=ccache \
+            -DCMAKE_CXX_COMPILER_LAUNCHER=ccache \
+            -DXDEC_SANITIZERS=thread \
+            -DXDEC_BUILD_TESTS=ON \
+            -DXDEC_BUILD_PYTHON=OFF
+          cmake --build build-tsan --parallel
+          ccache --show-stats
+
+      - name: Run Concurrency Tests & Multi-Address Self-Decompile under TSan
+        run: |
+          set -euo pipefail
+          export TSAN_OPTIONS="halt_on_error=1:second_deadlock_stack=1"
+
+          # Disable ASLR via setarch -R to avoid Linux 6.8+ TSan memory-mapping errors
+          setarch "$(uname -m)" -R ./build-tsan/bin/xdec_tests "[concurrency]"
+
+          # Regression check for Issue #1: parallel batch decompile of 60 functions
+          # from xdec's own ARM64 ELF binary under ThreadSanitizer.
+          ADDRS=$(setarch "$(uname -m)" -R ./build-tsan/bin/xdec functions build-tsan/bin/xdec --limit 80 \
+            | awk '/^  0x/ {print $1}' | sed -n '3,62p')
+          test -n "${ADDRS}"
+          mkdir -p /tmp/xdec-tsan-out
+          setarch "$(uname -m)" -R ./build-tsan/bin/xdec decompile build-tsan/bin/xdec ${ADDRS} \
+            --allow-unresolved --out-dir /tmp/xdec-tsan-out
+
+  publish:
+    name: Publish GitHub Release
+    needs: [build-and-test, tsan]
+    if: github.event_name == 'push' || github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 2
+
+      - name: Download All Platform Bundles
+        uses: actions/download-artifact@v4
+        with:
+          path: release-assets
+          merge-multiple: true
+
+      - name: Resolve Release Metadata
+        id: ver
+        run: |
+          if [[ "${GITHUB_REF}" == refs/tags/* ]]; then
+            TAG="${GITHUB_REF#refs/tags/}"
+            ROLLING="false"
+            if [[ "${TAG}" == *-* ]]; then
+              PRERELEASE="true"
+              MAKE_LATEST="false"
+            else
+              PRERELEASE="false"
+              MAKE_LATEST="true"
+            fi
+          elif [[ -n "${{ inputs.tag }}" ]]; then
+            TAG="${{ inputs.tag }}"
+            ROLLING="false"
+            if [[ "${TAG}" == *-* ]]; then
+              PRERELEASE="true"
+              MAKE_LATEST="false"
+            else
+              PRERELEASE="false"
+              MAKE_LATEST="true"
+            fi
+          else
+            TAG="latest"
+            ROLLING="true"
+            PRERELEASE="true"
+            MAKE_LATEST="false"
+          fi
+          echo "tag=${TAG}" >> "${GITHUB_OUTPUT}"
+          echo "rolling=${ROLLING}" >> "${GITHUB_OUTPUT}"
+          echo "prerelease=${PRERELEASE}" >> "${GITHUB_OUTPUT}"
+          echo "make_latest=${MAKE_LATEST}" >> "${GITHUB_OUTPUT}"
+
+      - name: Generate SHA256SUMS
+        run: |
+          cd release-assets
+          sha256sum * > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+
+      - name: Update Rolling 'latest' Tag & Release Notes
+        if: steps.ver.outputs.rolling == 'true'
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git tag -f latest "${GITHUB_SHA}"
+          git push -f origin refs/tags/latest
+
+          SHORT_SHA="${GITHUB_SHA::7}"
+          COMMIT_MSG="$(git log -1 --pretty=%s)"
+          BUILT_AT="$(date -u '+%Y-%m-%d %H:%M:%S UTC')"
+          cat > release-body.md <<EOF
+          Automated rolling build from \`${GITHUB_REF_NAME}\` @ \`${SHORT_SHA}\` (${BUILT_AT}).
+
+          **Latest commit:** ${COMMIT_MSG}
+
+          ### Included Platforms
+          - \`linux-x86_64\` (\`tar.gz\`)
+          - \`linux-arm64\` (\`tar.gz\`)
+          - \`macos-arm64\` (\`tar.gz\`)
+          - \`macos-x86_64\` (\`tar.gz\`)
+          - \`windows-x86_64\` (\`zip\`)
+          - \`SHA256SUMS.txt\`
+
+          All 5 platform test suites and Linux ARM64 ThreadSanitizer concurrency checks passed before publishing.
+          EOF
+
+      - name: Publish Rolling Pre-Release
+        if: steps.ver.outputs.rolling == 'true'
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: latest
+          name: "Rolling Build (latest)"
+          prerelease: true
+          make_latest: false
+          body_path: release-body.md
+          files: |
+            release-assets/*
+
+      - name: Publish Versioned Release
+        if: steps.ver.outputs.rolling == 'false'
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ steps.ver.outputs.tag }}
+          prerelease: ${{ steps.ver.outputs.prerelease }}
+          make_latest: ${{ steps.ver.outputs.make_latest }}
+          generate_release_notes: true
+          files: |
+            release-assets/*
