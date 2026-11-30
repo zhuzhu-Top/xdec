@@ -50,14 +50,19 @@ Result<void> LayeredByteReader::read(uint64_t va, std::span<std::byte> out) cons
     return {};
   }
   const std::size_t n = out.size();
-  // Fast path: check newest overlay covering the entire span.
+  // Fast path: only the newest overlapping overlay may supply the entire span.
   for (auto it = state_->overlays.rbegin(); it != state_->overlays.rend(); ++it) {
-    if (va >= it->baseVa && va - it->baseVa <= it->data.size() &&
+    if (it->data.empty() ||
+        (va < it->baseVa ? it->baseVa - va >= n : va - it->baseVa >= it->data.size())) {
+      continue;
+    }
+    if (va >= it->baseVa &&
         n <= it->data.size() - static_cast<std::size_t>(va - it->baseVa)) {
       const std::size_t off = static_cast<std::size_t>(va - it->baseVa);
       std::memcpy(out.data(), it->data.data() + off, n);
       return {};
     }
+    break;  // A newer partial overlay must be merged with the older layers below.
   }
 
   // Fallback: base read per byte/span, then patch any overlapping overlays in order.
@@ -98,13 +103,31 @@ bool LayeredByteReader::isImmutable(uint64_t va, uint64_t size) const {
   if (size == 0) {
     return false;
   }
-  for (auto it = state_->overlays.rbegin(); it != state_->overlays.rend(); ++it) {
-    if (va >= it->baseVa && va - it->baseVa <= it->data.size() &&
-        size <= it->data.size() - static_cast<uint64_t>(va - it->baseVa)) {
-      return it->immutable;
+  while (size != 0) {
+    uint64_t spanSize = size;
+    const Overlay* visible = nullptr;
+    for (auto it = state_->overlays.rbegin(); it != state_->overlays.rend(); ++it) {
+      if (it->data.empty()) {
+        continue;
+      }
+      if (va < it->baseVa) {
+        // A newer overlay starting ahead limits how far the current source is visible.
+        spanSize = std::min(spanSize, it->baseVa - va);
+      } else if (va - it->baseVa < it->data.size()) {
+        spanSize = std::min(spanSize,
+                            static_cast<uint64_t>(it->data.size()) - (va - it->baseVa));
+        visible = &*it;
+        break;
+      }
     }
+    if (visible != nullptr ? !visible->immutable
+                           : !state_->baseFacts.isImmutable(va, spanSize)) {
+      return false;
+    }
+    va += spanSize;
+    size -= spanSize;
   }
-  return state_->baseFacts.isImmutable(va, size);
+  return true;
 }
 
 ByteReader LayeredByteReader::asByteReader() const {

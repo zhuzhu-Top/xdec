@@ -59,6 +59,7 @@ TEST_CASE("LayeredByteReader overlays override base bytes and expose immutabilit
   CHECK(static_cast<uint8_t>(buf[0]) == 0xaa);
   CHECK(static_cast<uint8_t>(buf[3]) == 0xdd);
   CHECK_FALSE(layered.isImmutable(0x1004, 4));
+  CHECK_FALSE(layered.isImmutable(0x1002, 8));
   CHECK(layered.isImmutable(0x1000, 4));
 
   REQUIRE(layered.read(0x20000, buf).hasValue());
@@ -68,6 +69,77 @@ TEST_CASE("LayeredByteReader overlays override base bytes and expose immutabilit
   const xdec::MemoryFacts facts = layered.asMemoryFacts();
   CHECK(facts.isImmutable(0x20000, 4));
   CHECK_FALSE(facts.isImmutable(0x1004, 4));
+  CHECK_FALSE(facts.isImmutable(0x1002, 8));
+}
+
+TEST_CASE("LayeredByteReader newer partial overlays win for reads and immutability",
+          "[devirt][memory]") {
+  LayeredByteReader layered;
+  layered.addOverlay(0x1000, {0x11, 0x22, 0x33, 0x44}, true);
+  const auto reader = layered.asByteReader();
+  const auto facts = layered.asMemoryFacts();
+  layered.addOverlay(0x1001, {0xaa, 0xbb}, false);
+  // Unrelated and empty overlays must not hide the overlapping layers.
+  layered.addOverlay(0x0fff, {0xff}, false);
+  layered.addOverlay(0x1004, {0xff}, false);
+  layered.addOverlay(0x1002, {}, false);
+
+  std::array<std::byte, 4> bytes{};
+  REQUIRE(reader(0x1000, bytes).hasValue());
+  CHECK(bytes == std::array<std::byte, 4>{std::byte{0x11}, std::byte{0xaa},
+                                        std::byte{0xbb}, std::byte{0x44}});
+  std::array<std::byte, 2> patch{};
+  REQUIRE(layered.read(0x1001, patch).hasValue());
+  CHECK(patch[0] == bytes[1]);
+  CHECK(patch[1] == bytes[2]);
+  CHECK_FALSE(facts.isImmutable(0x1000, 4));
+  CHECK(facts.isImmutable(0x1000, 1));
+  CHECK(facts.isImmutable(0x1003, 1));
+
+  layered.addOverlay(0x1002, {0xcc}, true);
+  REQUIRE(reader(0x1000, bytes).hasValue());
+  CHECK(bytes[1] == std::byte{0xaa});
+  CHECK(bytes[2] == std::byte{0xcc});
+  CHECK_FALSE(facts.isImmutable(0x1000, 4));
+
+  // The mutable layer becomes invisible once newer immutable layers cover it.
+  layered.addOverlay(0x1001, {0xdd}, true);
+  REQUIRE(reader(0x1000, bytes).hasValue());
+  CHECK(bytes[1] == std::byte{0xdd});
+  CHECK(bytes[2] == std::byte{0xcc});
+  CHECK(facts.isImmutable(0x1000, 4));
+}
+
+TEST_CASE("LayeredByteReader combines visible immutable ranges", "[devirt][memory]") {
+  SECTION("adjacent immutable overlays cover a range without a base") {
+    LayeredByteReader layered;
+    layered.addOverlay(0x1000, {0x11, 0x22}, true);
+    layered.addOverlay(0x1002, {0x33, 0x44}, true);
+    CHECK(layered.isImmutable(0x1000, 4));
+    CHECK_FALSE(layered.isImmutable(0x1000, 5));
+    CHECK_FALSE(layered.isImmutable(0x0fff, 5));
+    CHECK_FALSE(layered.isImmutable(0x1000, 0));
+  }
+
+  SECTION("base facts are queried only for bytes not covered by overlays") {
+    std::array<std::byte, 8> baseBytes{};
+    xdec::ByteReader base = [&](uint64_t va, std::span<std::byte> out) -> xdec::Result<void> {
+      if (va >= 0x1000 && va + out.size() <= 0x1008) {
+        std::memcpy(out.data(), baseBytes.data() + (va - 0x1000), out.size());
+        return {};
+      }
+      return xdec::err(xdec::DiagCode::UnmappedAddress, "unmapped");
+    };
+    xdec::MemoryFacts baseFacts;
+    baseFacts.immutable = [](uint64_t va, uint64_t size) {
+      return (va >= 0x1000 && va + size <= 0x1002) ||
+             (va >= 0x1006 && va + size <= 0x1008);
+    };
+    LayeredByteReader layered(base, baseFacts);
+    layered.addOverlay(0x1002, {0xaa, 0xbb, 0xcc, 0xdd}, true);
+    CHECK(layered.isImmutable(0x1000, 8));
+    CHECK_FALSE(layered.isImmutable(0x1000, 9));
+  }
 }
 
 TEST_CASE("decompileFromIL lowers a 16-register Custom64 virtual ISA loop with stack and rodata",
@@ -171,4 +243,49 @@ TEST_CASE("decompileFromIL lowers a 16-register Custom64 virtual ISA loop with s
   CHECK((c.find("while (") != std::string::npos || c.find("do {") != std::string::npos));
   REQUIRE(res->ast.has_value());
   CHECK(res->ast->body != nullptr);
+}
+
+TEST_CASE("decompileFromIL respects partial overlay contents and immutability",
+          "[decompile][from-il][memory]") {
+  bool immutable = false;
+  SECTION("a mutable partial overlay prevents constant folding") {}
+  SECTION("an immutable partial overlay folds the newest bytes") { immutable = true; }
+
+  LayeredByteReader memory;
+  memory.addOverlay(0x9000, {0x11, 0x22, 0x33, 0x44}, true);
+  memory.addOverlay(0x9001, {0xaa, 0xbb}, immutable);
+
+  RegisterFile rf;
+  const RegId r0 = rf.add("r0", 64, RegClass::General);
+  AbiSpec abi;
+  abi.name = "layered-64";
+  abi.intRetRegs = {r0};
+  FunctionBuilder builder(Arch::Custom64, rf, 0x2000, "read_layered");
+  builder.setInsertPoint(builder.createBlock(0x2000));
+  builder.writeReg(r0, builder.zext(64, builder.load(32, builder.i64(0x9000))));
+  builder.ret();
+  auto built = builder.finalize(Maturity::Cfg);
+  REQUIRE(built.hasValue());
+
+  xdec::pass::Registry registry;
+  xdec::passes::registerBuiltinPasses(registry);
+  DecompileFromILOptions opts;
+  opts.abi = abi;
+  opts.layeredMemory = &memory;
+  auto result = decompileFromIL(std::move(*built), registry, opts);
+  const std::string error = result ? std::string{} : result.error().format();
+  INFO(error);
+  REQUIRE(result.hasValue());
+
+  std::size_t loads = 0;
+  for (const BlockId block : result->function->blockHandles()) {
+    for (const auto op : result->function->block(block).ops) {
+      loads += result->function->op(op).code == il::OpCode::Load ? 1U : 0U;
+    }
+  }
+  CHECK(loads == (immutable ? 0U : 1U));
+  if (immutable) {
+    INFO(result->cSource);
+    CHECK(result->cSource.find("0x44bbaa11") != std::string::npos);
+  }
 }
