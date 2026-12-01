@@ -321,20 +321,32 @@ bool BinaryImage::isImmutable(uint64_t va, uint64_t size) const noexcept {
     }
     at = region->endVa();
   }
-  const Relocation* relocation = relocationOverlapping(va, size);
-  if (relocation == nullptr) {
+  if (relocationsByAddress_.empty() || va >= highestRelocationEndVa_ ||
+      end <= lowestRelocationVa_) {
     return true;
   }
-  // A relative rebase is the one relocation whose result this file already
-  // knows. The clause exists because a symbol binding depends on which module
-  // wins the symbol, which one file cannot say -- but a rebase writes back the
-  // slot's own bytes plus the load bias, and the bias is the same one every
-  // address in this decompilation is expressed against. Reading `hasValue` as
-  // "the loader's write was reconstructed" keeps that narrow: an unresolved
-  // rebase, or a bind, still makes the range an observation of memory rather
-  // than a constant of the program.
-  return relocation->kind == RelocKind::Relative && relocation->hasValue &&
-         relocation->va >= va && relocation->va + relocation->width <= va + size;
+  // Every relocation overlapping [va, end) must be a statically reconstructed
+  // relative rebase contained wholly within the checked range: a symbol bind
+  // or unresolved relocation anywhere in the span makes the range mutable.
+  const uint64_t searchStart = va >= maxRelocationWidth_ ? va - maxRelocationWidth_ : 0;
+  auto it = std::lower_bound(relocationsByAddress_.begin(), relocationsByAddress_.end(),
+                             searchStart, [this](uint32_t index, uint64_t address) {
+                               return contents_.relocations[index].va < address;
+                             });
+  for (; it != relocationsByAddress_.end(); ++it) {
+    const Relocation& relocation = contents_.relocations[*it];
+    if (relocation.va >= end) {
+      break;
+    }
+    if (relocation.width == 0 || relocation.va + relocation.width <= va) {
+      continue;
+    }
+    if (relocation.kind != RelocKind::Relative || !relocation.hasValue ||
+        relocation.va < va || relocation.va + relocation.width > end) {
+      return false;
+    }
+  }
+  return true;
 }
 
 Result<void> BinaryImage::read(uint64_t va, std::span<std::byte> out) const {

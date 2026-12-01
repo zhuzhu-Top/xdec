@@ -140,6 +140,34 @@ TEST_CASE("LayeredByteReader combines visible immutable ranges", "[devirt][memor
     CHECK(layered.isImmutable(0x1000, 8));
     CHECK_FALSE(layered.isImmutable(0x1000, 9));
   }
+
+  SECTION("reads stitch partial base spans with overlays and reject wraparound") {
+    xdec::ByteReader sparseBase = [](uint64_t va, std::span<std::byte> out) -> xdec::Result<void> {
+      if (va >= 0x1000 && va + out.size() <= 0x1002) {
+        static constexpr std::array<std::byte, 2> lo{std::byte{0x11}, std::byte{0x22}};
+        std::memcpy(out.data(), lo.data() + (va - 0x1000), out.size());
+        return {};
+      }
+      if (va >= 0x1006 && va + out.size() <= 0x1008) {
+        static constexpr std::array<std::byte, 2> hi{std::byte{0x77}, std::byte{0x88}};
+        std::memcpy(out.data(), hi.data() + (va - 0x1006), out.size());
+        return {};
+      }
+      return xdec::err(xdec::DiagCode::UnmappedAddress, "unmapped");
+    };
+    LayeredByteReader layered(sparseBase);
+    layered.addOverlay(0x1002, {0x33, 0x44, 0x55, 0x66}, true);
+
+    std::array<std::byte, 8> out{};
+    REQUIRE(layered.read(0x1000, out).hasValue());
+    CHECK(out == std::array<std::byte, 8>{std::byte{0x11}, std::byte{0x22}, std::byte{0x33},
+                                          std::byte{0x44}, std::byte{0x55}, std::byte{0x66},
+                                          std::byte{0x77}, std::byte{0x88}});
+
+    std::array<std::byte, 2> wrap{};
+    CHECK_FALSE(layered.read(UINT64_MAX, wrap).hasValue());
+    CHECK_FALSE(layered.isImmutable(UINT64_MAX, 2));
+  }
 }
 
 TEST_CASE("decompileFromIL lowers a 16-register Custom64 virtual ISA loop with stack and rodata",

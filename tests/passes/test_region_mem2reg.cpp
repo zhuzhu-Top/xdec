@@ -133,3 +133,56 @@ TEST_CASE("RegionMem2Reg promotes private regfile slots and RegionDSE drops dead
   CHECK(runOnce(*res->function, 0) == 0x121);
   CHECK(runOnce(*res->function, 1) == 0x242);
 }
+
+TEST_CASE("RegionMem2Reg detects overlap with a width-conflicted slot's wider access",
+          "[passes][region-mem2reg][devirt]") {
+  RegisterFile rf;
+  const RegId vmCtx = rf.add("vm_ctx", 64, RegClass::General);
+  const RegId r0 = rf.add("r0", 64, RegClass::General);
+
+  AbiSpec abi;
+  abi.name = "overlap-64";
+  abi.intArgRegs = {vmCtx};
+  abi.intRetRegs = {r0};
+
+  MemoryRegionMap regions;
+  regions.add(MemoryRegion{.name = "vm_regs",
+                           .kind = RegionKind::PrivateRegFile,
+                           .fixedBase = std::nullopt,
+                           .baseReg = vmCtx,
+                           .size = 0x100});
+
+  // Store 32-bit at +0, store 32-bit at +4 (= 0x11111111), then overwrite +0
+  // with a 64-bit store (= 0x2222222200000000) which modifies +4 as well!
+  // Loading +4 must read 0x22222222, NOT get promoted to stale 0x11111111.
+  FunctionBuilder b(Arch::Custom64, rf, 0x1000, "width_overlap");
+  b.setInsertPoint(b.createBlock(0x1000));
+  b.store(32, b.readReg(vmCtx), b.i32(0));
+  b.store(32, b.add(b.readReg(vmCtx), b.i64(4)), b.i32(0x11111111u));
+  b.store(64, b.readReg(vmCtx), b.i64(0x2222222200000000ULL));
+  b.writeReg(r0, b.zext(64, b.load(32, b.add(b.readReg(vmCtx), b.i64(4)))));
+  b.ret();
+
+  auto built = b.finalize(Maturity::Cfg);
+  REQUIRE(built.hasValue());
+
+  xdec::pass::Registry registry;
+  xdec::passes::registerBuiltinPasses(registry);
+  DecompileFromILOptions opts;
+  opts.abi = abi;
+  opts.regions = &regions;
+  auto res = decompileFromIL(std::move(*built), registry, opts);
+  REQUIRE(res.hasValue());
+
+  ExecMemory mem;
+  std::vector<std::byte> blank(0x100, std::byte{0});
+  mem.seed(0x500000, blank);
+  Interpreter interp(*res->function, &mem);
+  interp.writeRegister(res->function->registers().find("vm_ctx"), ConcreteValue{0x500000, 0});
+  const auto out = interp.runFunction(res->function->entryBlock());
+  REQUIRE(out.stop == ExecStop::Return);
+  const uint64_t got = out.returnValue.has_value()
+                           ? out.returnValue->lo
+                           : interp.readRegister(res->function->registers().find("r0")).lo;
+  CHECK(got == 0x22222222ULL);
+}

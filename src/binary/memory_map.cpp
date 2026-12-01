@@ -102,6 +102,13 @@ uint64_t MemoryMap::highestAddress() const noexcept {
 }
 
 Result<void> MemoryMap::read(uint64_t va, std::span<std::byte> out) const {
+  if (!out.empty() &&
+      va > std::numeric_limits<uint64_t>::max() - (static_cast<uint64_t>(out.size()) - 1)) {
+    return err(Diag{DiagCode::OutOfRange,
+                    std::format("read of {} bytes at 0x{:x} wraps the address space",
+                                out.size(), va)}
+                   .at(va));
+  }
   std::size_t written = 0;
   uint64_t cursor = va;
 

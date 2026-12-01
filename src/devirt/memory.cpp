@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <cstring>
+#include <limits>
 
 namespace xdec::devirt {
 
@@ -49,58 +50,52 @@ Result<void> LayeredByteReader::read(uint64_t va, std::span<std::byte> out) cons
   if (out.empty()) {
     return {};
   }
-  const std::size_t n = out.size();
-  // Fast path: only the newest overlapping overlay may supply the entire span.
-  for (auto it = state_->overlays.rbegin(); it != state_->overlays.rend(); ++it) {
-    if (it->data.empty() ||
-        (va < it->baseVa ? it->baseVa - va >= n : va - it->baseVa >= it->data.size())) {
-      continue;
-    }
-    if (va >= it->baseVa &&
-        n <= it->data.size() - static_cast<std::size_t>(va - it->baseVa)) {
-      const std::size_t off = static_cast<std::size_t>(va - it->baseVa);
-      std::memcpy(out.data(), it->data.data() + off, n);
-      return {};
-    }
-    break;  // A newer partial overlay must be merged with the older layers below.
+  const uint64_t total = static_cast<uint64_t>(out.size());
+  if (va > std::numeric_limits<uint64_t>::max() - (total - 1)) {
+    return err(DiagCode::OutOfRange, "read at {:#x} ({} bytes) wraps the address space", va,
+               total);
   }
 
-  // Fallback: base read per byte/span, then patch any overlapping overlays in order.
-  std::vector<uint8_t> filled(n, 0);
-  if (state_->base) {
-    if (auto baseRes = state_->base(va, out); baseRes) {
-      std::fill(filled.begin(), filled.end(), 1);
+  // Sweep visible spans in precedence order (newest overlay first, base only
+  // for uncovered bytes), matching isImmutable() exactly and avoiding heap
+  // allocations or whole-range base reads when base only maps part of the span.
+  uint64_t cursor = va;
+  std::size_t dstOff = 0;
+  uint64_t remaining = total;
+  while (remaining != 0) {
+    uint64_t spanSize = remaining;
+    const Overlay* visible = nullptr;
+    for (auto it = state_->overlays.rbegin(); it != state_->overlays.rend(); ++it) {
+      if (it->data.empty()) {
+        continue;
+      }
+      if (cursor < it->baseVa) {
+        spanSize = std::min(spanSize, it->baseVa - cursor);
+      } else if (cursor - it->baseVa < it->data.size()) {
+        spanSize = std::min(spanSize,
+                            static_cast<uint64_t>(it->data.size()) - (cursor - it->baseVa));
+        visible = &*it;
+        break;
+      }
     }
-  }
-  for (const Overlay& ov : state_->overlays) {
-    if (ov.data.empty()) {
-      continue;
+    const std::size_t chunk = static_cast<std::size_t>(spanSize);
+    if (visible != nullptr) {
+      const std::size_t srcOff = static_cast<std::size_t>(cursor - visible->baseVa);
+      std::memcpy(out.data() + dstOff, visible->data.data() + srcOff, chunk);
+    } else if (state_->base) {
+      XDEC_TRY_VOID(state_->base(cursor, out.subspan(dstOff, chunk)));
+    } else {
+      return err(DiagCode::UnmappedAddress, "unmapped read at {:#x} ({} bytes)", cursor, chunk);
     }
-    const uint64_t ovEnd = ov.baseVa + ov.data.size();
-    const uint64_t reqEnd = va + n;
-    if (reqEnd <= ov.baseVa || va >= ovEnd) {
-      continue;
-    }
-    const uint64_t lo = std::max(va, ov.baseVa);
-    const uint64_t hi = std::min(reqEnd, ovEnd);
-    const std::size_t dstOff = static_cast<std::size_t>(lo - va);
-    const std::size_t srcOff = static_cast<std::size_t>(lo - ov.baseVa);
-    const std::size_t len = static_cast<std::size_t>(hi - lo);
-    const auto beginDiff = static_cast<std::ptrdiff_t>(dstOff);
-    const auto endDiff = static_cast<std::ptrdiff_t>(dstOff + len);
-    std::memcpy(out.data() + dstOff, ov.data.data() + srcOff, len);
-    std::fill(filled.begin() + beginDiff, filled.begin() + endDiff, 1);
-  }
-  for (const uint8_t ok : filled) {
-    if (ok == 0) {
-      return err(DiagCode::UnmappedAddress, "unmapped read at {:#x} ({} bytes)", va, n);
-    }
+    cursor += spanSize;
+    dstOff += chunk;
+    remaining -= spanSize;
   }
   return {};
 }
 
 bool LayeredByteReader::isImmutable(uint64_t va, uint64_t size) const {
-  if (size == 0) {
+  if (size == 0 || va > std::numeric_limits<uint64_t>::max() - (size - 1)) {
     return false;
   }
   while (size != 0) {

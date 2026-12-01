@@ -1,35 +1,110 @@
 #include "xdec/devirt/verifier.h"
 
+#include <array>
 #include <format>
+#include <unordered_map>
 
 namespace xdec::devirt {
 
 namespace {
 
-void seedMemory(il::ExecMemory& mem, const LayeredByteReader* layered) {
-  if (layered == nullptr) {
-    return;
+/// ExecMemoryBackend backed by a fast local stack/delta layer plus on-demand
+/// reads from `LayeredByteReader` (covering both base image bytes and overlays).
+class LayeredExecMemory final : public il::ExecMemoryBackend {
+ public:
+  explicit LayeredExecMemory(const LayeredByteReader* layered) noexcept : layered_(layered) {}
+
+  void seedStack(uint64_t base, std::span<const std::byte> bytes) { local_.seed(base, bytes); }
+
+  [[nodiscard]] bool mapped(uint64_t address, uint64_t size) const override {
+    if (size == 0) {
+      return true;
+    }
+    if (local_.mapped(address, size)) {
+      return true;
+    }
+    for (uint64_t i = 0; i < size; ++i) {
+      const uint64_t va = address + i;
+      if (delta_.contains(va) || local_.mapped(va, 1)) {
+        continue;
+      }
+      std::byte probe{};
+      if (layered_ == nullptr || !layered_->read(va, std::span<std::byte>(&probe, 1)).hasValue()) {
+        return false;
+      }
+    }
+    return true;
   }
-  for (const auto& ov : layered->overlays()) {
-    mem.seed(ov.baseVa,
-             std::span<const std::byte>(
-                 reinterpret_cast<const std::byte*>(ov.data.data()), ov.data.size()));
+
+  [[nodiscard]] Result<il::ConcreteValue> read(uint64_t address,
+                                               unsigned bytes) const override {
+    if (bytes == 0 || bytes > 16) {
+      return err(DiagCode::Internal, std::format("memory read of {} bytes", bytes));
+    }
+    il::ConcreteValue value{};
+    for (unsigned i = 0; i < bytes; ++i) {
+      const uint64_t va = address + i;
+      std::byte b{};
+      if (const auto it = delta_.find(va); it != delta_.end()) {
+        b = it->second;
+      } else if (local_.mapped(va, 1)) {
+        XDEC_TRY(const il::ConcreteValue localByte, local_.read(va, 1));
+        b = static_cast<std::byte>(localByte.lo & 0xffu);
+      } else if (layered_ != nullptr &&
+                 layered_->read(va, std::span<std::byte>(&b, 1)).hasValue()) {
+        // read from layered memory (overlays + base)
+      } else {
+        return err(Diag{DiagCode::UnmappedAddress,
+                        std::format("read of {} unmapped bytes", bytes)}
+                       .at(address));
+      }
+      const auto u = static_cast<uint64_t>(std::to_integer<uint8_t>(b));
+      if (i < 8) {
+        value.lo |= u << (i * 8);
+      } else {
+        value.hi |= u << ((i - 8) * 8);
+      }
+    }
+    return value;
   }
-}
+
+  [[nodiscard]] Result<void> write(uint64_t address, unsigned bytes,
+                                   il::ConcreteValue value) override {
+    if (bytes == 0 || bytes > 16) {
+      return err(DiagCode::Internal, std::format("memory write of {} bytes", bytes));
+    }
+    if (!mapped(address, bytes)) {
+      return err(Diag{DiagCode::UnmappedAddress,
+                      std::format("write of {} unmapped bytes", bytes)}
+                     .at(address));
+    }
+    for (unsigned i = 0; i < bytes; ++i) {
+      const uint64_t va = address + i;
+      const uint64_t byte =
+          i < 8 ? (value.lo >> (i * 8)) & 0xffu : (value.hi >> ((i - 8) * 8)) & 0xffu;
+      delta_[va] = static_cast<std::byte>(byte);
+    }
+    return ok();
+  }
+
+ private:
+  const LayeredByteReader* layered_ = nullptr;
+  il::ExecMemory local_;
+  std::unordered_map<uint64_t, std::byte> delta_;
+};
 
 [[nodiscard]] Result<uint64_t> executeOne(
     const il::Function& fn, const DiffVector& vec,
     const LayeredByteReader* layered, const analysis::AbiSpec* abi,
     uint64_t returnSentinelVa) {
-  il::ExecMemory mem;
-  seedMemory(mem, layered);
+  LayeredExecMemory mem(layered);
   if (vec.stackTop != 0) {
     std::vector<std::byte> stackZero(0x4000, std::byte{0});
     const uint64_t base = vec.stackTop > 0x2000 ? (vec.stackTop - 0x2000) : 0;
-    mem.seed(base, stackZero);
+    mem.seedStack(base, stackZero);
   }
 
-  il::Interpreter interp(fn, &mem);
+  il::Interpreter interp(fn, mem);
   const auto& rf = fn.registers();
   if (abi != nullptr) {
     for (std::size_t i = 0; i < vec.args.size() && i < abi->intArgRegs.size(); ++i) {

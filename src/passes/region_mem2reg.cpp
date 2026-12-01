@@ -101,6 +101,10 @@ struct MatchedSlot {
 [[nodiscard]] std::optional<SlotKey> matchPrivateSlot(
     const il::Function& function, const devirt::MemoryRegionMap& regions,
     il::ExprId addr, uint32_t accessBits) {
+  if (accessBits == 0 || (accessBits % 8) != 0) {
+    return std::nullopt;
+  }
+  const uint64_t accessBytes = accessBits / 8;
   const auto regionList = regions.regions();
   uint64_t constAddr = 0;
   if (function.asConstantThroughCasts(addr, constAddr)) {
@@ -109,8 +113,8 @@ struct MatchedSlot {
       if (!isPrivateRegion(r.kind) || !r.fixedBase.has_value()) {
         continue;
       }
-      if (constAddr >= *r.fixedBase &&
-          constAddr - *r.fixedBase + (accessBits / 8) <= r.size) {
+      if (constAddr >= *r.fixedBase && accessBytes <= r.size &&
+          constAddr - *r.fixedBase <= r.size - accessBytes) {
         return SlotKey{idx, static_cast<int64_t>(constAddr - *r.fixedBase)};
       }
     }
@@ -133,6 +137,7 @@ struct MatchedSlot {
 
 struct SlotInfo {
   il::Type type;
+  uint32_t maxAccessBytes = 0;
   bool conflict = false;
   std::set<il::BlockId> storeBlocks;
   std::vector<std::pair<il::BlockId, il::OpId>> loads;
@@ -161,6 +166,7 @@ struct RegionAnalysis {
       if (op.code == il::OpCode::Load && !operands.empty()) {
         if (const auto slot = matchPrivateSlot(function, regions, operands[0], op.type.bits())) {
           SlotInfo& info = out.slots[*slot];
+          info.maxAccessBytes = std::max(info.maxAccessBytes, op.type.bits() / 8);
           if (info.type.isVoid()) {
             info.type = op.type;
           } else if (info.type != op.type) {
@@ -180,6 +186,7 @@ struct RegionAnalysis {
       if (op.code == il::OpCode::Store && operands.size() >= 2) {
         if (const auto slot = matchPrivateSlot(function, regions, operands[0], op.type.bits())) {
           SlotInfo& info = out.slots[*slot];
+          info.maxAccessBytes = std::max(info.maxAccessBytes, op.type.bits() / 8);
           if (info.type.isVoid()) {
             info.type = op.type;
           } else if (info.type != op.type) {
@@ -219,7 +226,7 @@ struct RegionAnalysis {
   // Mark overlapping slots inside the same region as conflicting.
   std::map<std::size_t, std::vector<std::pair<int64_t, uint32_t>>> spansByRegion;
   for (const auto& [key, info] : out.slots) {
-    spansByRegion[key.regionIndex].emplace_back(key.offset, info.type.bits() / 8);
+    spansByRegion[key.regionIndex].emplace_back(key.offset, info.maxAccessBytes);
   }
   for (const auto& [rIdx, spans] : spansByRegion) {
     for (std::size_t i = 0; i < spans.size(); ++i) {

@@ -1,8 +1,10 @@
 #include <catch2/catch_test_macros.hpp>
 
 #include <cstddef>
+#include <limits>
 #include <vector>
 
+#include "xdec/binary/image.h"
 #include "xdec/binary/memory_map.h"
 
 using namespace xdec;
@@ -257,4 +259,45 @@ TEST_CASE("memory map reports its bounds and sorts regions", "[memory]") {
   other.addRegion(region(0x100, 0, 0, 0, MemoryPermissions::Read, "empty"));
   REQUIRE(other.finalize());
   CHECK(other.empty());
+
+  // Address-space wraparound reads are rejected cleanly.
+  std::byte wrapBuf[2] = {};
+  auto wrapRead = map.read(std::numeric_limits<uint64_t>::max(), wrapBuf);
+  REQUIRE_FALSE(wrapRead);
+  CHECK(wrapRead.error().code() == DiagCode::OutOfRange);
+}
+
+TEST_CASE("BinaryImage::isImmutable checks every relocation overlapping the span", "[memory]") {
+  xdec::binary::ImageContents contents;
+  contents.format = xdec::binary::BinaryFormat::Elf;
+  contents.arch = xdec::Arch::AArch64;
+  contents.pointerBits = 64;
+  std::vector<std::byte> raw(0x100, std::byte{0});
+  contents.store.addPart("test", xdec::binary::FileBuffer::fromBytes(raw));
+  contents.memory.setBackingParts(contents.store.spans());
+  contents.memory.addRegion(region(0x10000, 0x100, 0, 0x100, MemoryPermissions::Read, ".rodata"));
+  REQUIRE(contents.memory.finalize());
+
+  // First 8 bytes: external GOT bind (mutable / unknown at link time).
+  // Next 8 bytes: statically resolved relative rebase.
+  xdec::binary::Relocation extReloc;
+  extReloc.va = 0x10000;
+  extReloc.width = 8;
+  extReloc.kind = xdec::binary::RelocKind::GotSlot;
+  extReloc.hasValue = false;
+  contents.relocations.push_back(extReloc);
+
+  xdec::binary::Relocation relReloc;
+  relReloc.va = 0x10008;
+  relReloc.width = 8;
+  relReloc.kind = xdec::binary::RelocKind::Relative;
+  relReloc.hasValue = true;
+  relReloc.value = 0x20000;
+  contents.relocations.push_back(relReloc);
+
+  xdec::binary::BinaryImage img(std::move(contents));
+  CHECK_FALSE(img.isImmutable(0x10000, 8));
+  CHECK(img.isImmutable(0x10008, 8));
+  // Spanning both relocations MUST return false because [0x10000, 0x10008) is not immutable.
+  CHECK_FALSE(img.isImmutable(0x10000, 16));
 }

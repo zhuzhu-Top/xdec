@@ -5,6 +5,7 @@
 #include <catch2/catch_test_macros.hpp>
 
 #include <array>
+#include <cstring>
 #include <vector>
 
 #include "xdec/analysis/abi.h"
@@ -288,4 +289,113 @@ TEST_CASE("AlgebraRuleRegistry validates custom MBA rules against concrete oracl
       });
   REQUIRE(goodAgain.hasValue());
   CHECK(reg.size() == 1);
+}
+
+TEST_CASE("Specializer does not leak non-state constants across merged predecessors or calls",
+          "[devirt][specializer][verifier]") {
+  RegisterFile rf;
+  const RegId x0 = rf.add("x0", 64, RegClass::General);
+  const RegId st = rf.add("state", 64, RegClass::General);
+  const RegId val = rf.add("val", 64, RegClass::General);
+
+  AbiSpec abi;
+  abi.name = "merge-64";
+  abi.intArgRegs = {x0};
+  abi.intRetRegs = {x0};
+
+  // Both `left` and `right` arrive at `join` with the SAME state (st = 7)
+  // but DIFFERENT non-state values in `val` (11 vs 22). Specializer must NOT
+  // fold `val` inside `join` to 11.
+  FunctionBuilder b(Arch::Custom64, rf, 0x1000, "merge_non_state");
+  const BlockId entry = b.createBlock(0x1000);
+  const BlockId left = b.createBlock(0x1020);
+  const BlockId right = b.createBlock(0x1040);
+  const BlockId join = b.createBlock(0x1060);
+
+  b.setInsertPoint(entry);
+  b.condBranch(b.cmp(ExprOp::CmpEq, b.readReg(x0), b.i64(0)), left, right);
+
+  b.setInsertPoint(left);
+  b.writeReg(st, b.i64(7));
+  b.writeReg(val, b.i64(11));
+  b.branch(join);
+
+  b.setInsertPoint(right);
+  b.writeReg(st, b.i64(7));
+  b.writeReg(val, b.i64(22));
+  b.branch(join);
+
+  b.setInsertPoint(join);
+  b.writeReg(x0, b.add(b.readReg(val), b.readReg(st)));
+  b.ret();
+
+  auto rawRes = b.finalize(Maturity::Cfg);
+  REQUIRE(rawRes.hasValue());
+
+  SpecializerOptions sOpts;
+  sOpts.stateRegs = {st};
+  auto specRes = Specializer::run(**rawRes, sOpts);
+  REQUIRE(specRes.hasValue());
+
+  std::vector<DiffVector> vecs{
+      DiffVector{{0}, 0, 18},
+      DiffVector{{1}, 0, 29},
+  };
+  REQUIRE(DiffVerifier::verify(**rawRes, **specRes, vecs, nullptr, &abi).hasValue());
+
+  // Call must clobber non-state register constants in the same block.
+  FunctionBuilder cb(Arch::Custom64, rf, 0x2000, "call_clobber");
+  const BlockId cEntry = cb.createBlock(0x2000);
+  cb.setInsertPoint(cEntry);
+  cb.writeReg(val, cb.i64(42));
+  cb.writeReg(st, cb.i64(5));
+  (void)cb.call(cb.i64(0x9999), {});
+  cb.writeReg(x0, cb.add(cb.readReg(val), cb.readReg(st)));
+  cb.ret();
+  auto callRaw = cb.finalize(Maturity::Cfg);
+  REQUIRE(callRaw.hasValue());
+
+  auto callSpec = Specializer::run(**callRaw, sOpts);
+  REQUIRE(callSpec.hasValue());
+  bool sawValRead = false;
+  for (const BlockId bid : (*callSpec)->blockHandles()) {
+    for (const auto oid : (*callSpec)->block(bid).ops) {
+      const auto& op = (*callSpec)->op(oid);
+      if (op.code == il::OpCode::ReadReg && op.reg() == val) {
+        sawValRead = true;
+      }
+    }
+  }
+  CHECK(sawValRead);
+}
+
+TEST_CASE("DiffVerifier reads both base image and overlays from LayeredByteReader",
+          "[devirt][verifier][memory]") {
+  xdec::ByteReader base = [](uint64_t va, std::span<std::byte> out) -> xdec::Result<void> {
+    static constexpr std::array<std::byte, 4> kBase{
+        std::byte{0x11}, std::byte{0x22}, std::byte{0x33}, std::byte{0x44}};
+    if (va >= 0x4000 && va + out.size() <= 0x4004) {
+      std::memcpy(out.data(), kBase.data() + (va - 0x4000), out.size());
+      return {};
+    }
+    return xdec::err(xdec::DiagCode::UnmappedAddress, "unmapped");
+  };
+  LayeredByteReader mem(base);
+  mem.addOverlay(0x4001, {0xaa, 0xbb}, true);
+
+  RegisterFile rf;
+  const RegId r0 = rf.add("r0", 64, RegClass::General);
+  AbiSpec abi;
+  abi.name = "base-64";
+  abi.intRetRegs = {r0};
+
+  FunctionBuilder b(Arch::Custom64, rf, 0x1000, "read_base_and_overlay");
+  b.setInsertPoint(b.createBlock(0x1000));
+  b.writeReg(r0, b.zext(64, b.load(32, b.i64(0x4000))));
+  b.ret();
+  auto built = b.finalize(Maturity::Cfg);
+  REQUIRE(built.hasValue());
+
+  std::vector<DiffVector> vecs{DiffVector{{}, 0, 0x44bbaa11ULL}};
+  REQUIRE(DiffVerifier::verifyAgainstExpected(**built, vecs, &mem, &abi).hasValue());
 }
