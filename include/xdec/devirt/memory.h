@@ -59,9 +59,11 @@ class LayeredByteReader {
   explicit LayeredByteReader(ByteReader base, MemoryFacts baseFacts = {});
 
   void setBase(ByteReader base, MemoryFacts baseFacts = {});
+  /// Later overlays take precedence per byte, for both data and immutability.
   void addOverlay(uint64_t baseVa, std::vector<uint8_t> data, bool immutable = true);
 
   [[nodiscard]] Result<void> read(uint64_t va, std::span<std::byte> out) const;
+  /// True only when every visible byte in the nonempty range is immutable.
   [[nodiscard]] bool isImmutable(uint64_t va, uint64_t size) const;
 
   [[nodiscard]] ByteReader asByteReader() const;
