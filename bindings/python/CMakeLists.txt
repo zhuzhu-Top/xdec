@@ -13,7 +13,14 @@ endif()
 
 find_package(pybind11 CONFIG REQUIRED)
 
-pybind11_add_module(pyxdec MODULE pyxdec.cpp)
+pybind11_add_module(pyxdec MODULE
+  pyxdec.cpp
+  bind_il.cpp
+  bind_ast.cpp
+  bind_analysis.cpp
+  bind_devirt.cpp
+  bind_image.cpp
+  bind_exec.cpp)
 set_target_properties(pyxdec PROPERTIES
   OUTPUT_NAME "xdec"
   LIBRARY_OUTPUT_DIRECTORY "${CMAKE_RUNTIME_OUTPUT_DIRECTORY}"

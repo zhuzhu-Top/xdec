@@ -1,0 +1,306 @@
+#include "common.h"
+
+#include <pybind11/stl.h>
+
+#include <cstdlib>
+#include <cstring>
+#include <filesystem>
+#include <memory>
+#include <optional>
+#include <stdexcept>
+#include <string>
+#include <unordered_map>
+#include <vector>
+
+#include "xdec/analysis/abi.h"
+#include "xdec/api.h"
+#include "xdec/binary/image.h"
+#include "xdec/binary/macho_metadata.h"
+#include "xdec/passes/builtin.h"
+#include "xdec/spec/compile.h"
+#include "xdec/spec/engine.h"
+#include "xdec/spec/lift.h"
+#include "xdec/spec/parse.h"
+
+namespace xdec::pybind {
+
+namespace {
+
+std::filesystem::path defaultSpecPath() {
+  if (const char* fromEnv = std::getenv("XDEC_SPEC");
+      fromEnv != nullptr && *fromEnv != '\0') {
+    return std::filesystem::path{fromEnv};
+  }
+  return std::filesystem::path{XDEC_SPEC_DIR} / "arm64.xspec";
+}
+
+std::unique_ptr<xdec::spec::SpecEngine> loadDefaultEngine() {
+  const std::filesystem::path path = defaultSpecPath();
+  auto source = unwrap(xdec::binary::FileBuffer::fromFile(path));
+  const std::span<const std::byte> bytes = source.bytes();
+  uint32_t magic = 0;
+  if (bytes.size() >= sizeof(magic)) {
+    std::memcpy(&magic, bytes.data(), sizeof(magic));
+  }
+  if (magic == xdec::spec::SpecProgram::kMagic) {
+    auto prog = unwrap(xdec::spec::deserialize(bytes));
+    return std::make_unique<xdec::spec::SpecEngine>(std::move(prog));
+  }
+  return unwrap(xdec::spec::loadSpecFile(path));
+}
+
+}  // namespace
+
+PyImage::PyImage() = default;
+PyImage::~PyImage() = default;
+
+std::shared_ptr<PyImage> PyImage::open(const std::string& path) {
+  auto img = unwrap(xdec::binary::openBinary(std::filesystem::path{path}));
+  auto out = std::make_shared<PyImage>();
+  out->image_ = std::move(img);
+  return out;
+}
+
+xdec::Arch PyImage::arch() const noexcept { return image_->arch(); }
+uint64_t PyImage::entry() const noexcept { return image_->entryPoint(); }
+
+py::bytes PyImage::readBytes(uint64_t va, std::size_t size) const {
+  std::string buf(size, '\0');
+  unwrapVoid(image_->read(
+      va, std::span<std::byte>(reinterpret_cast<std::byte*>(buf.data()), buf.size())));
+  return py::bytes(buf);
+}
+
+std::optional<std::string> PyImage::symbolAt(uint64_t va) const {
+  if (const auto* sym = image_->symbolAt(va)) {
+    return sym->name;
+  }
+  return std::nullopt;
+}
+
+std::optional<uint64_t> PyImage::findSymbol(const std::string& name) const {
+  for (const auto& sym : image_->symbols()) {
+    if (sym.defined && sym.name == name) {
+      return sym.va;
+    }
+  }
+  return std::nullopt;
+}
+
+std::shared_ptr<PyLayeredMemory> PyImage::makeLayeredMemory() const {
+  auto mem = std::make_shared<PyLayeredMemory>();
+  auto img = image_;
+  xdec::ByteReader reader = [img](uint64_t va, std::span<std::byte> out) {
+    return img->read(va, out);
+  };
+  xdec::MemoryFacts facts;
+  facts.immutable = [img](uint64_t va, uint64_t sz) { return img->isImmutable(va, sz); };
+  facts.executable = [img](uint64_t va) { return img->isExecutable(va); };
+  mem->nativeMut().setBase(std::move(reader), std::move(facts));
+  return mem;
+}
+
+std::shared_ptr<PyFunctionBox> PyImage::lift(uint64_t entryVa,
+                                             const std::vector<uint64_t>& extraEntries) {
+  if (!engine_) {
+    engine_ = loadDefaultEngine();
+  }
+  const xdec::binary::BinaryImage& img = *image_;
+  xdec::ByteReader reader = [&img](uint64_t va, std::span<std::byte> out) {
+    return img.read(va, out);
+  };
+  xdec::MemoryFacts facts;
+  facts.immutable = [&img](uint64_t va, uint64_t sz) { return img.isImmutable(va, sz); };
+  facts.executable = [&img](uint64_t va) { return img.isExecutable(va); };
+
+  auto lifted = unwrap(xdec::spec::liftFunction(*engine_, reader, entryVa, facts));
+  if (!extraEntries.empty()) {
+    (void)unwrap(
+        xdec::spec::liftBlocksInto(*lifted.function, *engine_, reader, extraEntries, facts));
+    lifted.function->rebuildEdges();
+  }
+  lifted.function->setMaturity(xdec::il::Maturity::Cfg);
+  auto box = std::make_shared<PyFunctionBox>();
+  box->fn = std::move(lifted.function);
+  return box;
+}
+
+PyDecompileResult PyImage::decompile(uint64_t entryVa, bool structuredExprs,
+                                     bool allowUnresolved, unsigned maxRounds,
+                                     uint64_t maxSpan, bool captureAst) {
+  if (!engine_) {
+    engine_ = loadDefaultEngine();
+  }
+  xdec::pass::Registry registry;
+  xdec::passes::registerBuiltinPasses(registry);
+
+  const xdec::binary::BinaryImage& img = *image_;
+  const auto* machoMeta =
+      dynamic_cast<const xdec::binary::MachOMetadata*>(img.formatMetadata());
+
+  xdec::ByteReader reader = [&img](uint64_t va, std::span<std::byte> out) {
+    return img.read(va, out);
+  };
+  xdec::MemoryFacts facts;
+  facts.immutable = [&img](uint64_t va, uint64_t sz) { return img.isImmutable(va, sz); };
+  facts.executable = [&img](uint64_t va) { return img.isExecutable(va); };
+  facts.loader = [&img](uint64_t va) {
+    xdec::LoaderValue out;
+    if (const auto* reloc = img.relocationAt(va)) {
+      if (reloc->hasValue) {
+        out.address = reloc->value;
+        out.hasAddress = true;
+      }
+      if (const auto imp = img.importNameAt(va)) {
+        out.importName = std::string{*imp};
+      }
+    }
+    return out;
+  };
+
+  xdec::DecompileOptions opts;
+  opts.driver.target = xdec::il::Maturity::Vars;
+  opts.driver.maxRounds = maxRounds;
+  opts.driver.sealUnresolvedBranches = allowUnresolved;
+  if (maxSpan != 0) {
+    opts.driver.fence = {entryVa, entryVa + maxSpan, /*enforce=*/true};
+  }
+  opts.driver.memory = facts;
+  opts.driver.names = [&img, machoMeta](uint64_t va) {
+    xdec::pass::SymbolName out;
+    if (const auto* sym = img.symbolAt(va)) {
+      out.name = sym->name;
+      out.isFunction = sym->kind == xdec::binary::SymbolKind::Function;
+      return out;
+    }
+    if (machoMeta != nullptr && img.isExecutable(va)) {
+      if (const auto m = machoMeta->objcMethodAt(img, va)) {
+        out.name = m->cName;
+        out.isFunction = true;
+        return out;
+      }
+    }
+    return out;
+  };
+  opts.emit.structuredExprs = structuredExprs;
+  opts.captureAst = captureAst;
+  opts.emit.imageReader = reader;
+  opts.emit.symbols = [&img, machoMeta](uint64_t va) {
+    xdec::emit::SymbolRef out;
+    const xdec::binary::Symbol* sym = img.symbolContaining(va);
+    if (sym != nullptr && sym->va == va) {
+      out.name = sym->name;
+      out.isFunction = sym->kind == xdec::binary::SymbolKind::Function;
+      return out;
+    }
+    if (machoMeta != nullptr && img.isExecutable(va)) {
+      if (const auto m = machoMeta->objcMethodAt(img, va)) {
+        out.name = m->cName;
+        out.displayName = m->displayName;
+        out.typeEncoding = m->typeEncoding;
+        out.isFunction = true;
+        return out;
+      }
+    }
+    if (sym != nullptr) {
+      out.name = sym->name;
+      out.offset = va - sym->va;
+      out.isFunction = sym->kind == xdec::binary::SymbolKind::Function;
+    }
+    return out;
+  };
+
+  auto res = unwrap(xdec::decompileToC(*engine_, reader, entryVa, registry, opts));
+  PyDecompileResult pyRes;
+  pyRes.cText = std::move(res.cSource);
+  pyRes.labeledBlocks = res.report.labeledBlockCount;
+  if (res.ast.has_value()) {
+    pyRes.ast = std::make_shared<xdec::emit::HlFunction>(std::move(*res.ast));
+  }
+  auto box = std::make_shared<PyFunctionBox>();
+  box->fn = std::move(res.function);
+  pyRes.il = std::move(box);
+  return pyRes;
+}
+
+void bindImage(py::module_& m) {
+  py::class_<PyDecompileResult>(m, "DecompileResult")
+      .def_readonly("c_text", &PyDecompileResult::cText)
+      .def_readonly("ast", &PyDecompileResult::ast)
+      .def_readonly("il", &PyDecompileResult::il)
+      .def_readonly("labeled_blocks", &PyDecompileResult::labeledBlocks);
+
+  py::class_<PyImage, std::shared_ptr<PyImage>>(m, "Image")
+      .def_static("open", &PyImage::open, py::arg("path"))
+      .def_property_readonly("arch", &PyImage::arch)
+      .def_property_readonly("entry", &PyImage::entry)
+      .def("read_bytes", &PyImage::readBytes, py::arg("va"), py::arg("size"))
+      .def("symbol_at", &PyImage::symbolAt, py::arg("va"))
+      .def("find_symbol", &PyImage::findSymbol, py::arg("name"))
+      .def("lift", &PyImage::lift, py::arg("entry"),
+           py::arg("extra_entries") = std::vector<uint64_t>{})
+      .def("decompile", &PyImage::decompile, py::arg("entry"),
+           py::arg("structured_exprs") = true, py::arg("allow_unresolved") = true,
+           py::arg("max_rounds") = 8, py::arg("max_span") = 0, py::arg("capture_ast") = true);
+
+  m.def(
+      "decompile_from_il",
+      [](const std::shared_ptr<PyFunctionBox>& fnBox,
+         std::optional<xdec::analysis::AbiSpec> abi,
+         const std::shared_ptr<PyLayeredMemory>& memory,
+         const std::vector<xdec::devirt::MemoryRegion>& regions,
+         std::optional<std::unordered_map<uint64_t, std::string>> names,
+         bool structuredExprs, bool captureAst, bool allowUnresolved) -> PyDecompileResult {
+        if (!fnBox || !fnBox->fn) {
+          throw std::runtime_error("decompile_from_il: function is null or already consumed");
+        }
+        xdec::pass::Registry registry;
+        xdec::passes::registerBuiltinPasses(registry);
+
+        xdec::devirt::MemoryRegionMap regionMap;
+        for (const auto& r : regions) {
+          regionMap.add(r);
+        }
+
+        xdec::decompile::DecompileFromILOptions opts;
+        opts.abi = std::move(abi);
+        if (memory) {
+          opts.layeredMemory = &memory->native();
+        }
+        if (!regionMap.empty()) {
+          opts.regions = &regionMap;
+        }
+        if (names.has_value()) {
+          auto nameMap = std::move(*names);
+          opts.names = [nameMap](uint64_t va) {
+            xdec::pass::SymbolName s;
+            if (const auto it = nameMap.find(va); it != nameMap.end()) {
+              s.name = it->second;
+              s.isFunction = true;
+            }
+            return s;
+          };
+        }
+        opts.emit.structuredExprs = structuredExprs;
+        opts.captureAst = captureAst;
+        opts.sealUnresolvedBranches = allowUnresolved;
+
+        auto res = unwrap(xdec::decompileFromIL(std::move(fnBox->fn), registry, opts));
+        PyDecompileResult pyRes;
+        pyRes.cText = std::move(res.cSource);
+        pyRes.labeledBlocks = res.report.labeledBlockCount;
+        if (res.ast.has_value()) {
+          pyRes.ast = std::make_shared<xdec::emit::HlFunction>(std::move(*res.ast));
+        }
+        auto outBox = std::make_shared<PyFunctionBox>();
+        outBox->fn = std::move(res.function);
+        pyRes.il = std::move(outBox);
+        return pyRes;
+      },
+      py::arg("function"), py::arg("abi") = std::nullopt, py::arg("memory") = nullptr,
+      py::arg("regions") = std::vector<xdec::devirt::MemoryRegion>{},
+      py::arg("names") = std::nullopt, py::arg("structured_exprs") = true,
+      py::arg("capture_ast") = true, py::arg("allow_unresolved") = false);
+}
+
+}  // namespace xdec::pybind
