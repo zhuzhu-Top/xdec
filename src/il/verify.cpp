@@ -597,6 +597,43 @@ class Verifier {
   /// time.
   void checkValueUseOrder() {
     if (atLeast(Maturity::Ssa)) {
+      // Every Value leaf reachable from a live op must still point at a live
+      // definition rather than a tombstoned (removed) op.
+      std::vector<uint8_t> exprVisited(function_.exprCount(), 0);
+      std::vector<ExprId> work;
+      for (const BlockId blockId : function_.blockHandles()) {
+        for (const OpId opId : function_.block(blockId).ops) {
+          if (!function_.hasOp(opId)) {
+            continue;
+          }
+          const Op& op = function_.op(opId);
+          for (const ExprId operand : function_.operands(op)) {
+            work.clear();
+            work.push_back(operand);
+            while (!work.empty()) {
+              const ExprId at = work.back();
+              work.pop_back();
+              if (!function_.hasExpr(at) || exprVisited[at.asSize()] != 0) {
+                continue;
+              }
+              exprVisited[at.asSize()] = 1;
+              const Expr& expr = function_.expr(at);
+              if (expr.op == ExprOp::Value) {
+                const ValueId used{static_cast<uint32_t>(expr.immediate)};
+                if (function_.hasValue(used) && !function_.value(used).definition.valid()) {
+                  error(std::format("op #{} in b{} reads deleted value %{}", opId.index(),
+                                    blockId.index(), used.index()),
+                        op.va);
+                }
+              } else {
+                for (unsigned i = 0; i < expr.operandCount; ++i) {
+                  work.push_back(expr.operand(i));
+                }
+              }
+            }
+          }
+        }
+      }
       return;
     }
     for (const BlockId blockId : function_.blockHandles()) {

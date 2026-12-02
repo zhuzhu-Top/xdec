@@ -562,4 +562,49 @@ TEST_CASE("FlagCond over Select from ccmp/ccmn folds without leaving flagcond st
   CHECK(printed.find("0xecd") != std::string::npos);
 }
 
+TEST_CASE("narrowPhiWidths preserves 64-bit constant Phis consumed inside another Phi's Select",
+          "[passes][ssaopt]") {
+  Builder b;
+  const BlockId entry = b.block(0x1000);
+  const BlockId left = b.block(0x1010);
+  const BlockId right = b.block(0x1020);
+  const BlockId relay = b.block(0x1030);
+  const BlockId alt = b.block(0x1040);
+  const BlockId join = b.block(0x1050);
+
+  const ExprId x0 = b.read(entry, b.reg("x0"), 0x1000);
+  b.function.appendCondBranch(entry, 0x1008, b.function.binary(ExprOp::CmpEq, x0, b.i64(0)),
+                              left, right);
+
+  b.function.appendWriteReg(left, 0x1010, b.reg("x2"), b.i64(0xc20e5b4205f9c0f4ULL));
+  b.function.appendBranch(left, 0x1014, relay);
+
+  b.function.appendWriteReg(right, 0x1020, b.reg("x2"), b.i64(0xc1bd4b036b471c0fULL));
+  b.function.appendBranch(right, 0x1024, relay);
+
+  // `relay` merges x2 into a 64-bit constant Phi, then feeds `select(x1==0, k, x2)` into `join`.
+  const ExprId x1Relay = b.read(relay, b.reg("x1"), 0x102c);
+  const ExprId x2Relay = b.read(relay, b.reg("x2"), 0x1030);
+  const ExprId sel = b.function.select(b.function.binary(ExprOp::CmpEq, x1Relay, b.i64(0)),
+                                       b.i64(0x7d8faacfc774e526ULL), x2Relay);
+  b.function.appendWriteReg(relay, 0x1034, b.reg("x3"), sel);
+  b.function.appendCondBranch(relay, 0x1038, b.function.binary(ExprOp::CmpEq, x1Relay, b.i64(99)),
+                              alt, join);
+
+  b.function.appendWriteReg(alt, 0x1040, b.reg("x3"), b.i64(0x19040615dbb66c7bULL));
+  b.function.appendBranch(alt, 0x1044, join);
+
+  const ExprId out = b.read(join, b.reg("x3"), 0x1050);
+  b.function.appendStore(join, 0x1054, Type::integer(64), b.i64(0x9000), out);
+  b.function.appendReturn(join, 0x1058);
+
+  b.atCfg();
+  runToSsa(b.function);
+  REQUIRE(verifiesCleanAt(b.function, Maturity::Ssa));
+  const std::string printed = il::print(b.function);
+  INFO(printed);
+  CHECK(printed.find("0xc20e5b4205f9c0f4") != std::string::npos);
+  CHECK(printed.find("0xc1bd4b036b471c0f") != std::string::npos);
+}
+
 }  // namespace

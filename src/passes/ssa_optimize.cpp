@@ -1125,6 +1125,7 @@ bool narrowPhiWidths(il::Function& function) {
     const il::Expr& expr = function.expr(id);
     switch (expr.op) {
       case il::ExprOp::Const:
+        return expr.immediate <= 0xffffffffULL;
       case il::ExprOp::Undef:
         return true;
       case il::ExprOp::ZExt:
@@ -1207,12 +1208,16 @@ bool narrowPhiWidths(il::Function& function) {
   for (const il::BlockId blockId : function.blockHandles()) {
     for (const il::OpId opId : function.block(blockId).ops) {
       const il::Op& op = function.op(opId);
-      if (op.code == il::OpCode::Phi && op.result.valid() &&
+      const bool isSurvivingCandPhi =
+          op.code == il::OpCode::Phi && op.result.valid() &&
           op.result.index() < candIndexByVal.size() &&
-          candIndexByVal[op.result.index()] >= 0) {
-        continue;  // checked via isNarrowableInput + reverseDeps
-      }
+          candIndexByVal[op.result.index()] >= 0 &&
+          bad[static_cast<std::size_t>(candIndexByVal[op.result.index()])] == 0;
       for (const il::ExprId operand : function.operands(op)) {
+        if (isSurvivingCandPhi && function.expr(operand).op == il::ExprOp::Value) {
+          // Bare Phi-to-Phi copies between surviving candidates are linked via `deps`.
+          continue;
+        }
         scanExprOutsidePhi(operand);
       }
     }
@@ -1366,8 +1371,9 @@ bool narrowPhiWidths(il::Function& function) {
 bool elidePhiTrampolines(il::Function& function) {
   struct PhiUseSummary {
     bool hasNonPhiUse = false;
-    bool multipleBlocks = false;
+    bool multipleSites = false;
     il::BlockId onlyPhiBlock{};
+    il::BlockId onlyPhiPred{};
   };
 
   std::vector<PhiUseSummary> useSummary(function.valueCount());
@@ -1375,7 +1381,8 @@ bool elidePhiTrampolines(il::Function& function) {
   uint32_t gen = 0;
   std::vector<il::ExprId> exprWork;
 
-  const auto recordUses = [&](il::ExprId root, il::BlockId userBlock, bool isPhi) {
+  const auto recordUses = [&](il::ExprId root, il::BlockId userBlock, bool isPhi,
+                              il::BlockId phiPred) {
     if (++gen == 0) {
       std::fill(seenGen.begin(), seenGen.end(), 0);
       gen = 1;
@@ -1396,12 +1403,13 @@ bool elidePhiTrampolines(il::Function& function) {
         const auto v = il::ValueId{static_cast<uint32_t>(expr.immediate)};
         if (v.valid() && v.index() < useSummary.size()) {
           PhiUseSummary& s = useSummary[v.index()];
-          if (!isPhi) {
+          if (!isPhi || !phiPred.valid()) {
             s.hasNonPhiUse = true;
           } else if (!s.onlyPhiBlock.valid()) {
             s.onlyPhiBlock = userBlock;
-          } else if (s.onlyPhiBlock != userBlock) {
-            s.multipleBlocks = true;
+            s.onlyPhiPred = phiPred;
+          } else if (s.onlyPhiBlock != userBlock || s.onlyPhiPred != phiPred) {
+            s.multipleSites = true;
           }
         }
         continue;
@@ -1412,15 +1420,22 @@ bool elidePhiTrampolines(il::Function& function) {
     }
   };
 
-  for (const il::BlockId blockId : function.blockHandles()) {
-    for (const il::OpId opId : function.block(blockId).ops) {
-      const il::Op& op = function.op(opId);
-      const bool isPhi = op.code == il::OpCode::Phi;
-      for (const il::ExprId operand : function.operands(op)) {
-        recordUses(operand, blockId, isPhi);
+  const auto collectAllUses = [&]() {
+    std::fill(useSummary.begin(), useSummary.end(), PhiUseSummary{});
+    for (const il::BlockId blockId : function.blockHandles()) {
+      const auto& preds = function.block(blockId).predecessors;
+      for (const il::OpId opId : function.block(blockId).ops) {
+        const il::Op& op = function.op(opId);
+        const bool isPhi = op.code == il::OpCode::Phi;
+        const auto operands = function.operands(op);
+        for (std::size_t slot = 0; slot < operands.size(); ++slot) {
+          const il::BlockId pred = (isPhi && slot < preds.size()) ? preds[slot] : il::BlockId{};
+          recordUses(operands[slot], blockId, isPhi, pred);
+        }
       }
     }
-  }
+  };
+  collectAllUses();
 
   constexpr std::size_t kMaxExpandedPreds = 16;
   bool anyChanged = false;
@@ -1492,8 +1507,8 @@ bool elidePhiTrampolines(il::Function& function) {
           break;
         }
         const PhiUseSummary& s = useSummary[v.index()];
-        if (s.hasNonPhiUse || s.multipleBlocks ||
-            (s.onlyPhiBlock.valid() && s.onlyPhiBlock != Next)) {
+        if (s.hasNonPhiUse || s.multipleSites ||
+            (s.onlyPhiBlock.valid() && (s.onlyPhiBlock != Next || s.onlyPhiPred != B))) {
           phisClean = false;
           break;
         }
@@ -1641,16 +1656,8 @@ bool elidePhiTrampolines(il::Function& function) {
     anyChanged = true;
     // Refresh useSummary only if running another batch.
     if (pass + 1 < kMaxTrampolinePasses) {
-      std::fill(useSummary.begin(), useSummary.end(), PhiUseSummary{});
-      for (const il::BlockId blockId : function.blockHandles()) {
-        for (const il::OpId opId : function.block(blockId).ops) {
-          const il::Op& op = function.op(opId);
-          const bool isPhi = op.code == il::OpCode::Phi;
-          for (const il::ExprId operand : function.operands(op)) {
-            recordUses(operand, blockId, isPhi);
-          }
-        }
-      }
+      seenGen.resize(function.exprCount(), 0);
+      collectAllUses();
     }
   }
   return anyChanged;
