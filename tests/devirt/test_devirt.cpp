@@ -451,3 +451,26 @@ TEST_CASE("Specializer tracks concrete stateSlots across calls and indirect bran
   CHECK_FALSE(sawIndirect);
   CHECK(sawReturn);
 }
+
+TEST_CASE("Specializer does not attempt to intern Flags-typed constants",
+          "[devirt][specializer]") {
+  RegisterFile rf;
+  const RegId x0 = rf.add("x0", 64, RegClass::General);
+  const RegId nzcv = rf.add("nzcv", 4, RegClass::Flags);
+
+  FunctionBuilder b(Arch::Custom64, rf, 0x1000, "const_flags");
+  const BlockId b0 = b.createBlock(0x1000);
+  b.setInsertPoint(b0);
+  const ExprId ops[] = {b.i64(5), b.i64(5)};
+  const ExprId flags = b.function().flagDef(il::FlagOp::Sub, 64, ops);
+  b.writeReg(nzcv, flags);
+  const ExprId cond = b.function().flagCondition(b.readReg(nzcv), il::ConditionCode::Equal);
+  b.writeReg(x0, b.zext(64, cond));
+  b.ret();
+
+  auto raw = b.finalize(Maturity::Cfg);
+  REQUIRE(raw.hasValue());
+
+  auto spec = Specializer::run(**raw, SpecializerOptions{});
+  REQUIRE(spec.hasValue());
+}

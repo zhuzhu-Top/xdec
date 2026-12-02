@@ -148,7 +148,7 @@ il::ExprId cloneAndFoldExpr(
       }
       result = outFn.intern(rebuilt);
       il::ConcreteValue folded{};
-      if ((e.type.isScalarInteger() || e.type.isFlags()) &&
+      if (e.type.isScalarInteger() && e.type.bits() <= 64 &&
           il::tryEvalConst(outFn, result, folded)) {
         result = outFn.constant(e.type, folded.lo);
       }
@@ -346,19 +346,23 @@ Result<std::unique_ptr<il::Function>> Specializer::run(const il::Function& input
         case il::OpCode::Nop:
           break;
         case il::OpCode::ReadReg: {
-          if (const auto c = readRegWithViews(rf, op.reg(), state)) {
-            valueMap[op.result.index()] = outFn->constant(op.type, *c);
-          } else {
-            const il::ValueId v = outFn->appendReadReg(outBlock, op.va, op.reg());
-            valueMap[op.result.index()] = outFn->valueRef(v);
+          if (op.type.isScalarInteger() && op.type.bits() <= 64) {
+            if (const auto c = readRegWithViews(rf, op.reg(), state)) {
+              valueMap[op.result.index()] = outFn->constant(op.type, *c);
+              break;
+            }
           }
+          const il::ValueId v = outFn->appendReadReg(outBlock, op.va, op.reg());
+          valueMap[op.result.index()] = outFn->valueRef(v);
           break;
         }
         case il::OpCode::WriteReg: {
           const il::ExprId val =
               cloneAndFoldExpr(input, *outFn, operands[0], valueMap, exprMemo);
+          const il::Type valType = outFn->expr(val).type;
           uint64_t c = 0;
-          if (outFn->asConstant(val, c)) {
+          if (valType.isScalarInteger() && valType.bits() <= 64 &&
+              outFn->asConstant(val, c)) {
             writeRegWithViews(rf, op.reg(), c, state);
             // Keep WriteReg only if `op.reg()` is NOT purely a state register,
             // OR omit state register writes when specialized away? Wait: a
