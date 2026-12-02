@@ -1674,10 +1674,10 @@ bool elidePhiTrampolines(il::Function& function) {
 
 class SsaOptimize final : public pass::FunctionPass {
  public:
-  SsaOptimize()
-      : FunctionPass([] {
+  explicit SsaOptimize(std::string name)
+      : FunctionPass([&name] {
           pass::PassInfo info;
-          info.name = "ssa-optimize";
+          info.name = std::move(name);
           info.level = il::Maturity::Ssa;
           // Produces Ssa, not Optimized: Resolved stands between, and that is
           // P8's gate (see the header).
@@ -1742,8 +1742,8 @@ class SsaOptimize final : public pass::FunctionPass {
 
 }  // namespace
 
-std::unique_ptr<pass::Pass> makeSsaOptimizePass() {
-  return std::make_unique<SsaOptimize>();
+std::unique_ptr<pass::Pass> makeSsaOptimizePass(std::string name) {
+  return std::make_unique<SsaOptimize>(std::move(name));
 }
 
 }  // namespace xdec::passes

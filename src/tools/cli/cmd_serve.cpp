@@ -170,6 +170,14 @@ int commandServe(std::string_view path, std::span<const std::string_view> option
       }
     }
   }
+  if (codeSpans.empty()) {
+    for (const auto* region : image.executableRegions()) {
+      const auto view = image.memory().directView(region->va, region->fileSize);
+      if (!view.empty()) {
+        codeSpans.push_back(xdec::analysis::CodeSpan{region->va, view});
+      }
+    }
+  }
   std::vector<xdec::analysis::StringSectionSpan> stringSpans;
   for (const auto& sec : image.sections()) {
     if (!sec.programData || sec.code || sec.zeroFilled || sec.size == 0) {

@@ -1,6 +1,6 @@
 // The stack pass: canonical frame addressing and memory forwarding.
 //
-// Three rewrites, both block-local and whole-function, standing on
+// Four rewrites, both block-local and whole-function, standing on
 // StackFrame's classification:
 //
 //   - Canonicalisation. Every address that bottoms out at `entry(sp)` plus a
@@ -16,6 +16,14 @@
 //     narrower, little-endian low bits). A call, an intrinsic, or a store
 //     through an unclassified address clears the tracked state: memory may
 //     move under any of them, and honesty beats reach.
+//   - Cross-block dominating stack-store forwarding. When a stack store in a
+//     block strictly dominates a load of the same canonical slot and no path
+//     from the store to the load can clobber that slot (verified by forward
+//     must-dataflow over the dominated subgraph; calls, intrinsics,
+//     overlapping stack stores, and potentially-aliasing unknown stores all
+//     kill availability), the load forwards to the stored expression. Unknown
+//     stores only spare slots strictly below `entry(sp)` when the function
+//     has zero stack-address escapes and no dynamic `sp`-derived expressions.
 //   - Whole-function global reuse. The block-local reset above cannot see a
 //     global reloaded from a different block. When nothing anywhere in the
 //     function stores to the address, and nothing anywhere is a call, an

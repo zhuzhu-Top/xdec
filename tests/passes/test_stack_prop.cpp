@@ -342,4 +342,264 @@ TEST_CASE("a store to the global anywhere in the function bars cross-block reuse
   CHECK(sawLoad);
 }
 
+//   entry: sp -= 0x80; store:i32 0 -> [sp+28]; brc (x0 != 0), mid, exit
+//   mid:   w1 = load:i32 [sp+28]; brc ((w1 & 1) + w1 == 0), live, dead
+//   dead:  store:i32 0xbad -> [0x9000]; ret
+//   live:  w2 = load:i32 [sp+28]; store:i32 ((w0 & 3) + w2) -> [0x9004]; ret
+//   exit:  ret
+TEST_CASE("dominating unescaped stack store forwards across blocks and folds opaque branch",
+          "[passes][stackprop]") {
+  Builder b;
+  const BlockId entry = b.block(0x1000);
+  const BlockId mid = b.block(0x1010);
+  const BlockId live = b.block(0x1020);
+  const BlockId dead = b.block(0x1030);
+  const BlockId exit = b.block(0x1040);
+
+  b.prologue(entry);
+  const ExprId zero32 = b.function.constant(Type::integer(32), 0);
+  const ExprId one32 = b.function.constant(Type::integer(32), 1);
+  const ExprId three32 = b.function.constant(Type::integer(32), 3);
+  b.function.appendStore(entry, 0x1004, Type::integer(32), b.spPlus(entry, 28, 0x1004), zero32);
+  b.function.appendCondBranch(
+      entry, 0x1008, b.function.binary(ExprOp::CmpNe, b.read(entry, b.reg("x0"), 0x1008), b.i64(0)),
+      mid, exit);
+
+  const ExprId w1 =
+      b.function.valueRef(b.function.appendLoad(mid, 0x1010, Type::integer(32), b.spPlus(mid, 28, 0x1010)));
+  const ExprId opaque = b.function.binary(
+      ExprOp::CmpEq, b.function.binary(ExprOp::Add, b.function.binary(ExprOp::And, w1, one32), w1),
+      zero32);
+  b.function.appendCondBranch(mid, 0x1014, opaque, live, dead);
+
+  b.function.appendStore(dead, 0x1030, Type::integer(32), b.i64(0x9000),
+                         b.function.constant(Type::integer(32), 0xbad));
+  b.function.appendReturn(dead, 0x1034);
+
+  const ExprId w2 =
+      b.function.valueRef(b.function.appendLoad(live, 0x1020, Type::integer(32), b.spPlus(live, 28, 0x1020)));
+  const ExprId w0 = b.function.cast(ExprOp::Trunc, Type::integer(32), b.read(live, b.reg("x0"), 0x1024));
+  const ExprId idx = b.function.binary(ExprOp::Add, b.function.binary(ExprOp::And, w0, three32), w2);
+  b.function.appendStore(live, 0x1028, Type::integer(32), b.i64(0x9004), idx);
+  b.function.appendReturn(live, 0x102c);
+
+  b.function.appendReturn(exit, 0x1040);
+
+  b.atCfg();
+  runToSsa(b.function);
+  REQUIRE(verifiesCleanAt(b.function, Maturity::Ssa));
+
+  // Both cross-block loads of [sp+28] forwarded to 0; mid's opaque branch
+  // collapsed to unconditional `br live`, and live's `(w0 & 3) + 0` simplified
+  // to `w0 & 3`.
+  const il::Op& midTerm = b.function.op(b.function.block(mid).terminator());
+  REQUIRE(midTerm.code == OpCode::Branch);
+  REQUIRE(b.function.targets(midTerm).size() == 1);
+  CHECK(b.function.targets(midTerm)[0] == live);
+
+  bool sawLoadInLive = false;
+  ExprId storedIdx;
+  for (const il::OpId opId : b.function.block(live).ops) {
+    const il::Op& op = b.function.op(opId);
+    if (op.code == OpCode::Load) {
+      sawLoadInLive = true;
+    } else if (op.code == OpCode::Store) {
+      storedIdx = b.function.operands(op)[1];
+    }
+  }
+  CHECK(!sawLoadInLive);
+  REQUIRE(storedIdx.valid());
+  CHECK(b.function.expr(storedIdx).op == ExprOp::And);
+}
+
+//   entry: sp -= 0x80; store:i32 0 -> [sp+28]; brc (x0 != 0), left, right
+//   left:  store:i8 1 -> [sp+29]; br merge   (overlaps [sp+28..sp+32))
+//   right: br merge
+//   merge: w1 = load:i32 [sp+28]; store:i32 w1 -> [0x9000]; ret
+TEST_CASE("an overlapping stack store on one diamond arm bars cross-block forwarding",
+          "[passes][stackprop]") {
+  Builder b;
+  const BlockId entry = b.block(0x1000);
+  const BlockId left = b.block(0x1010);
+  const BlockId right = b.block(0x1020);
+  const BlockId merge = b.block(0x1030);
+
+  b.prologue(entry);
+  b.function.appendStore(entry, 0x1004, Type::integer(32), b.spPlus(entry, 28, 0x1004),
+                         b.function.constant(Type::integer(32), 0));
+  b.function.appendCondBranch(
+      entry, 0x1008, b.function.binary(ExprOp::CmpNe, b.read(entry, b.reg("x0"), 0x1008), b.i64(0)),
+      left, right);
+
+  b.function.appendStore(left, 0x1010, Type::integer(8), b.spPlus(left, 29, 0x1010),
+                         b.function.constant(Type::integer(8), 1));
+  b.function.appendBranch(left, 0x1014, merge);
+  b.function.appendBranch(right, 0x1020, merge);
+
+  const ExprId loaded =
+      b.function.valueRef(b.function.appendLoad(merge, 0x1030, Type::integer(32), b.spPlus(merge, 28, 0x1030)));
+  b.function.appendStore(merge, 0x1034, Type::integer(32), b.i64(0x9000), loaded);
+  b.function.appendReturn(merge, 0x1038);
+
+  b.atCfg();
+  runToSsa(b.function);
+  REQUIRE(verifiesCleanAt(b.function, Maturity::Ssa));
+
+  bool sawLoad = false;
+  for (const il::OpId opId : b.function.block(merge).ops) {
+    sawLoad = sawLoad || b.function.op(opId).code == OpCode::Load;
+  }
+  CHECK(sawLoad);
+}
+
+//   entry: sp -= 0x80; store:i32 0 -> [sp+28]; br loop
+//   loop:  w1 = load:i32 [sp+28]; store:i32 w1 -> [0x9000]; brc (x0 != 0), body, exit
+//   body:  store:i32 1 -> [sp+28]; br loop
+//   exit:  ret
+TEST_CASE("a loop backedge overwrite bars cross-block stack forwarding into the loop header",
+          "[passes][stackprop]") {
+  Builder b;
+  const BlockId entry = b.block(0x1000);
+  const BlockId loop = b.block(0x1010);
+  const BlockId body = b.block(0x1020);
+  const BlockId exit = b.block(0x1030);
+
+  b.prologue(entry);
+  b.function.appendStore(entry, 0x1004, Type::integer(32), b.spPlus(entry, 28, 0x1004),
+                         b.function.constant(Type::integer(32), 0));
+  b.function.appendBranch(entry, 0x1008, loop);
+
+  const ExprId loaded =
+      b.function.valueRef(b.function.appendLoad(loop, 0x1010, Type::integer(32), b.spPlus(loop, 28, 0x1010)));
+  b.function.appendStore(loop, 0x1014, Type::integer(32), b.i64(0x9000), loaded);
+  b.function.appendCondBranch(
+      loop, 0x1018, b.function.binary(ExprOp::CmpNe, b.read(loop, b.reg("x0"), 0x1018), b.i64(0)),
+      body, exit);
+
+  b.function.appendStore(body, 0x1020, Type::integer(32), b.spPlus(body, 28, 0x1020),
+                         b.function.constant(Type::integer(32), 1));
+  b.function.appendBranch(body, 0x1024, loop);
+  b.function.appendReturn(exit, 0x1030);
+
+  b.atCfg();
+  runToSsa(b.function);
+  REQUIRE(verifiesCleanAt(b.function, Maturity::Ssa));
+
+  bool sawLoad = false;
+  for (const il::OpId opId : b.function.block(loop).ops) {
+    sawLoad = sawLoad || b.function.op(opId).code == OpCode::Load;
+  }
+  CHECK(sawLoad);
+}
+
+//   entry: sp -= 0x80; store:i32 7 -> [sp+28]; br mid
+//   mid:   store:i32 99 -> [x1]; br tail
+//   tail:  w1 = load:i32 [sp+28]; store:i32 w1 -> [0x9000]; ret
+// When zero stack addresses escape and the slot is below entry(sp), [x1]
+// cannot alias [sp+28].
+TEST_CASE("unknown-pointer store does not block cross-block forwarding of unescaped local slot",
+          "[passes][stackprop]") {
+  Builder b;
+  const BlockId entry = b.block(0x1000);
+  const BlockId mid = b.block(0x1010);
+  const BlockId tail = b.block(0x1020);
+
+  b.prologue(entry);
+  b.function.appendStore(entry, 0x1004, Type::integer(32), b.spPlus(entry, 28, 0x1004),
+                         b.function.constant(Type::integer(32), 7));
+  b.function.appendBranch(entry, 0x1008, mid);
+
+  b.function.appendStore(mid, 0x1010, Type::integer(32), b.read(mid, b.reg("x1"), 0x1010),
+                         b.function.constant(Type::integer(32), 99));
+  b.function.appendBranch(mid, 0x1014, tail);
+
+  const ExprId loaded =
+      b.function.valueRef(b.function.appendLoad(tail, 0x1020, Type::integer(32), b.spPlus(tail, 28, 0x1020)));
+  b.function.appendStore(tail, 0x1024, Type::integer(32), b.i64(0x9000), loaded);
+  b.function.appendReturn(tail, 0x1028);
+
+  b.atCfg();
+  runToSsa(b.function);
+  REQUIRE(verifiesCleanAt(b.function, Maturity::Ssa));
+
+  bool sawLoad = false;
+  uint64_t storedVal = 0;
+  bool storedConst = false;
+  for (const il::OpId opId : b.function.block(tail).ops) {
+    const il::Op& op = b.function.op(opId);
+    if (op.code == OpCode::Load) {
+      sawLoad = true;
+    } else if (op.code == OpCode::Store) {
+      storedConst = b.function.asConstant(b.function.operands(op)[1], storedVal);
+    }
+  }
+  CHECK(!sawLoad);
+  CHECK(storedConst);
+  CHECK(storedVal == 7);
+}
+
+// Same as above, except `entry` escapes `[sp+28]` into `[x2]` or `mid` writes
+// through a dynamic stack address `[sp + x1]`: the unknown store MUST bar
+// forwarding.
+TEST_CASE("dynamic stack-pointer store bars cross-block forwarding", "[passes][stackprop]") {
+  Builder b;
+  const BlockId entry = b.block(0x1000);
+  const BlockId mid = b.block(0x1010);
+  const BlockId tail = b.block(0x1020);
+
+  b.prologue(entry);
+  b.function.appendStore(entry, 0x1004, Type::integer(32), b.spPlus(entry, 28, 0x1004),
+                         b.function.constant(Type::integer(32), 7));
+  b.function.appendBranch(entry, 0x1008, mid);
+
+  const ExprId dynAddr =
+      b.function.binary(ExprOp::Add, b.read(mid, b.reg("sp"), 0x1010), b.read(mid, b.reg("x1"), 0x1010));
+  b.function.appendStore(mid, 0x1014, Type::integer(32), dynAddr,
+                         b.function.constant(Type::integer(32), 99));
+  b.function.appendBranch(mid, 0x1018, tail);
+
+  const ExprId loaded =
+      b.function.valueRef(b.function.appendLoad(tail, 0x1020, Type::integer(32), b.spPlus(tail, 28, 0x1020)));
+  b.function.appendStore(tail, 0x1024, Type::integer(32), b.i64(0x9000), loaded);
+  b.function.appendReturn(tail, 0x1028);
+
+  b.atCfg();
+  runToSsa(b.function);
+  REQUIRE(verifiesCleanAt(b.function, Maturity::Ssa));
+
+  bool sawLoad = false;
+  for (const il::OpId opId : b.function.block(tail).ops) {
+    sawLoad = sawLoad || b.function.op(opId).code == OpCode::Load;
+  }
+  CHECK(sawLoad);
+}
+
+TEST_CASE("a call between dominating stack store and cross-block load bars forwarding",
+          "[passes][stackprop]") {
+  Builder b;
+  const BlockId entry = b.block(0x1000);
+  const BlockId tail = b.block(0x1010);
+
+  b.prologue(entry);
+  b.function.appendStore(entry, 0x1004, Type::integer(32), b.spPlus(entry, 28, 0x1004),
+                         b.function.constant(Type::integer(32), 7));
+  b.function.appendCall(entry, 0x1008, b.i64(0x8000));
+  b.function.appendBranch(entry, 0x100c, tail);
+
+  const ExprId loaded =
+      b.function.valueRef(b.function.appendLoad(tail, 0x1010, Type::integer(32), b.spPlus(tail, 28, 0x1010)));
+  b.function.appendStore(tail, 0x1014, Type::integer(32), b.i64(0x9000), loaded);
+  b.function.appendReturn(tail, 0x1018);
+
+  b.atCfg();
+  runToSsa(b.function);
+  REQUIRE(verifiesCleanAt(b.function, Maturity::Ssa));
+
+  bool sawLoad = false;
+  for (const il::OpId opId : b.function.block(tail).ops) {
+    sawLoad = sawLoad || b.function.op(opId).code == OpCode::Load;
+  }
+  CHECK(sawLoad);
+}
+
 }  // namespace

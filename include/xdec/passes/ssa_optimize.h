@@ -30,11 +30,13 @@
 #pragma once
 
 #include <memory>
+#include <string>
 
 #include "xdec/pass/pass.h"
 
 namespace xdec::passes {
 
-[[nodiscard]] std::unique_ptr<pass::Pass> makeSsaOptimizePass();
+[[nodiscard]] std::unique_ptr<pass::Pass> makeSsaOptimizePass(
+    std::string name = "ssa-optimize");
 
 }  // namespace xdec::passes

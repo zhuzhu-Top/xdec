@@ -3,10 +3,13 @@
 #include "xdec/passes/stack_prop.h"
 
 #include <algorithm>
+#include <unordered_map>
 #include <unordered_set>
 #include <utility>
 #include <vector>
 
+#include "xdec/analysis/dominators.h"
+#include "xdec/analysis/stack_escape.h"
 #include "xdec/analysis/stack_frame.h"
 #include "xdec/il/function.h"
 
@@ -15,6 +18,64 @@
 namespace xdec::passes {
 
 namespace {
+
+[[nodiscard]] bool exprReferencesEntryReg(const il::Function& function, il::ExprId root,
+                                          il::RegId targetReg) {
+  if (!root.valid() || !targetReg.valid()) {
+    return false;
+  }
+  std::vector<il::ExprId> work{root};
+  std::unordered_set<uint32_t> seen;
+  while (!work.empty()) {
+    const il::ExprId id = work.back();
+    work.pop_back();
+    if (!id.valid() || !seen.insert(id.index()).second) {
+      continue;
+    }
+    const il::Expr& expr = function.expr(id);
+    if (expr.op == il::ExprOp::EntryReg &&
+        il::RegId{static_cast<uint32_t>(expr.immediate)} == targetReg) {
+      return true;
+    }
+    for (unsigned i = 0; i < expr.operandCount; ++i) {
+      work.push_back(expr.operands[i]);
+    }
+  }
+  return false;
+}
+
+[[nodiscard]] bool allValuesLiveAndDominate(
+    const il::Function& function, il::ExprId root, const analysis::Dominators& dominators,
+    il::BlockId targetBlock, const std::unordered_set<il::ValueId>& removedValues) {
+  if (!root.valid()) {
+    return false;
+  }
+  std::vector<il::ExprId> work{root};
+  std::unordered_set<uint32_t> seen;
+  while (!work.empty()) {
+    const il::ExprId id = work.back();
+    work.pop_back();
+    if (!id.valid() || !seen.insert(id.index()).second) {
+      continue;
+    }
+    const il::Expr& expr = function.expr(id);
+    if (expr.op == il::ExprOp::Value) {
+      const il::ValueId val{static_cast<uint32_t>(expr.immediate)};
+      if (!function.hasValue(val) || removedValues.contains(val)) {
+        return false;
+      }
+      const il::BlockId defBlock = function.value(val).block;
+      if (!defBlock.valid() || !dominators.dominates(defBlock, targetBlock)) {
+        return false;
+      }
+      continue;
+    }
+    for (unsigned i = 0; i < expr.operandCount; ++i) {
+      work.push_back(expr.operands[i]);
+    }
+  }
+  return true;
+}
 
 /// One remembered memory source: the expression a canonical address holds,
 /// from either a store the block made or a load it already paid for. Load
@@ -41,9 +102,11 @@ class StackProp {
         walkBlock(blockId);
       }
     }
+    const bool localForwarded = applySubstAndRemove(subst_, forwarded_);
+    forwarded_.clear();
+    const bool crossBlockStack = spLeaf_.valid() ? forwardDominatingStackStores() : false;
     const bool globalsForwarded = forwardStoreFreeGlobals();
-    const bool forwarded = applyForwarding();
-    return canonicalized_ || forwarded || globalsForwarded;
+    return canonicalized_ || localForwarded || crossBlockStack || globalsForwarded;
   }
 
  private:
@@ -161,6 +224,254 @@ class StackProp {
     }
   }
 
+  /// Cross-block forwarding for dominating stack stores: when a store in block
+  /// `S` strictly dominates a load in block `L` of the same canonical stack
+  /// slot, and no path from `S` to `L` can clobber that slot, forward the
+  /// stored expression. Clobber availability is computed via linear-time
+  /// forward must-dataflow over the dominated subgraph of `S`.
+  bool forwardDominatingStackStores() {
+    const analysis::Dominators dominators = analysis::Dominators::compute(function_);
+    const auto rpo = dominators.rpo();
+    if (rpo.size() < 2) {
+      return false;
+    }
+
+    uint32_t maxBlockIndex = 0;
+    for (const il::BlockId bid : rpo) {
+      maxBlockIndex = std::max(maxBlockIndex, bid.index());
+    }
+    const std::size_t numBlockSlots = static_cast<std::size_t>(maxBlockIndex) + 1;
+
+    struct MemEvent {
+      std::size_t opIndex = 0;
+      bool isCallOrOpaque = false;
+      bool isOtherStore = false;
+      il::ExprId stackAddress;
+      unsigned size = 0;
+    };
+    struct StackStoreInfo {
+      il::BlockId blockId;
+      std::size_t opIndex = 0;
+      il::ExprId address;
+      il::ExprId data;
+      int64_t delta = 0;
+      unsigned size = 0;
+    };
+    struct StackLoadInfo {
+      il::BlockId blockId;
+      il::OpId opId;
+      std::size_t opIndex = 0;
+      il::ValueId result;
+      il::Type type;
+      unsigned size = 0;
+    };
+
+    std::vector<std::vector<MemEvent>> blockEvents(numBlockSlots);
+    std::vector<StackStoreInfo> stores;
+    std::unordered_map<il::ExprId, std::vector<StackLoadInfo>> loadsByAddr;
+    bool hasDynamicSpEscape = false;
+    const il::RegId spRoot = frame_.stackPointer();
+
+    for (const il::BlockId blockId : rpo) {
+      const auto& ops = function_.block(blockId).ops;
+      auto& events = blockEvents[blockId.index()];
+      for (std::size_t opIdx = 0; opIdx < ops.size(); ++opIdx) {
+        const il::OpId opId = ops[opIdx];
+        const il::Op& op = function_.op(opId);
+        const auto operands = function_.operands(op);
+
+        if (!hasDynamicSpEscape) {
+          for (std::size_t i = 0; i < operands.size(); ++i) {
+            if ((op.code == il::OpCode::Load || op.code == il::OpCode::Store) && i == 0 &&
+                frame_.classify(operands[i]).kind == analysis::AddressKind::StackSlot) {
+              continue;
+            }
+            if (op.code == il::OpCode::Phi ||
+                frame_.classify(operands[i]).kind == analysis::AddressKind::Other) {
+              if (exprReferencesEntryReg(function_, operands[i], spRoot)) {
+                hasDynamicSpEscape = true;
+                break;
+              }
+            }
+          }
+        }
+
+        if (op.code == il::OpCode::Call || op.code == il::OpCode::Intrinsic ||
+            op.code == il::OpCode::Unimplemented) {
+          events.push_back({opIdx, /*isCallOrOpaque=*/true, false, il::ExprId{}, 0});
+        } else if (op.code == il::OpCode::Store && operands.size() >= 2) {
+          const analysis::AddressInfo info = frame_.classify(operands[0]);
+          const unsigned size = op.type.bits() / 8;
+          if (info.kind == analysis::AddressKind::Other) {
+            events.push_back({opIdx, false, /*isOtherStore=*/true, il::ExprId{}, size});
+          } else if (info.kind == analysis::AddressKind::StackSlot && size > 0) {
+            events.push_back({opIdx, false, false, operands[0], size});
+            stores.push_back({blockId, opIdx, operands[0], operands[1], info.delta, size});
+          }
+        } else if (op.code == il::OpCode::Load && !operands.empty()) {
+          const analysis::AddressInfo info = frame_.classify(operands[0]);
+          const unsigned size = op.type.bits() / 8;
+          if (info.kind == analysis::AddressKind::StackSlot && size > 0) {
+            loadsByAddr[operands[0]].push_back(
+                {blockId, opId, opIdx, op.result, op.type, size});
+          }
+        }
+      }
+    }
+
+    if (stores.empty() || loadsByAddr.empty()) {
+      return false;
+    }
+
+    const analysis::StackEscapeMap escapes =
+        analysis::StackEscapeMap::compute(function_, frame_);
+    const bool frameFullyUnescaped = !hasDynamicSpEscape && escapes.regions().empty();
+
+    auto eventClobbers = [&](const MemEvent& ev, il::ExprId slotAddr, unsigned slotSize,
+                             bool spareOtherStores) -> bool {
+      if (ev.isCallOrOpaque) {
+        return true;
+      }
+      if (ev.isOtherStore) {
+        return !spareOtherStores;
+      }
+      return frame_.mayAlias(ev.stackAddress, ev.size, slotAddr, slotSize) !=
+             analysis::AliasResult::No;
+    };
+
+    ValueSubst domSubst;
+    std::vector<std::pair<il::BlockId, il::OpId>> domForwarded;
+    std::unordered_set<il::ValueId> pendingRemoved;
+
+    std::vector<il::BlockId> domBlocks;
+    std::vector<uint8_t> inKilled(numBlockSlots, 0);
+    std::vector<uint8_t> outKilled(numBlockSlots, 0);
+    std::vector<il::BlockId> worklist;
+
+    for (const StackStoreInfo& store : stores) {
+      const auto loadIt = loadsByAddr.find(store.address);
+      if (loadIt == loadsByAddr.end() || dominators.children(store.blockId).empty()) {
+        continue;
+      }
+
+      // Check whether at least one candidate load is strictly dominated by this
+      // store before running any dataflow.
+      bool anyDominatedLoad = false;
+      for (const StackLoadInfo& load : loadIt->second) {
+        if (!pendingRemoved.contains(load.result) &&
+            dominators.strictlyDominates(store.blockId, load.blockId)) {
+          anyDominatedLoad = true;
+          break;
+        }
+      }
+      if (!anyDominatedLoad) {
+        continue;
+      }
+
+      if (!allValuesLiveAndDominate(function_, store.data, dominators, store.blockId,
+                                    pendingRemoved)) {
+        continue;
+      }
+
+      // An unknown-pointer store can never alias a local slot strictly inside
+      // this function's own newly-allocated frame when zero stack addresses
+      // escape and no dynamic `sp`-derived address exists anywhere.
+      const bool spareOtherStores =
+          frameFullyUnescaped && store.delta < 0 &&
+          store.delta <= -static_cast<int64_t>(store.size);
+
+      // The store must survive to the end of its own block.
+      bool killedAfterStore = false;
+      for (const MemEvent& ev : blockEvents[store.blockId.index()]) {
+        if (ev.opIndex > store.opIndex &&
+            eventClobbers(ev, store.address, store.size, spareOtherStores)) {
+          killedAfterStore = true;
+          break;
+        }
+      }
+      if (killedAfterStore) {
+        continue;
+      }
+
+      // Collect the dominator subtree strictly below store.blockId.
+      domBlocks.clear();
+      for (const il::BlockId child : dominators.children(store.blockId)) {
+        domBlocks.push_back(child);
+      }
+      for (std::size_t i = 0; i < domBlocks.size(); ++i) {
+        for (const il::BlockId child : dominators.children(domBlocks[i])) {
+          domBlocks.push_back(child);
+        }
+      }
+
+      // Linear-time forward must-dataflow: propagate clobbers across the
+      // dominated subgraph (re-entering store.blockId re-establishes the store).
+      worklist.clear();
+      for (const il::BlockId bid : domBlocks) {
+        inKilled[bid.index()] = 0;
+        outKilled[bid.index()] = 0;
+        for (const MemEvent& ev : blockEvents[bid.index()]) {
+          if (eventClobbers(ev, store.address, store.size, spareOtherStores)) {
+            outKilled[bid.index()] = 1;
+            worklist.push_back(bid);
+            break;
+          }
+        }
+      }
+      while (!worklist.empty()) {
+        const il::BlockId u = worklist.back();
+        worklist.pop_back();
+        for (const il::BlockId v : function_.block(u).successors) {
+          if (v == store.blockId || !dominators.strictlyDominates(store.blockId, v)) {
+            continue;
+          }
+          if (!inKilled[v.index()]) {
+            inKilled[v.index()] = 1;
+            if (!outKilled[v.index()]) {
+              outKilled[v.index()] = 1;
+              worklist.push_back(v);
+            }
+          }
+        }
+      }
+
+      const il::Type sourceType = function_.expr(store.data).type;
+      for (const StackLoadInfo& load : loadIt->second) {
+        if (pendingRemoved.contains(load.result) ||
+            !dominators.strictlyDominates(store.blockId, load.blockId)) {
+          continue;
+        }
+        if (inKilled[load.blockId.index()]) {
+          continue;
+        }
+        bool killedBeforeLoad = false;
+        for (const MemEvent& ev : blockEvents[load.blockId.index()]) {
+          if (ev.opIndex < load.opIndex &&
+              eventClobbers(ev, store.address, store.size, spareOtherStores)) {
+            killedBeforeLoad = true;
+            break;
+          }
+        }
+        if (killedBeforeLoad) {
+          continue;
+        }
+        if (sourceType == load.type) {
+          domSubst.set(load.result, store.data);
+        } else if (sourceType.isScalarInteger() && load.type.isScalarInteger() &&
+                   sourceType.bits() > load.type.bits()) {
+          domSubst.set(load.result,
+                       function_.cast(il::ExprOp::Trunc, load.type, store.data));
+        } else {
+          continue;
+        }
+        pendingRemoved.insert(load.result);
+        domForwarded.push_back({load.blockId, load.opId});
+      }
+    }
+
+    return applySubstAndRemove(domSubst, domForwarded);
+  }
+
   /// Whole-function reuse of a global load, for the case `walkBlock`'s
   /// per-block reset cannot reach: the same address reloaded from a
   /// different block. Sound whenever nothing anywhere in the function could
@@ -176,10 +487,6 @@ class StackProp {
   bool forwardStoreFreeGlobals() {
     bool clobbered = false;
     std::unordered_set<il::ExprId> storedAddresses;
-    std::unordered_set<il::OpId> alreadyForwarded;
-    for (const auto& [blockId, opId] : forwarded_) {
-      alreadyForwarded.insert(opId);
-    }
     for (const il::BlockId blockId : function_.blockHandles()) {
       for (const il::OpId opId : function_.block(blockId).ops) {
         const il::Op& op = function_.op(opId);
@@ -216,7 +523,7 @@ class StackProp {
     for (const il::BlockId blockId : function_.blockHandles()) {
       for (const il::OpId opId : function_.block(blockId).ops) {
         const il::Op& op = function_.op(opId);
-        if (op.code != il::OpCode::Load || alreadyForwarded.contains(opId)) {
+        if (op.code != il::OpCode::Load) {
           continue;
         }
         const il::ExprId address = function_.operands(op)[0];
@@ -246,35 +553,14 @@ class StackProp {
         globallyForwarded.push_back({blockId, opId});
       }
     }
-    if (globallyForwarded.empty()) {
-      return false;
-    }
-    for (const il::BlockId blockId : function_.blockHandles()) {
-      for (const il::OpId opId : function_.block(blockId).ops) {
-        const auto operands = function_.operands(function_.op(opId));
-        if (operands.empty()) {
-          continue;
-        }
-        std::vector<il::ExprId> rewritten(operands.begin(), operands.end());
-        bool touched = false;
-        for (il::ExprId& operand : rewritten) {
-          const il::ExprId next = globalSubst.apply(function_, operand);
-          touched |= next != operand;
-          operand = next;
-        }
-        if (touched) {
-          function_.setOperands(opId, rewritten);
-        }
-      }
-    }
-    forwarded_.insert(forwarded_.end(), globallyForwarded.begin(), globallyForwarded.end());
-    return true;
+    return applySubstAndRemove(globalSubst, globallyForwarded);
   }
 
   /// Rewrites every use of a forwarded load's value with the stored
   /// expression, then removes the loads themselves.
-  bool applyForwarding() {
-    if (forwarded_.empty()) {
+  bool applySubstAndRemove(ValueSubst& subst,
+                           const std::vector<std::pair<il::BlockId, il::OpId>>& toRemove) {
+    if (toRemove.empty()) {
       return false;
     }
     for (const il::BlockId blockId : function_.blockHandles()) {
@@ -286,7 +572,7 @@ class StackProp {
         std::vector<il::ExprId> rewritten(operands.begin(), operands.end());
         bool touched = false;
         for (il::ExprId& operand : rewritten) {
-          const il::ExprId next = subst_.apply(function_, operand);
+          const il::ExprId next = subst.apply(function_, operand);
           touched |= next != operand;
           operand = next;
         }
@@ -295,7 +581,7 @@ class StackProp {
         }
       }
     }
-    for (const auto& [blockId, opId] : forwarded_) {
+    for (const auto& [blockId, opId] : toRemove) {
       function_.removeOp(blockId, opId);
     }
     return true;

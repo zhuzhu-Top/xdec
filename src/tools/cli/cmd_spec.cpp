@@ -99,19 +99,34 @@ int commandCoverage(std::string_view path, uint64_t limit) {
   std::map<uint32_t, uint64_t> missingGroup;
   std::map<uint32_t, uint32_t> missingExample;
 
-  // Sections rather than segments: the executable segment of a shared object
-  // also holds .rodata, and counting string literals as undecoded instructions
-  // makes the number meaningless.
+  // Prefer mapped code sections over executable segments: an executable
+  // segment of a normal shared object also holds .rodata, and counting string
+  // literals as undecoded instructions makes the number meaningless. When
+  // section headers are stripped or corrupted (e.g. unmapped VAs), fall back
+  // to executable load segments.
+  std::vector<std::pair<uint64_t, uint64_t>> ranges;
   for (const xdec::binary::Section& section : image.sections()) {
     if (!section.code || section.zeroFilled || section.size == 0) {
       continue;
     }
-    std::vector<std::byte> bytes(static_cast<std::size_t>(section.size));
-    if (auto read = image.read(section.va, bytes); !read) {
+    if (!image.memory().directView(section.va, section.size).empty()) {
+      ranges.emplace_back(section.va, section.size);
+    }
+  }
+  if (ranges.empty()) {
+    for (const auto* region : image.executableRegions()) {
+      if (region->fileSize != 0) {
+        ranges.emplace_back(region->va, region->fileSize);
+      }
+    }
+  }
+  for (const auto& [baseVa, rangeSize] : ranges) {
+    std::vector<std::byte> bytes(static_cast<std::size_t>(rangeSize));
+    if (auto read = image.read(baseVa, bytes); !read) {
       continue;
     }
     for (std::size_t offset = 0; offset + width <= bytes.size(); offset += width) {
-      const uint64_t va = section.va + offset;
+      const uint64_t va = baseVa + offset;
       const auto insn = engine.decode(std::span{bytes}.subspan(offset, width), va);
       ++total;
       if (insn.valid) {
