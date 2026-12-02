@@ -46,14 +46,14 @@ void sub_186768(uint64_t arg1 /* unused */, uint64_t arg2) {
   uint64_t _cse133, _cse134, _cse135, _cse136, _cse137, _cse138, _cse139, _cse140, _cse141, _cse142, _cse143, _cse144;
   uint64_t _cse145, _cse146, _cse147, _cse148, _cse149, _cse150, _cse151, _cse152, _cse153, _cse154, _cse155, _cse156;
   uint64_t _cse157, _cse158, _cse159, _cse160, _cse161, _cse162, _cse168, _cse167, _cse166, _cse165, _cse164, _cse163;
-  uint64_t _cse174, _cse173, _cse172, _cse171, _cse170, _cse176, _cse181, _cse180, _cse179, _cse178, _cse177, _cse183;
-  uint64_t _cse189, _cse188, _cse187, _cse186, _cse185, _cse184, _cse195, _cse194, _cse193, _cse192, _cse191, _cse198;
-  uint64_t _cse197, _cse203, _cse202, _cse201, _cse200, _cse199, _cse206, _cse205, _cse211, _cse210, _cse209, _cse208;
-  uint64_t _cse207, _cse214, _cse213, _cse219, _cse218, _cse217, _cse216, _cse215, _cse222, _cse221, _cse223, _cse224;
-  uint64_t _cse225, _cse226, _cse227, _cse228, _cse229, _cse230, _cse231;
+  uint64_t _cse175, _cse174, _cse173, _cse172, _cse171, _cse170, _cse182, _cse181, _cse180, _cse179, _cse178, _cse177;
+  uint64_t _cse189, _cse188, _cse187, _cse186, _cse185, _cse184, _cse197, _cse196, _cse195, _cse194, _cse193, _cse192;
+  uint64_t _cse191, _cse199, _cse206, _cse205, _cse204, _cse203, _cse202, _cse201, _cse200, _cse208, _cse215, _cse214;
+  uint64_t _cse213, _cse212, _cse211, _cse210, _cse209, _cse217, _cse224, _cse223, _cse222, _cse221, _cse220, _cse219;
+  uint64_t _cse218, _cse226, _cse227, _cse228, _cse229, _cse230, _cse231, _cse232, _cse233, _cse234, _cse235;
   uint32_t t60, t62, t64, t66, t88, t126, t175, t177, t178, t180, t181, t183;
   uint32_t t187, t189, t195, t197, t211, t220, t244, t254, t255, t259, t265, t266;
-  uint32_t t267, t271, t272, t276, _cse169, _cse175, _cse182, _cse190, _cse196, _cse204, _cse212, _cse220;
+  uint32_t t267, t271, t272, t276, _cse169, _cse176, _cse183, _cse190, _cse198, _cse207, _cse216, _cse225;
   uint16_t t125;
   uint8_t t170, t185, t190, t192, t193, t200, t202, t203, t205, t206, t207, t209;
   uint8_t t214, t215, t217, t218, t221, t222, t223, t241, t242, t246, t247, t248;
@@ -1373,13 +1373,13 @@ L_0x10001ea0:
     // b524 @0x100020b0
     // b534 @0x10002150
     t245 = (*(uint64_t*)((uint64_t*)((__entry_x25 + 0xe0))));
-    (*(uint32_t*)((uint32_t*)((t245 + t163)))) = (uint32_t)((((uint64_t)((t211 << 0x18)) & 0xffffffff) | ((uint64_t)(((uint32_t)(t216) >> 0x8)) & 0xffffffff)));
+    (*(uint32_t*)((uint32_t*)((t245 + t163)))) = (uint32_t)((((uint64_t)((t211 << 0x18)) | (uint64_t)(((uint32_t)(t216) >> 0x8))) & 0xffffffff));
     // b544 @0x100021f0
     // b554 @0x10002290
     t255 = (*(uint32_t*)((uint32_t*)((t210 - 0x4))));
     // b561 @0x10002300
     // b568 @0x10002370
-    (*(uint32_t*)((uint32_t*)((t245 + 0x4)))) = (uint32_t)((((uint64_t)((t220 << 0x18)) & 0xffffffff) | ((uint64_t)((t211 >> 0x8)) & 0xffffffff)));
+    (*(uint32_t*)((uint32_t*)((t245 + 0x4)))) = (uint32_t)((((uint64_t)((t220 << 0x18)) | (uint64_t)((t211 >> 0x8))) & 0xffffffff));
     // b575 @0x100023e0
     (*(uint64_t*)((uint64_t*)((__entry_x25 + 0x28)))) = (uint64_t)((t255 << 0x18)) & 0xffffffff;
     // b582 @0x10002450
@@ -1387,13 +1387,13 @@ L_0x10001ea0:
     (*(uint64_t*)((uint64_t*)((__entry_x25 + 0x10)))) = t267;
     // b588 @0x100024b0
     // b593 @0x10002500
-    (*(uint32_t*)((uint32_t*)((t245 + 0x8)))) = (uint32_t)((((uint64_t)((t255 << 0x18)) & 0xffffffff) | ((uint64_t)((t220 >> 0x8)) & 0xffffffff)));
+    (*(uint32_t*)((uint32_t*)((t245 + 0x8)))) = (uint32_t)((((uint64_t)((t255 << 0x18)) | (uint64_t)((t220 >> 0x8))) & 0xffffffff));
     // b598 @0x10002550
-    _cse145 = (uint64_t)((t267 << 0x18)) & 0xffffffff;
-    (*(uint64_t*)((uint64_t*)((__entry_x25 + 0x20)))) = _cse145;
-    (*(uint64_t*)((uint64_t*)((__entry_x25 + 0x18)))) = _cse145 | ((uint64_t)((t255 >> 0x8)) & 0xffffffff);
+    _cse145 = t267 << 0x18;
+    (*(uint64_t*)((uint64_t*)((__entry_x25 + 0x20)))) = _cse145 & 0xffffffff;
+    (*(uint64_t*)((uint64_t*)((__entry_x25 + 0x18)))) = (_cse145 | (uint64_t)((t255 >> 0x8))) & 0xffffffff;
     // b603 @0x100025a0
-    (*(uint32_t*)((uint32_t*)((t245 + 0xc)))) = (uint32_t)((((uint64_t)((t267 << 0x18)) & 0xffffffff) | ((uint64_t)((t255 >> 0x8)) & 0xffffffff)));
+    (*(uint32_t*)((uint32_t*)((t245 + 0xc)))) = (uint32_t)((((uint64_t)((t267 << 0x18)) | (uint64_t)((t255 >> 0x8))) & 0xffffffff));
     // b608 @0x100025f0
     (*(uint64_t*)((uint64_t*)((__entry_x25 + 0xe0)))) = t245 + 0x10;
     // b612 @0x10002630
@@ -1433,13 +1433,13 @@ L_0x10002140:
     // b560 @0x100022f0
     // b567 @0x10002360
     t260 = (*(uint64_t*)((uint64_t*)((__entry_x25 + 0xe0))));
-    (*(uint32_t*)((uint32_t*)((t260 + t163)))) = (uint32_t)((((uint64_t)((t244 << 0x10)) & 0xffffffff) | ((uint64_t)(((uint32_t)(t250) >> 0x10)) & 0xffffffff)));
+    (*(uint32_t*)((uint32_t*)((t260 + t163)))) = (uint32_t)((((uint64_t)((t244 << 0x10)) | (uint64_t)(((uint32_t)(t250) >> 0x10))) & 0xffffffff));
     // b574 @0x100023d0
     // b581 @0x10002440
     t266 = (*(uint32_t*)((uint32_t*)((t243 - 0x4))));
     // b587 @0x100024a0
     // b592 @0x100024f0
-    (*(uint32_t*)((uint32_t*)((t260 + 0x4)))) = (uint32_t)((((uint64_t)((t254 << 0x10)) & 0xffffffff) | ((uint64_t)((t244 >> 0x10)) & 0xffffffff)));
+    (*(uint32_t*)((uint32_t*)((t260 + 0x4)))) = (uint32_t)((((uint64_t)((t254 << 0x10)) | (uint64_t)((t244 >> 0x10))) & 0xffffffff));
     // b597 @0x10002540
     (*(uint64_t*)((uint64_t*)((__entry_x25 + 0x28)))) = (uint64_t)((t266 << 0x10)) & 0xffffffff;
     // b602 @0x10002590
@@ -1447,13 +1447,13 @@ L_0x10002140:
     (*(uint64_t*)((uint64_t*)((__entry_x25 + 0x10)))) = t272;
     // b607 @0x100025e0
     // b611 @0x10002620
-    (*(uint32_t*)((uint32_t*)((t260 + 0x8)))) = (uint32_t)((((uint64_t)((t266 << 0x10)) & 0xffffffff) | ((uint64_t)((t254 >> 0x10)) & 0xffffffff)));
+    (*(uint32_t*)((uint32_t*)((t260 + 0x8)))) = (uint32_t)((((uint64_t)((t266 << 0x10)) | (uint64_t)((t254 >> 0x10))) & 0xffffffff));
     // b615 @0x10002660
-    _cse147 = (uint64_t)((t272 << 0x10)) & 0xffffffff;
-    (*(uint64_t*)((uint64_t*)((__entry_x25 + 0x20)))) = _cse147;
-    (*(uint64_t*)((uint64_t*)((__entry_x25 + 0x18)))) = _cse147 | ((uint64_t)((t266 >> 0x10)) & 0xffffffff);
+    _cse147 = t272 << 0x10;
+    (*(uint64_t*)((uint64_t*)((__entry_x25 + 0x20)))) = _cse147 & 0xffffffff;
+    (*(uint64_t*)((uint64_t*)((__entry_x25 + 0x18)))) = (_cse147 | (uint64_t)((t266 >> 0x10))) & 0xffffffff;
     // b619 @0x100026a0
-    (*(uint32_t*)((uint32_t*)((t260 + 0xc)))) = (uint32_t)((((uint64_t)((t272 << 0x10)) & 0xffffffff) | ((uint64_t)((t266 >> 0x10)) & 0xffffffff)));
+    (*(uint32_t*)((uint32_t*)((t260 + 0xc)))) = (uint32_t)((((uint64_t)((t272 << 0x10)) | (uint64_t)((t266 >> 0x10))) & 0xffffffff));
     // b623 @0x100026e0
     (*(uint64_t*)((uint64_t*)((__entry_x25 + 0xe0)))) = t260 + 0x10;
     // b628 @0x10002730
@@ -1488,13 +1488,13 @@ L_0x10002350:
     // b586 @0x10002490
     // b591 @0x100024e0
     t269 = (*(uint64_t*)((uint64_t*)((__entry_x25 + 0xe0))));
-    (*(uint32_t*)((uint32_t*)((t269 + t163)))) = (uint32_t)((((uint64_t)((t259 << 0x8)) & 0xffffffff) | ((uint64_t)(((uint32_t)(t262) >> 0x18)) & 0xffffffff)));
+    (*(uint32_t*)((uint32_t*)((t269 + t163)))) = (uint32_t)((((uint64_t)((t259 << 0x8)) | (uint64_t)(((uint32_t)(t262) >> 0x18))) & 0xffffffff));
     // b596 @0x10002530
     // b601 @0x10002580
     t271 = (*(uint32_t*)((uint32_t*)((t258 - 0x4))));
     // b606 @0x100025d0
     // b610 @0x10002610
-    (*(uint32_t*)((uint32_t*)((t269 + 0x4)))) = (uint32_t)((((uint64_t)((t265 << 0x8)) & 0xffffffff) | ((uint64_t)((t259 >> 0x18)) & 0xffffffff)));
+    (*(uint32_t*)((uint32_t*)((t269 + 0x4)))) = (uint32_t)((((uint64_t)((t265 << 0x8)) | (uint64_t)((t259 >> 0x18))) & 0xffffffff));
     // b614 @0x10002650
     (*(uint64_t*)((uint64_t*)((__entry_x25 + 0x28)))) = (uint64_t)((t271 << 0x8)) & 0xffffffff;
     // b618 @0x10002690
@@ -1502,13 +1502,13 @@ L_0x10002350:
     (*(uint64_t*)((uint64_t*)((__entry_x25 + 0x10)))) = t276;
     // b622 @0x100026d0
     // b627 @0x10002720
-    (*(uint32_t*)((uint32_t*)((t269 + 0x8)))) = (uint32_t)((((uint64_t)((t271 << 0x8)) & 0xffffffff) | ((uint64_t)((t265 >> 0x18)) & 0xffffffff)));
+    (*(uint32_t*)((uint32_t*)((t269 + 0x8)))) = (uint32_t)((((uint64_t)((t271 << 0x8)) | (uint64_t)((t265 >> 0x18))) & 0xffffffff));
     // b631 @0x10002760
-    _cse149 = (uint64_t)((t276 << 0x8)) & 0xffffffff;
-    (*(uint64_t*)((uint64_t*)((__entry_x25 + 0x20)))) = _cse149;
-    (*(uint64_t*)((uint64_t*)((__entry_x25 + 0x18)))) = _cse149 | ((uint64_t)((t271 >> 0x18)) & 0xffffffff);
+    _cse149 = t276 << 0x8;
+    (*(uint64_t*)((uint64_t*)((__entry_x25 + 0x20)))) = _cse149 & 0xffffffff;
+    (*(uint64_t*)((uint64_t*)((__entry_x25 + 0x18)))) = (_cse149 | (uint64_t)((t271 >> 0x18))) & 0xffffffff;
     // b635 @0x100027a0
-    (*(uint32_t*)((uint32_t*)((t269 + 0xc)))) = (uint32_t)((((uint64_t)((t276 << 0x8)) & 0xffffffff) | ((uint64_t)((t271 >> 0x18)) & 0xffffffff)));
+    (*(uint32_t*)((uint32_t*)((t269 + 0xc)))) = (uint32_t)((((uint64_t)((t276 << 0x8)) | (uint64_t)((t271 >> 0x18))) & 0xffffffff));
     // b639 @0x100027e0
     (*(uint64_t*)((uint64_t*)((__entry_x25 + 0xe0)))) = t269 + 0x10;
     // b644 @0x10002830
@@ -1989,25 +1989,25 @@ L_0x10000db0:
   _cse163 = (uint64_t)((uint32_t)(_cse164)) & 0xffffffff;
   (*(uint64_t*)((uint64_t*)((__entry_x25 + 0xd8)))) = ((_cse163 * _cse163) - ((uint64_t)((_cse169 << 0x10)) & 0xffffffff)) + _cse164;
   // b319 @0x100013e0
-  _cse174 = (uint64_t)(t125) << 0x10;
-  _cse175 = (uint32_t)(t144);
-  _cse173 = (_cse174 * ((uint64_t)(_cse175) & 0xffffffff)) >> 0x20;
-  _cse172 = (uint64_t)((uint32_t)((0xc0000000 - ((_cse173 * _cse174) >> 0x20)))) & 0xffffffff;
-  _cse171 = ((_cse172 * _cse173) >> 0x1f) & 0xfffffffe;
-  _cse170 = (uint64_t)(((uint32_t)((((((uint64_t)((uint32_t)((0xc0000000 - ((_cse171 * (((_cse172 * _cse174) >> 0x1f) & 0xfffffffe)) >> 0x20)))) & 0xffffffff) * _cse171) >> 0x20) - 0x1)) >> 0x6)) & 0xffffffff;
-  _cse176 = (uint64_t)((uint32_t)(_cse170)) & 0xffffffff;
-  (*(uint64_t*)((uint64_t*)((__entry_x25 + 0xe0)))) = (_cse170 + (((_cse176 * _cse176) - ((uint64_t)((_cse175 << 0x10)) & 0xffffffff)) + _cse170)) + 0x1;
+  _cse175 = (uint64_t)(t125) << 0x10;
+  _cse176 = (uint32_t)(t144);
+  _cse174 = (_cse175 * ((uint64_t)(_cse176) & 0xffffffff)) >> 0x20;
+  _cse173 = (uint64_t)((uint32_t)((0xc0000000 - ((_cse174 * _cse175) >> 0x20)))) & 0xffffffff;
+  _cse172 = ((_cse173 * _cse174) >> 0x1f) & 0xfffffffe;
+  _cse171 = (uint64_t)(((uint32_t)((((((uint64_t)((uint32_t)((0xc0000000 - ((_cse172 * (((_cse173 * _cse175) >> 0x1f) & 0xfffffffe)) >> 0x20)))) & 0xffffffff) * _cse172) >> 0x20) - 0x1)) >> 0x6)) & 0xffffffff;
+  _cse170 = (uint64_t)((uint32_t)(_cse171)) & 0xffffffff;
+  (*(uint64_t*)((uint64_t*)((__entry_x25 + 0xe0)))) = (((_cse170 * _cse170) + (_cse171 * 0x2)) - ((uint64_t)((_cse176 << 0x10)) & 0xffffffff)) + 0x1;
   // b321 @0x10001400
   (*(uint64_t*)((uint64_t*)((__entry_x25 + 0xe8)))) = (*(uint64_t*)((uint64_t*)(__entry_x25)));
   // b323 @0x10001420
-  _cse181 = (uint64_t)(t125) << 0x10;
-  _cse182 = (uint32_t)(t144);
-  _cse180 = (_cse181 * ((uint64_t)(_cse182) & 0xffffffff)) >> 0x20;
-  _cse179 = (uint64_t)((uint32_t)((0xc0000000 - ((_cse180 * _cse181) >> 0x20)))) & 0xffffffff;
-  _cse178 = ((_cse179 * _cse180) >> 0x1f) & 0xfffffffe;
-  _cse177 = (uint64_t)(((uint32_t)((((((uint64_t)((uint32_t)((0xc0000000 - ((_cse178 * (((_cse179 * _cse181) >> 0x1f) & 0xfffffffe)) >> 0x20)))) & 0xffffffff) * _cse178) >> 0x20) - 0x1)) >> 0x6)) & 0xffffffff;
-  _cse183 = (uint64_t)((uint32_t)(_cse177)) & 0xffffffff;
-  if ((uint32_t)(((_cse177 + (((_cse183 * _cse183) - ((uint64_t)((_cse182 << 0x10)) & 0xffffffff)) + _cse177)) + 0x1)) != 0x0) {
+  _cse182 = (uint64_t)(t125) << 0x10;
+  _cse183 = (uint32_t)(t144);
+  _cse181 = (_cse182 * ((uint64_t)(_cse183) & 0xffffffff)) >> 0x20;
+  _cse180 = (uint64_t)((uint32_t)((0xc0000000 - ((_cse181 * _cse182) >> 0x20)))) & 0xffffffff;
+  _cse179 = ((_cse180 * _cse181) >> 0x1f) & 0xfffffffe;
+  _cse178 = (uint64_t)(((uint32_t)((((((uint64_t)((uint32_t)((0xc0000000 - ((_cse179 * (((_cse180 * _cse182) >> 0x1f) & 0xfffffffe)) >> 0x20)))) & 0xffffffff) * _cse179) >> 0x20) - 0x1)) >> 0x6)) & 0xffffffff;
+  _cse177 = (uint64_t)((uint32_t)(_cse178)) & 0xffffffff;
+  if ((uint32_t)(((((_cse177 * _cse177) + (_cse178 * 0x2)) - ((uint64_t)((_cse183 << 0x10)) & 0xffffffff)) + 0x1)) != 0x0) {
     // b326 @0x10001450
     (*(uint64_t*)((uint64_t*)((__entry_x25 + 0xe8)))) = 0x1;
   }
@@ -2034,37 +2034,40 @@ L_0x10000db0:
   t146 = (*(uint64_t*)((uint64_t*)((__entry_x25 + 0xe8))));
   (*(uint64_t*)((uint64_t*)((__entry_x25 + 0xc8)))) = (uint64_t)(((uint32_t)(t146) << 0x18)) & 0xffffffff;
   // b344 @0x10001570
-  _cse195 = (uint64_t)(t125) << 0x10;
-  _cse196 = (uint32_t)(t144);
-  _cse194 = (_cse195 * ((uint64_t)(_cse196) & 0xffffffff)) >> 0x20;
-  _cse193 = (uint64_t)((uint32_t)((0xc0000000 - ((_cse194 * _cse195) >> 0x20)))) & 0xffffffff;
-  _cse192 = ((_cse193 * _cse194) >> 0x1f) & 0xfffffffe;
-  _cse191 = (uint64_t)(((uint32_t)((((((uint64_t)((uint32_t)((0xc0000000 - ((_cse192 * (((_cse193 * _cse195) >> 0x1f) & 0xfffffffe)) >> 0x20)))) & 0xffffffff) * _cse192) >> 0x20) - 0x1)) >> 0x6)) & 0xffffffff;
-  _cse198 = (uint64_t)((uint32_t)(_cse191)) & 0xffffffff;
-  _cse197 = ((_cse198 * _cse198) - ((uint64_t)((_cse196 << 0x10)) & 0xffffffff)) + _cse191;
-  (*(uint64_t*)((uint64_t*)((__entry_x25 + 0xd0)))) = (((_cse191 + _cse197) + 0x1) ^ _cse197) & 0xffffffff;
+  _cse197 = (uint64_t)(t125) << 0x10;
+  _cse198 = (uint32_t)(t144);
+  _cse196 = (_cse197 * ((uint64_t)(_cse198) & 0xffffffff)) >> 0x20;
+  _cse195 = (uint64_t)((uint32_t)((0xc0000000 - ((_cse196 * _cse197) >> 0x20)))) & 0xffffffff;
+  _cse194 = ((_cse195 * _cse196) >> 0x1f) & 0xfffffffe;
+  _cse193 = (uint64_t)(((uint32_t)((((((uint64_t)((uint32_t)((0xc0000000 - ((_cse194 * (((_cse195 * _cse197) >> 0x1f) & 0xfffffffe)) >> 0x20)))) & 0xffffffff) * _cse194) >> 0x20) - 0x1)) >> 0x6)) & 0xffffffff;
+  _cse192 = (uint64_t)((uint32_t)(_cse193)) & 0xffffffff;
+  _cse191 = _cse192 * _cse192;
+  _cse199 = (uint64_t)((_cse198 << 0x10)) & 0xffffffff;
+  (*(uint64_t*)((uint64_t*)((__entry_x25 + 0xd0)))) = ((((_cse191 + (_cse193 * 0x2)) - _cse199) + 0x1) ^ ((_cse191 - _cse199) + _cse193)) & 0xffffffff;
   // b346 @0x10001590
   t147 = (*(uint64_t*)((uint64_t*)((__entry_x25 + 0xc0))));
   // b348 @0x100015b0
-  _cse203 = (uint64_t)(t125) << 0x10;
-  _cse204 = (uint32_t)(t144);
-  _cse202 = (_cse203 * ((uint64_t)(_cse204) & 0xffffffff)) >> 0x20;
-  _cse201 = (uint64_t)((uint32_t)((0xc0000000 - ((_cse202 * _cse203) >> 0x20)))) & 0xffffffff;
-  _cse200 = ((_cse201 * _cse202) >> 0x1f) & 0xfffffffe;
-  _cse199 = (uint64_t)(((uint32_t)((((((uint64_t)((uint32_t)((0xc0000000 - ((_cse200 * (((_cse201 * _cse203) >> 0x1f) & 0xfffffffe)) >> 0x20)))) & 0xffffffff) * _cse200) >> 0x20) - 0x1)) >> 0x6)) & 0xffffffff;
-  _cse206 = (uint64_t)((uint32_t)(_cse199)) & 0xffffffff;
-  _cse205 = ((_cse206 * _cse206) - ((uint64_t)((_cse204 << 0x10)) & 0xffffffff)) + _cse199;
-  (*(uint64_t*)((uint64_t*)((__entry_x25 + 0xc0)))) = ((uint64_t)(((uint32_t)(t146) << 0x18)) & 0xffffffff) | (((((_cse199 + _cse205) + 0x1) ^ _cse205) & 0xffffffff) & t147);
+  _cse206 = (uint64_t)(t125) << 0x10;
+  _cse207 = (uint32_t)(t144);
+  _cse205 = (_cse206 * ((uint64_t)(_cse207) & 0xffffffff)) >> 0x20;
+  _cse204 = (uint64_t)((uint32_t)((0xc0000000 - ((_cse205 * _cse206) >> 0x20)))) & 0xffffffff;
+  _cse203 = ((_cse204 * _cse205) >> 0x1f) & 0xfffffffe;
+  _cse202 = (uint64_t)(((uint32_t)((((((uint64_t)((uint32_t)((0xc0000000 - ((_cse203 * (((_cse204 * _cse206) >> 0x1f) & 0xfffffffe)) >> 0x20)))) & 0xffffffff) * _cse203) >> 0x20) - 0x1)) >> 0x6)) & 0xffffffff;
+  _cse201 = (uint64_t)((uint32_t)(_cse202)) & 0xffffffff;
+  _cse200 = _cse201 * _cse201;
+  _cse208 = (uint64_t)((_cse207 << 0x10)) & 0xffffffff;
+  (*(uint64_t*)((uint64_t*)((__entry_x25 + 0xc0)))) = ((uint64_t)(((uint32_t)(t146) << 0x18)) | (t147 & ((((_cse200 + (_cse202 * 0x2)) - _cse208) + 0x1) ^ ((_cse200 - _cse208) + _cse202)))) & 0xffffffff;
   // b350 @0x100015d0
-  _cse211 = (uint64_t)(t125) << 0x10;
-  _cse212 = (uint32_t)(t144);
-  _cse210 = (_cse211 * ((uint64_t)(_cse212) & 0xffffffff)) >> 0x20;
-  _cse209 = (uint64_t)((uint32_t)((0xc0000000 - ((_cse210 * _cse211) >> 0x20)))) & 0xffffffff;
-  _cse208 = ((_cse209 * _cse210) >> 0x1f) & 0xfffffffe;
-  _cse207 = (uint64_t)(((uint32_t)((((((uint64_t)((uint32_t)((0xc0000000 - ((_cse208 * (((_cse209 * _cse211) >> 0x1f) & 0xfffffffe)) >> 0x20)))) & 0xffffffff) * _cse208) >> 0x20) - 0x1)) >> 0x6)) & 0xffffffff;
-  _cse214 = (uint64_t)((uint32_t)(_cse207)) & 0xffffffff;
-  _cse213 = ((_cse214 * _cse214) - ((uint64_t)((_cse212 << 0x10)) & 0xffffffff)) + _cse207;
-  (*(uint32_t*)((uint32_t*)((t145 - 0xc)))) = (uint32_t)((((uint64_t)(((uint32_t)(t146) << 0x18)) & 0xffffffff) | (((((_cse207 + _cse213) + 0x1) ^ _cse213) & 0xffffffff) & t147)));
+  _cse215 = (uint64_t)(t125) << 0x10;
+  _cse216 = (uint32_t)(t144);
+  _cse214 = (_cse215 * ((uint64_t)(_cse216) & 0xffffffff)) >> 0x20;
+  _cse213 = (uint64_t)((uint32_t)((0xc0000000 - ((_cse214 * _cse215) >> 0x20)))) & 0xffffffff;
+  _cse212 = ((_cse213 * _cse214) >> 0x1f) & 0xfffffffe;
+  _cse211 = (uint64_t)(((uint32_t)((((((uint64_t)((uint32_t)((0xc0000000 - ((_cse212 * (((_cse213 * _cse215) >> 0x1f) & 0xfffffffe)) >> 0x20)))) & 0xffffffff) * _cse212) >> 0x20) - 0x1)) >> 0x6)) & 0xffffffff;
+  _cse210 = (uint64_t)((uint32_t)(_cse211)) & 0xffffffff;
+  _cse209 = _cse210 * _cse210;
+  _cse217 = (uint64_t)((_cse216 << 0x10)) & 0xffffffff;
+  (*(uint32_t*)((uint32_t*)((t145 - 0xc)))) = (uint32_t)((((uint64_t)(((uint32_t)(t146) << 0x18)) | (t147 & ((((_cse209 + (_cse211 * 0x2)) - _cse217) + 0x1) ^ ((_cse209 - _cse217) + _cse211)))) & 0xffffffff));
   // b352 @0x100015f0
   (*(uint32_t*)((uint32_t*)((__entry_x24 + 0x4)))) = (*(uint32_t*)((uint32_t*)((t145 - 0xc))));
   // b354 @0x10001610
@@ -2073,39 +2076,40 @@ L_0x10000db0:
   t0 = 0x171880;
   t1 = 0x0;
   t2 = 0x27f;
-  _cse219 = (uint64_t)(t125) << 0x10;
-  _cse220 = (uint32_t)(t144);
-  _cse218 = (_cse219 * ((uint64_t)(_cse220) & 0xffffffff)) >> 0x20;
-  _cse217 = (uint64_t)((uint32_t)((0xc0000000 - ((_cse218 * _cse219) >> 0x20)))) & 0xffffffff;
-  _cse216 = ((_cse217 * _cse218) >> 0x1f) & 0xfffffffe;
-  _cse215 = (uint64_t)(((uint32_t)((((((uint64_t)((uint32_t)((0xc0000000 - ((_cse216 * (((_cse217 * _cse219) >> 0x1f) & 0xfffffffe)) >> 0x20)))) & 0xffffffff) * _cse216) >> 0x20) - 0x1)) >> 0x6)) & 0xffffffff;
-  _cse222 = (uint64_t)((uint32_t)(_cse215)) & 0xffffffff;
-  _cse221 = ((_cse222 * _cse222) - ((uint64_t)((_cse220 << 0x10)) & 0xffffffff)) + _cse215;
-  t3 = ((uint64_t)(((uint32_t)(t146) << 0x18)) & 0xffffffff) | (((((_cse215 + _cse221) + 0x1) ^ _cse221) & 0xffffffff) & t147);
+  _cse224 = (uint64_t)(t125) << 0x10;
+  _cse225 = (uint32_t)(t144);
+  _cse223 = (_cse224 * ((uint64_t)(_cse225) & 0xffffffff)) >> 0x20;
+  _cse222 = (uint64_t)((uint32_t)((0xc0000000 - ((_cse223 * _cse224) >> 0x20)))) & 0xffffffff;
+  _cse221 = ((_cse222 * _cse223) >> 0x1f) & 0xfffffffe;
+  _cse220 = (uint64_t)(((uint32_t)((((((uint64_t)((uint32_t)((0xc0000000 - ((_cse221 * (((_cse222 * _cse224) >> 0x1f) & 0xfffffffe)) >> 0x20)))) & 0xffffffff) * _cse221) >> 0x20) - 0x1)) >> 0x6)) & 0xffffffff;
+  _cse219 = (uint64_t)((uint32_t)(_cse220)) & 0xffffffff;
+  _cse218 = _cse219 * _cse219;
+  _cse226 = (uint64_t)((_cse225 << 0x10)) & 0xffffffff;
+  t3 = ((uint64_t)(((uint32_t)(t146) << 0x18)) | (t147 & ((((_cse218 + (_cse220 * 0x2)) - _cse226) + 0x1) ^ ((_cse218 - _cse226) + _cse220)))) & 0xffffffff;
   t4 = 0x1;
   t5 = 0x0;
   t6 = 0x19;
 L_0x10000cc0:
   // b205 @0x10000cc0
-  _cse223 = __entry_x25 + 0xf0;
-  t92 = (*(uint64_t*)((uint64_t*)(_cse223)));
-  _cse224 = __entry_x25 + 0xc8;
-  t93 = (*(uint64_t*)((uint64_t*)(_cse224)));
-  _cse225 = __entry_x25 + 0xc0;
-  (*(uint64_t*)((uint64_t*)((__entry_x25 + 0x40)))) = (*(uint64_t*)((uint64_t*)(_cse225)));
+  _cse227 = __entry_x25 + 0xf0;
+  t92 = (*(uint64_t*)((uint64_t*)(_cse227)));
+  _cse228 = __entry_x25 + 0xc8;
+  t93 = (*(uint64_t*)((uint64_t*)(_cse228)));
+  _cse229 = __entry_x25 + 0xc0;
+  (*(uint64_t*)((uint64_t*)((__entry_x25 + 0x40)))) = (*(uint64_t*)((uint64_t*)(_cse229)));
   (*(uint64_t*)((uint64_t*)((__entry_x25 + 0x48)))) = t93;
-  _cse226 = __entry_x25 + 0xd8;
-  t94 = (*(uint64_t*)((uint64_t*)(_cse226)));
-  _cse227 = __entry_x25 + 0xd0;
-  (*(uint64_t*)((uint64_t*)((__entry_x25 + 0x50)))) = (*(uint64_t*)((uint64_t*)(_cse227)));
+  _cse230 = __entry_x25 + 0xd8;
+  t94 = (*(uint64_t*)((uint64_t*)(_cse230)));
+  _cse231 = __entry_x25 + 0xd0;
+  (*(uint64_t*)((uint64_t*)((__entry_x25 + 0x50)))) = (*(uint64_t*)((uint64_t*)(_cse231)));
   (*(uint64_t*)((uint64_t*)((__entry_x25 + 0x58)))) = t94;
-  _cse228 = __entry_x25 + 0xe8;
-  t95 = (*(uint64_t*)((uint64_t*)(_cse228)));
-  _cse229 = __entry_x25 + 0xe0;
-  (*(uint64_t*)((uint64_t*)((__entry_x25 + 0x60)))) = (*(uint64_t*)((uint64_t*)(_cse229)));
+  _cse232 = __entry_x25 + 0xe8;
+  t95 = (*(uint64_t*)((uint64_t*)(_cse232)));
+  _cse233 = __entry_x25 + 0xe0;
+  (*(uint64_t*)((uint64_t*)((__entry_x25 + 0x60)))) = (*(uint64_t*)((uint64_t*)(_cse233)));
   (*(uint64_t*)((uint64_t*)((__entry_x25 + 0x68)))) = t95;
-  _cse230 = __entry_x25 + 0xf8;
-  t96 = (*(uint64_t*)((uint64_t*)(_cse230)));
+  _cse234 = __entry_x25 + 0xf8;
+  t96 = (*(uint64_t*)((uint64_t*)(_cse234)));
   (*(uint64_t*)((uint64_t*)((__entry_x25 + 0x78)))) = t96;
   t97 = (*(uint64_t*)((uint64_t*)((t92 + 0x8))));
   (*(uint64_t*)((uint64_t*)((__entry_x25 + 0x80)))) = (*(uint64_t*)((uint64_t*)(t92)));
@@ -2120,21 +2124,21 @@ L_0x10000cc0:
   (*(uint64_t*)((uint64_t*)((__entry_x25 + 0xb0)))) = (*(uint64_t*)((uint64_t*)((t92 + 0x30))));
   (*(uint64_t*)((uint64_t*)((__entry_x25 + 0xb8)))) = t100;
   t101 = (*(uint64_t*)((uint64_t*)((t92 + 0x48))));
-  (*(uint64_t*)((uint64_t*)(_cse225))) = (*(uint64_t*)((uint64_t*)((t92 + 0x40))));
-  (*(uint64_t*)((uint64_t*)(_cse224))) = t101;
+  (*(uint64_t*)((uint64_t*)(_cse229))) = (*(uint64_t*)((uint64_t*)((t92 + 0x40))));
+  (*(uint64_t*)((uint64_t*)(_cse228))) = t101;
   t102 = (*(uint64_t*)((uint64_t*)((t92 + 0x58))));
-  (*(uint64_t*)((uint64_t*)(_cse227))) = (*(uint64_t*)((uint64_t*)((t92 + 0x50))));
-  (*(uint64_t*)((uint64_t*)(_cse226))) = t102;
+  (*(uint64_t*)((uint64_t*)(_cse231))) = (*(uint64_t*)((uint64_t*)((t92 + 0x50))));
+  (*(uint64_t*)((uint64_t*)(_cse230))) = t102;
   t103 = (*(uint64_t*)((uint64_t*)((t92 + 0x68))));
-  (*(uint64_t*)((uint64_t*)(_cse229))) = (*(uint64_t*)((uint64_t*)((t92 + 0x60))));
-  (*(uint64_t*)((uint64_t*)(_cse228))) = t103;
+  (*(uint64_t*)((uint64_t*)(_cse233))) = (*(uint64_t*)((uint64_t*)((t92 + 0x60))));
+  (*(uint64_t*)((uint64_t*)(_cse232))) = t103;
   t104 = (*(uint64_t*)((uint64_t*)((t92 + 0x78))));
-  (*(uint64_t*)((uint64_t*)(_cse223))) = (*(uint64_t*)((uint64_t*)((t92 + 0x70))));
-  (*(uint64_t*)((uint64_t*)(_cse230))) = t104;
+  (*(uint64_t*)((uint64_t*)(_cse227))) = (*(uint64_t*)((uint64_t*)((t92 + 0x70))));
+  (*(uint64_t*)((uint64_t*)(_cse234))) = t104;
   (*(uint64_t*)((uint64_t*)((__entry_x25 + 0x70)))) = t92;
   t105 = sub_16e25c(__entry_x27, t0, t1, t2, t3, t4, t5, t6);
-  _cse231 = t96 + 0x10;
-  t106 = (*(uint64_t*)((uint64_t*)((((uint64_t)((*(uint16_t*)((uint16_t*)(_cse231)))) << 0x3) + 0x63000000))));
-  (*(uint64_t*)((uint64_t*)((__entry_x27 + 0x8)))) = _cse231;
+  _cse235 = t96 + 0x10;
+  t106 = (*(uint64_t*)((uint64_t*)((((uint64_t)((*(uint16_t*)((uint16_t*)(_cse235)))) << 0x3) + 0x63000000))));
+  (*(uint64_t*)((uint64_t*)((__entry_x27 + 0x8)))) = _cse235;
   __xdec_unimplemented("unresolved indirect branch at 0x187614 to %1909 = load:i64 add:i64(shl:i64(zext:i64(val:i16(%1907)), const:i64(0x3)), const:i64(0x63000000))");
 }
