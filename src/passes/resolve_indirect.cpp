@@ -631,7 +631,7 @@ class ResolveIndirect final : public pass::FunctionPass {
         (table.signedOffsets ? static_cast<uint64_t>(signExtend(entry, table.entryBits))
                              : entry)
         << table.offsetShift;
-    const uint64_t va = table.relative ? table.anchor + offset : entry;
+    const uint64_t va = table.relative ? table.anchor + offset : (entry + table.entryBias);
     if (va % 4 != 0) {
       return kNoTarget;
     }

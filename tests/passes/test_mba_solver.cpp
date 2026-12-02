@@ -193,6 +193,34 @@ TEST_CASE("Layer 1 SiMBA solves multi-variable linear MBA and opaque constants w
     const ExprId out = xdec::passes::simplifyLinearMba(f.fn, expr);
     CHECK(out == x);
   }
+
+  SECTION("shift-factored constant MBA (MSB=0 and MSB=1): (x+C) - (2C & (x<<1)) -> x^C, (x^C) + (2C & (x<<1)) -> x+C") {
+    const ExprId x32 = f.reg("x0", 32);
+    const ExprId y32 = f.reg("x1", 32);
+    for (const uint32_t cVal : {0x3385c93du, 0xf79ceee7u, 0x27d63d9du}) {
+      const uint32_t c2Val = cVal << 1;
+      const ExprId c = f.k(cVal, 32);
+      const ExprId c2 = f.k(c2Val, 32);
+      const ExprId shiftedAnd = f.band(c2, f.shl(x32, f.k(1, 32)));
+
+      const ExprId xorViaAdd = f.sub(f.add(x32, c), shiftedAnd);
+      const ExprId xorOut = xdec::passes::simplifyAlgebra(f.fn, xorViaAdd);
+      REQUIRE(f.fn.expr(xorOut).op == ExprOp::Xor);
+      f.assertBitExact(xorViaAdd, xorOut, {x32});
+
+      const ExprId addViaXor = f.add(f.bxor(x32, c), shiftedAnd);
+      const ExprId addOut = xdec::passes::simplifyAlgebra(f.fn, addViaXor);
+      REQUIRE(f.fn.expr(addOut).op == ExprOp::Add);
+      f.assertBitExact(addViaXor, addOut, {x32});
+    }
+
+    // Two-variable shifted AND factoring: (x + y) - ((x << 1) & (y << 1)) -> x ^ y
+    const ExprId varShiftMba =
+        f.sub(f.add(x32, y32), f.band(f.shl(x32, f.k(1, 32)), f.shl(y32, f.k(1, 32))));
+    const ExprId varOut = xdec::passes::simplifyAlgebra(f.fn, varShiftMba);
+    REQUIRE(f.fn.expr(varOut).op == ExprOp::Xor);
+    f.assertBitExact(varShiftMba, varOut, {x32, y32});
+  }
 }
 
 TEST_CASE("Layer 1 soundness: arithmetic inside binary bitwise ops and non-uniform masks are never mis-folded",

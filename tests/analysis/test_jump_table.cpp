@@ -105,6 +105,32 @@ TEST_CASE("a packed small-entry table: anchor + (zext(load16) << 2), casts unwra
   CHECK(table->offsetShift == 2);
 }
 
+TEST_CASE("a biased pointer table: load64(base + index*8) - 4 and + 8",
+          "[analysis][jump-table]") {
+  Fixture f;
+  const ExprId scaled = f.function.binary(ExprOp::Shl, f.anyIndex(), f.i64(3));
+  const ExprId address = f.function.binary(ExprOp::Add, scaled, f.i64(0x100160000));
+  const ExprId loaded = f.load64(address);
+
+  const ExprId subTarget = f.function.binary(ExprOp::Sub, loaded, f.i64(4));
+  const auto subTable = matchJumpTable(f.function, subTarget);
+  REQUIRE(subTable.has_value());
+  CHECK(subTable->base == 0x100160000);
+  CHECK(subTable->stride == 8);
+  CHECK(subTable->entryBits == 64);
+  CHECK(!subTable->relative);
+  CHECK(subTable->entryBias == static_cast<uint64_t>(-4LL));
+
+  const ExprId addTarget = f.function.binary(ExprOp::Add, loaded, f.i64(8));
+  const auto addTable = matchJumpTable(f.function, addTarget);
+  REQUIRE(addTable.has_value());
+  CHECK(addTable->base == 0x100160000);
+  CHECK(addTable->stride == 8);
+  CHECK(addTable->entryBits == 64);
+  CHECK(!addTable->relative);
+  CHECK(addTable->entryBias == 8);
+}
+
 TEST_CASE("a data-dependent address is not a table", "[analysis][jump-table]") {
   Fixture f;
   const ExprId address =

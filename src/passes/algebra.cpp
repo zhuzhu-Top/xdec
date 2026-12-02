@@ -368,6 +368,32 @@ class Algebra {
     if (const il::ExprId shift = matchMaskedShift(function_, expr); shift.valid()) {
       return shift;
     }
+    // Shift factoring: (x << k) & mask -> (x & (mask >>u k)) << k when mask's
+    // low k bits are zero, and (a << k) & (b << k) -> (a & b) << k. Pulls the
+    // left-shift out of bitwise AND so linear MBA solvers see `2 * (x & C)`.
+    if (expr.type.isScalarInteger() && expr.type.bits() > 1 && expr.type.bits() <= 64) {
+      const unsigned bits = expr.type.bits();
+      const il::Expr lhsExpr = function_.expr(x);
+      const il::Expr rhsExpr = function_.expr(y);
+      uint64_t amt = 0;
+      if (lhsExpr.op == il::ExprOp::Shl && pred_.constant(lhsExpr.operands[1], amt) &&
+          amt > 0 && amt < bits) {
+        if (pred_.constant(y, k2) && k2 != 0 && (k2 & lowMask(static_cast<unsigned>(amt))) == 0) {
+          const uint64_t unshifted = zeroExtend(k2 >> amt, bits);
+          const il::ExprId inner =
+              function_.binary(il::ExprOp::And, lhsExpr.operands[0],
+                               function_.constant(expr.type, unshifted));
+          return function_.binary(il::ExprOp::Shl, inner, lhsExpr.operands[1]);
+        }
+        uint64_t amt2 = 0;
+        if (rhsExpr.op == il::ExprOp::Shl && pred_.constant(rhsExpr.operands[1], amt2) &&
+            amt2 == amt) {
+          const il::ExprId inner =
+              function_.binary(il::ExprOp::And, lhsExpr.operands[0], rhsExpr.operands[0]);
+          return function_.binary(il::ExprOp::Shl, inner, lhsExpr.operands[1]);
+        }
+      }
+    }
     // The errno idiom's `hi` half, once fold.cpp's lazy-flag folding has
     // turned `cset hi` into `(sum <u a) & (sum != 0)`.
     if (const il::ExprId carry = matchCarryCompare(function_, expr); carry.valid()) {

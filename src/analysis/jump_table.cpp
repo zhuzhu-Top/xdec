@@ -169,6 +169,37 @@ std::optional<JumpTable> matchJumpTable(const il::Function& function, il::ExprId
           }
         }
       }
+
+      // Biased 64-bit pointer table: load64(base + index*stride) + bias.
+      {
+        uint32_t entryBits = 0;
+        bool signedEntries = false;
+        if (auto address = loadTable(function, offset, entryBits, signedEntries, resolve)) {
+          if (entryBits == 64) {
+            return JumpTable{address->base, address->stride, entryBits,
+                             /*relative=*/false, /*anchor=*/0, /*signedOffsets=*/false,
+                             /*offsetShift=*/0, address->index, /*entryBias=*/anchor};
+          }
+        }
+      }
+    }
+  }
+
+  // Biased 64-bit pointer table with subtraction: load64(base + index*stride) - bias.
+  if (expr.op == il::ExprOp::Sub && expr.operandCount == 2) {
+    uint64_t bias = 0;
+    if (singleValueOf(function, resolve, expr.operands[1], bias)) {
+      uint32_t entryBits = 0;
+      bool signedEntries = false;
+      if (auto address =
+              loadTable(function, expr.operands[0], entryBits, signedEntries, resolve)) {
+        if (entryBits == 64) {
+          return JumpTable{address->base, address->stride, entryBits,
+                           /*relative=*/false, /*anchor=*/0, /*signedOffsets=*/false,
+                           /*offsetShift=*/0, address->index,
+                           /*entryBias=*/static_cast<uint64_t>(0ULL - bias)};
+        }
+      }
     }
   }
 

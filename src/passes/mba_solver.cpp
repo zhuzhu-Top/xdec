@@ -1291,6 +1291,114 @@ bool collectPoly2Leaves(const il::Function& fn, il::ExprId id, Poly2Context& ctx
   }
 }
 
+/// Collects all non-trivial constants present anywhere in a LinearMBA sub-DAG
+/// (both arithmetic and bitwise) and normalizes `Shl(And(a, C_mask), k)` to
+/// `Shl(And(a, C_full), k)` whenever another constant `C_full` in the same
+/// expression agrees on the low `bits - k` bits. Exact because `<< k` shifts
+/// out the top `k` bits.
+void collectAllMbaConstants(const il::Function& fn, il::ExprId id, il::Type ty,
+                            std::vector<uint64_t>& out,
+                            std::unordered_set<uint32_t>& seen) {
+  if (!id.valid() || seen.size() >= kMaxVisitedNodes || !seen.insert(id.index()).second) {
+    return;
+  }
+  const il::Expr& e = fn.expr(id);
+  if (e.type != ty) {
+    return;
+  }
+  uint64_t c = 0;
+  if (fn.asConstant(id, c)) {
+    const uint64_t m = modWidth(c, ty.bits());
+    if (m != 0 && m != allOnes(ty.bits()) &&
+        std::find(out.begin(), out.end(), m) == out.end()) {
+      out.push_back(m);
+    }
+    return;
+  }
+  switch (e.op) {
+    case il::ExprOp::Add:
+    case il::ExprOp::Sub:
+    case il::ExprOp::Neg:
+    case il::ExprOp::Not:
+    case il::ExprOp::And:
+    case il::ExprOp::Or:
+    case il::ExprOp::Xor:
+    case il::ExprOp::Mul:
+      for (unsigned i = 0; i < e.operandCount; ++i) {
+        collectAllMbaConstants(fn, e.operands[i], ty, out, seen);
+      }
+      break;
+    case il::ExprOp::Shl:
+      collectAllMbaConstants(fn, e.operands[0], ty, out, seen);
+      break;
+    default:
+      break;
+  }
+}
+
+[[nodiscard]] il::ExprId unifyShiftedMasks(il::Function& fn, il::ExprId id, il::Type ty,
+                                           const std::vector<uint64_t>& allConsts,
+                                           std::unordered_map<uint32_t, il::ExprId>& memo) {
+  if (!id.valid()) {
+    return id;
+  }
+  if (const auto it = memo.find(id.index()); it != memo.end()) {
+    return it->second;
+  }
+  const il::Expr e = fn.expr(id);
+  if (e.type != ty || e.operandCount == 0) {
+    return id;
+  }
+  const unsigned bits = ty.bits();
+  if (e.op == il::ExprOp::Shl) {
+    uint64_t amt = 0;
+    if (fn.asConstant(e.operands[1], amt) && amt > 0 && amt < bits) {
+      const il::Expr inner = fn.expr(e.operands[0]);
+      if (inner.op == il::ExprOp::And && inner.type == ty) {
+        const uint64_t keepMask = lowMask(bits - static_cast<unsigned>(amt));
+        for (const int arm : {0, 1}) {
+          uint64_t maskVal = 0;
+          if (!fn.asConstant(inner.operands[arm], maskVal)) {
+            continue;
+          }
+          maskVal = modWidth(maskVal, bits);
+          for (const uint64_t fullC : allConsts) {
+            if (fullC != maskVal && (fullC & keepMask) == (maskVal & keepMask)) {
+              const il::ExprId newAnd =
+                  fn.binary(il::ExprOp::And, inner.operands[arm ^ 1], fn.constant(ty, fullC));
+              const il::ExprId rebuilt = fn.binary(il::ExprOp::Shl, newAnd, e.operands[1]);
+              memo.emplace(id.index(), rebuilt);
+              return rebuilt;
+            }
+          }
+        }
+      }
+    }
+  }
+  switch (e.op) {
+    case il::ExprOp::Add:
+    case il::ExprOp::Sub:
+    case il::ExprOp::Neg:
+    case il::ExprOp::Not:
+    case il::ExprOp::Mul:
+    case il::ExprOp::Shl: {
+      il::Expr rebuilt = e;
+      bool changed = false;
+      for (unsigned i = 0; i < e.operandCount; ++i) {
+        const il::ExprId next = unifyShiftedMasks(fn, e.operands[i], ty, allConsts, memo);
+        changed |= (next != e.operands[i]);
+        rebuilt.operands[i] = next;
+      }
+      const il::ExprId out = changed ? fn.intern(rebuilt) : id;
+      memo.emplace(id.index(), out);
+      return out;
+    }
+    default:
+      memo.emplace(id.index(), id);
+      return id;
+  }
+}
+
 }  // namespace
 
 il::ExprId simplifyLinearMba(il::Function& function, il::ExprId id) {
@@ -1298,12 +1406,27 @@ il::ExprId simplifyLinearMba(il::Function& function, il::ExprId id) {
     return id;
   }
   const il::Type ty = function.expr(id).type;
+
+  // Normalize shifted masks `(x & (C & lowMask(n-k))) << k` to `(x & C) << k`
+  // when `C` already appears elsewhere in the expression (e.g. MSB=1 constant
+  // MBA `(x + C) - ((2*C) & (x << 1))` after shift-factoring).
+  il::ExprId workId = id;
+  if (ty.bits() > 1) {
+    std::vector<uint64_t> allConsts;
+    std::unordered_set<uint32_t> constSeen;
+    collectAllMbaConstants(function, id, ty, allConsts, constSeen);
+    if (allConsts.size() >= 2) {
+      std::unordered_map<uint32_t, il::ExprId> unifyMemo;
+      workId = unifyShiftedMasks(function, id, ty, allConsts, unifyMemo);
+    }
+  }
+
   LinearDag dag;
   dag.type = ty;
   dag.bits = ty.bits();
 
   std::unordered_set<uint64_t> seen;
-  collectLinearLeaves(function, id, /*inBitwise=*/false, kMaxLinearVars, dag, seen);
+  collectLinearLeaves(function, workId, /*inBitwise=*/false, kMaxLinearVars, dag, seen);
   if (dag.overflow || dag.visitedOps < 2 || dag.leaves.empty()) {
     return id;
   }
@@ -1313,7 +1436,7 @@ il::ExprId simplifyLinearMba(il::Function& function, il::ExprId id) {
   for (const il::ExprId leaf : dag.leaves) {
     leafSet.insert(leaf.index());
   }
-  const unsigned origCost = exprOpCost(function, id, leafSet);
+  const unsigned origCost = exprOpCost(function, workId, leafSet);
   if (origCost < 2) {
     return id;
   }
@@ -1323,7 +1446,7 @@ il::ExprId simplifyLinearMba(il::Function& function, il::ExprId id) {
   std::array<uint64_t, kMaxLinearRows> f{};
   for (unsigned m = 0; m < rows; ++m) {
     std::unordered_map<uint64_t, uint64_t> memo;
-    f[m] = evalLinearNode(function, id, false, m, dag, memo);
+    f[m] = evalLinearNode(function, workId, false, m, dag, memo);
   }
 
   const SynthExpr synth = synthesizeFromTruthTable(function, ty, dag.leaves, f);
