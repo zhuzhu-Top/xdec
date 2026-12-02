@@ -266,4 +266,35 @@ TEST_CASE("a phi unions its inputs, and a phi loop concedes gracefully",
   CHECK(set.values()[0] == 0x77);  // the self-edge conceded, the constant won
 }
 
+TEST_CASE("ImageEval resolves unescaped single-store stack spill across a call and rejects escaped slots",
+          "[analysis][image-eval]") {
+  Fixture f;
+  const BlockId b0 = f.block(0x1000);
+  const BlockId b1 = f.block(0x1010);
+  const ExprId sp = f.function.entryReg(f.function.registers().find("sp"));
+  const ExprId unescapedSlot = f.function.binary(ExprOp::Add, sp, f.i64(static_cast<uint64_t>(-0x40)));
+  const ExprId escapedSlot = f.function.binary(ExprOp::Add, sp, f.i64(static_cast<uint64_t>(-0x20)));
+
+  f.function.appendStore(b0, 0x1000, Type::integer(64), unescapedSlot, f.i64(0x10015c080));
+  f.function.appendStore(b0, 0x1004, Type::integer(64), escapedSlot, f.i64(0x10015c100));
+  // Escape `escapedSlot` by passing its address to a call; `unescapedSlot` never escapes.
+  const il::OpId callOp = f.function.appendCall(b0, 0x1008, f.i64(0x9000));
+  f.function.setOperands(callOp, std::vector<ExprId>{f.i64(0x9000), escapedSlot});
+  f.function.appendBranch(b0, 0x100c, b1);
+
+  const il::ValueId ldSafe = f.function.appendLoad(b1, 0x1010, Type::integer(64), unescapedSlot);
+  const il::ValueId ldEsc = f.function.appendLoad(b1, 0x1014, Type::integer(64), escapedSlot);
+  f.function.appendReturn(b1, 0x1018);
+  f.function.rebuildEdges();
+
+  ImageEval eval(f.function, f.image.reader());
+  const ValueSet safeSet = eval.eval(f.function.valueRef(ldSafe));
+  REQUIRE(!safeSet.isTop());
+  REQUIRE(safeSet.values().size() == 1);
+  CHECK(safeSet.values()[0] == 0x10015c080);
+
+  const ValueSet escSet = eval.eval(f.function.valueRef(ldEsc));
+  CHECK(escSet.isTop());
+}
+
 }  // namespace

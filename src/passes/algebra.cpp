@@ -412,6 +412,15 @@ class Algebra {
     if (pred_.isAllOnes(y)) {
       return y;
     }
+    uint64_t k2 = 0;
+    if (pred_.constant(y, k2) && function_.expr(x).op == il::ExprOp::Or) {
+      const il::Expr inner = function_.expr(x);
+      uint64_t k1 = 0;
+      if (pred_.constant(inner.operands[1], k1)) {
+        return function_.binary(il::ExprOp::Or, inner.operands[0],
+                                function_.constant(expr.type, k1 | k2));
+      }
+    }
     // Boolean absorption: a | (a & b) -> a.
     for (const int arm : {0, 1}) {
       const il::Expr other = function_.expr(expr.operands[arm ^ 1]);
@@ -447,6 +456,15 @@ class Algebra {
     }
     if (pred_.isAllOnes(y)) {
       return function_.unary(il::ExprOp::Not, x);
+    }
+    uint64_t k2 = 0;
+    if (pred_.constant(y, k2) && function_.expr(x).op == il::ExprOp::Xor) {
+      const il::Expr inner = function_.expr(x);
+      uint64_t k1 = 0;
+      if (pred_.constant(inner.operands[1], k1)) {
+        return function_.binary(il::ExprOp::Xor, inner.operands[0],
+                                function_.constant(expr.type, k1 ^ k2));
+      }
     }
     if (const il::ExprId mba = matchMbaXor(function_, expr); mba.valid()) {
       return mba;

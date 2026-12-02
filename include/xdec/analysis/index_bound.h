@@ -34,6 +34,7 @@
 #pragma once
 
 #include <cstdint>
+#include <functional>
 #include <optional>
 #include <vector>
 
@@ -74,7 +75,8 @@ namespace xdec::analysis {
 /// Nullopt where nothing is proved, and never a partial answer: a returned
 /// set is *every* value the index can take, so a caller may read exactly
 /// those entries and treat anything else as evidence it misread the table.
-[[nodiscard]] std::optional<std::vector<uint64_t>> preciseIndexSet(const il::Function& function,
-                                                                   il::ExprId index);
+[[nodiscard]] std::optional<std::vector<uint64_t>> preciseIndexSet(
+    const il::Function& function, il::ExprId index,
+    const std::function<std::optional<uint64_t>(il::ExprId)>& resolve = {});
 
 }  // namespace xdec::analysis

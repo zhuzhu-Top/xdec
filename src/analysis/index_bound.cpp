@@ -648,8 +648,11 @@ struct BitFactor {
   return zeroExtend(combined, width);
 }
 
+using IndexConstResolver = std::function<std::optional<uint64_t>(il::ExprId)>;
+
 std::optional<std::vector<uint64_t>> exactValues(const il::Function& function, il::ExprId id,
-                                                 unsigned depth);
+                                                 unsigned depth,
+                                                 const IndexConstResolver& resolve);
 
 /// Every leaf of a chain of the same binary op, found by unfolding nesting on
 /// either side: `a op (b op c)` flattens the same as `(a op b) op c` would.
@@ -680,10 +683,9 @@ void flattenChain(const il::Function& function, il::ExprOp op, il::ExprId id,
 /// none of those terms sit as direct siblings of every other one, so without
 /// flattening the chain first, the two-term check a few lines down never
 /// gets the chance to fire at all.
-[[nodiscard]] std::optional<std::vector<uint64_t>> exactOrChainValues(const il::Function& function,
-                                                                      il::ExprId id,
-                                                                      unsigned width,
-                                                                      unsigned depth) {
+[[nodiscard]] std::optional<std::vector<uint64_t>> exactOrChainValues(
+    const il::Function& function, il::ExprId id, unsigned width, unsigned depth,
+    const IndexConstResolver& resolve) {
   std::vector<il::ExprId> leaves;
   flattenChain(function, il::ExprOp::Or, id, leaves);
   if (leaves.size() <= 2) {
@@ -725,7 +727,7 @@ void flattenChain(const il::Function& function, il::ExprOp op, il::ExprId id,
     }
     if (!paired) {
       const std::optional<std::vector<uint64_t>> values =
-          exactValues(function, leaves[i], depth + 1);
+          exactValues(function, leaves[i], depth + 1, resolve);
       if (!values.has_value()) {
         return std::nullopt;
       }
@@ -756,8 +758,9 @@ void flattenChain(const il::Function& function, il::ExprOp op, il::ExprId id,
 }
 
 /// See `preciseIndexSet` in the header for the contract; this is the walk.
-[[nodiscard]] std::optional<std::vector<uint64_t>> exactValues(const il::Function& function,
-                                                               il::ExprId id, unsigned depth) {
+[[nodiscard]] std::optional<std::vector<uint64_t>> exactValues(
+    const il::Function& function, il::ExprId id, unsigned depth,
+    const IndexConstResolver& resolve) {
   constexpr unsigned kMaxDepth = 12;
   if (depth > kMaxDepth) {
     return std::nullopt;
@@ -768,13 +771,18 @@ void flattenChain(const il::Function& function, il::ExprOp op, il::ExprId id,
   }
   const il::Expr& expr = function.expr(id);
   const unsigned width = expr.type.bits();
+  if (resolve && expr.type.isScalarInteger() && width > 0 && width <= 64) {
+    if (const std::optional<uint64_t> resolved = resolve(id)) {
+      return std::vector<uint64_t>{zeroExtend(*resolved, width)};
+    }
+  }
   switch (expr.op) {
     case il::ExprOp::ZExt:
     case il::ExprOp::SExt:
     case il::ExprOp::Trunc: {
       const unsigned fromWidth = function.expr(expr.operands[0]).type.bits();
       const std::optional<std::vector<uint64_t>> inner =
-          exactValues(function, expr.operands[0], depth + 1);
+          exactValues(function, expr.operands[0], depth + 1, resolve);
       if (!inner.has_value()) {
         // A cast off an unknown source still answers when it is a truncation
         // to a narrow type: those bits are all that survives, so the result
@@ -824,8 +832,8 @@ void flattenChain(const il::Function& function, il::ExprOp op, il::ExprId id,
         if (anyComputed && function.expr(arm).op == il::ExprOp::EntryReg) {
           continue;
         }
-        const std::optional<std::vector<uint64_t>> armValues =
-            exactValues(function, arm, depth + 1);
+          const std::optional<std::vector<uint64_t>> armValues =
+              exactValues(function, arm, depth + 1, resolve);
         if (!armValues.has_value()) {
           return std::nullopt;
         }
@@ -846,8 +854,8 @@ void flattenChain(const il::Function& function, il::ExprOp op, il::ExprId id,
       if (shift >= width) {
         return std::vector<uint64_t>{0};
       }
-      if (const std::optional<std::vector<uint64_t>> inner =
-              exactValues(function, expr.operands[0], depth + 1)) {
+          if (const std::optional<std::vector<uint64_t>> inner =
+                  exactValues(function, expr.operands[0], depth + 1, resolve)) {
         std::vector<uint64_t> out;
         for (const uint64_t value : *inner) {
           insertUnique(out, zeroExtend(value, width) >> shift);
@@ -872,7 +880,7 @@ void flattenChain(const il::Function& function, il::ExprOp op, il::ExprId id,
       // exactOrChainValues. Tried first because the direct two-term check
       // just below never sees past that nesting on its own.
       if (expr.op == il::ExprOp::Or) {
-        if (auto chained = exactOrChainValues(function, id, width, depth)) {
+        if (auto chained = exactOrChainValues(function, id, width, depth, resolve)) {
           return chained;
         }
       }
@@ -902,12 +910,12 @@ void flattenChain(const il::Function& function, il::ExprOp op, il::ExprId id,
       // genuinely unrelated small sets are rare enough that paying for the
       // full cross product when they occur costs nothing most of the time.
       const std::optional<std::vector<uint64_t>> left =
-          exactValues(function, expr.operands[0], depth + 1);
+          exactValues(function, expr.operands[0], depth + 1, resolve);
       if (!left.has_value()) {
         return std::nullopt;
       }
       const std::optional<std::vector<uint64_t>> right =
-          exactValues(function, expr.operands[1], depth + 1);
+          exactValues(function, expr.operands[1], depth + 1, resolve);
       if (!right.has_value()) {
         return std::nullopt;
       }
@@ -929,9 +937,9 @@ void flattenChain(const il::Function& function, il::ExprOp op, il::ExprId id,
       const il::ExprId trueArm = expr.operands[1];
       const il::ExprId falseArm = expr.operands[2];
       const std::optional<std::vector<uint64_t>> onTrue =
-          exactValues(function, trueArm, depth + 1);
+          exactValues(function, trueArm, depth + 1, resolve);
       const std::optional<std::vector<uint64_t>> onFalse =
-          exactValues(function, falseArm, depth + 1);
+          exactValues(function, falseArm, depth + 1, resolve);
       if (onTrue.has_value() && onFalse.has_value()) {
         std::vector<uint64_t> out = *onTrue;
         for (const uint64_t value : *onFalse) {
@@ -983,9 +991,10 @@ void flattenChain(const il::Function& function, il::ExprOp op, il::ExprId id,
 
 }  // namespace
 
-std::optional<std::vector<uint64_t>> preciseIndexSet(const il::Function& function,
-                                                     il::ExprId index) {
-  std::optional<std::vector<uint64_t>> values = exactValues(function, index, 0);
+std::optional<std::vector<uint64_t>> preciseIndexSet(
+    const il::Function& function, il::ExprId index,
+    const std::function<std::optional<uint64_t>(il::ExprId)>& resolve) {
+  std::optional<std::vector<uint64_t>> values = exactValues(function, index, 0, resolve);
   if (!values.has_value() || values->empty() || values->size() > kSetCap) {
     return std::nullopt;
   }

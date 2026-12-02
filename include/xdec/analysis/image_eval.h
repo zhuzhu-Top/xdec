@@ -22,11 +22,15 @@
 #pragma once
 
 #include <cstdint>
+#include <optional>
 #include <span>
 #include <unordered_map>
 #include <vector>
 
+#include "xdec/analysis/dominators.h"
 #include "xdec/analysis/entry_reg.h"
+#include "xdec/analysis/stack_escape.h"
+#include "xdec/analysis/stack_frame.h"
 #include "xdec/il/function.h"
 #include "xdec/support/reader.h"
 
@@ -84,7 +88,34 @@ class ImageEval {
   /// instead of degrading the whole phi to top.
   [[nodiscard]] ValueSet eval(il::ExprId id);
 
+  /// Temporarily or permanently binds a hash-consed expression `id` to a
+  /// concrete singleton value (e.g. a uniquely constrained opaque base index).
+  /// Clears memoisation caches so subsequent evaluations observe the binding.
+  void setExprOverride(il::ExprId id, uint64_t value);
+  void clearExprOverrides();
+
  private:
+  struct StackSpillCache {
+    struct StoreRec {
+      il::BlockId block;
+      std::size_t opIndex = 0;
+      il::ExprId addr;
+      il::ExprId data;
+      int64_t delta = 0;
+      unsigned size = 0;
+    };
+    bool initialized = false;
+    bool hasDynamicSpEscape = false;
+    std::optional<StackFrame> frame;
+    std::optional<Dominators> dominators;
+    std::optional<StackEscapeMap> escapes;
+    std::vector<StoreRec> stores;
+    std::unordered_map<uint32_t, std::size_t> opIndexInBlock;
+  };
+
+  void ensureStackCache();
+  [[nodiscard]] ValueSet evalUnescapedStackLoad(il::ValueId loadVal, il::OpId loadOp,
+                                                il::ExprId addr, il::Type loadType);
   [[nodiscard]] ValueSet evalValue(il::ValueId id);
   [[nodiscard]] ValueSet evalUnary(const il::Expr& expr);
   [[nodiscard]] ValueSet evalBinary(const il::Expr& expr);
@@ -122,11 +153,13 @@ class ImageEval {
   const il::Function& function_;
   ByteReader reader_;
   const EntryRegFacts* entryRegs_ = nullptr;
+  std::unordered_map<il::ExprId, uint64_t> exprOverrides_;
   std::unordered_map<il::ExprId, ValueSet> memo_;
   std::unordered_map<il::ValueId, ValueSet> valueMemo_;
   /// Re-entered evaluations (phi loops) contribute the empty set at the inner
   /// visit.
   std::unordered_map<il::ExprId, bool> active_;
+  StackSpillCache stackCache_;
   unsigned depth_ = 0;
   /// Recursion bound: deep substituted chains concede top, not the stack.
   static constexpr unsigned kMaxDepth = 256;

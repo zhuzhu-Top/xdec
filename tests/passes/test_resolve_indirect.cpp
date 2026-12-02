@@ -338,3 +338,79 @@ TEST_CASE("a branch through a bare leaked entry register resolves once EntryRegF
   REQUIRE(targets.size() == 1);
   CHECK(targets[0] == target);
 }
+
+TEST_CASE("uniquely-constrained keyed 2-level biased pointer table resolves without guessing",
+          "[passes][resolve-indirect]") {
+  // Models Apple FairPlay's 2-level pointer table indexed by an opaque key K:
+  //   outer_table @ 0x8000 (entries at +0, +8, +16)
+  //   data_ptr  = *(0x8000 + (K - 10)*8) + 0x100  (valid only at K == 11 -> 0x9000)
+  //   inner_tbl = *(0x8000 + (K - 11)*8) + 0x200  (valid only at K == 11 -> 0xa000)
+  //   target    = *(inner_tbl + (K + bool*2)*8) - 4  -> {0x2000, 0x2040}
+  Function function(Arch::AArch64, xdec::test::arm64Registers(), 0x1000);
+  const BlockId entry = function.createBlock(0x1000);
+  function.setEntryBlock(entry);
+  const BlockId t0 = function.createBlock(0x2000);
+  const BlockId t1 = function.createBlock(0x2040);
+  function.appendReturn(t0, 0x2000);
+  function.appendReturn(t1, 0x2040);
+
+  const ExprId x0 = function.entryReg(function.registers().find("x0"));
+  const ExprId x1 = function.entryReg(function.registers().find("x1"));
+  const ExprId key = function.cast(ExprOp::Trunc, Type::integer(32), x0);
+
+  // Outer load 1: *(0x8000 + sext(K - 10) << 3) -> +0x100 used as data store address
+  const ExprId off1 = function.binary(ExprOp::Sub, key, function.constant(Type::integer(32), 10));
+  const ExprId addr1 = function.binary(
+      ExprOp::Add, function.constant(Type::integer(64), 0x8000),
+      function.binary(ExprOp::Shl, function.cast(ExprOp::SExt, Type::integer(64), off1),
+                      function.constant(Type::integer(64), 3)));
+  const ExprId p1 = function.valueRef(function.appendLoad(entry, 0x1000, Type::integer(64), addr1));
+  function.appendStore(entry, 0x1004, Type::integer(32),
+                       function.binary(ExprOp::Add, p1, function.constant(Type::integer(64), 0x100)),
+                       function.constant(Type::integer(32), 0));
+
+  // Outer load 2: *(0x8000 + sext(K - 11) << 3) -> +0x200 is inner jump table base
+  const ExprId off2 = function.binary(ExprOp::Sub, key, function.constant(Type::integer(32), 11));
+  const ExprId addr2 = function.binary(
+      ExprOp::Add, function.constant(Type::integer(64), 0x8000),
+      function.binary(ExprOp::Shl, function.cast(ExprOp::SExt, Type::integer(64), off2),
+                      function.constant(Type::integer(64), 3)));
+  const ExprId p2 = function.valueRef(function.appendLoad(entry, 0x1008, Type::integer(64), addr2));
+  const ExprId innerBase =
+      function.binary(ExprOp::Add, p2, function.constant(Type::integer(64), 0x200));
+
+  // Inner 2-way biased pointer table: *(innerBase + sext(K + bool*2) << 3) - 4
+  const ExprId cond = function.binary(ExprOp::CmpEq, x1, function.constant(Type::integer(64), 0));
+  const ExprId bool32 = function.cast(ExprOp::ZExt, Type::integer(32), cond);
+  const ExprId innerIdx = function.binary(
+      ExprOp::Add, key, function.binary(ExprOp::Mul, bool32, function.constant(Type::integer(32), 2)));
+  const ExprId innerAddr = function.binary(
+      ExprOp::Add, innerBase,
+      function.binary(ExprOp::Shl, function.cast(ExprOp::SExt, Type::integer(64), innerIdx),
+                      function.constant(Type::integer(64), 3)));
+  const ExprId loadedTgt =
+      function.valueRef(function.appendLoad(entry, 0x100c, Type::integer(64), innerAddr));
+  const ExprId branchTarget =
+      function.binary(ExprOp::Sub, loadedTgt, function.constant(Type::integer(64), 4));
+  function.appendIndirectBranch(entry, 0x1010, branchTarget);
+  function.rebuildEdges();
+  function.setMaturity(Maturity::Ssa);
+
+  FakeTableImage image;
+  // Outer table @ 0x8000: slot 0 (+0) -> 0x9e00 (+0x200 = 0xa000), slot 1 (+8) -> 0x8f00 (+0x100 = 0x9000)
+  image.qwords[0x8000] = 0x9e00;
+  image.qwords[0x8008] = 0x8f00;
+  image.qwords[0x9000] = 0;       // readable data target
+  image.qwords[0xa000] = 0;       // readable inner table base
+  // Inner table @ 0xa000: entries at K=11 (+88 = 0xa058) and K+2=13 (+104 = 0xa068)
+  image.qwords[0xa058] = 0x2004;  // -4 -> 0x2000 (t0)
+  image.qwords[0xa068] = 0x2044;  // -4 -> 0x2040 (t1)
+  image.qwords[0x2000] = 0;       // readable code target
+  image.qwords[0x2040] = 0;       // readable code target
+
+  REQUIRE(run(function, /*seal=*/false, image.reader()));
+  const auto targets = function.targets(terminatorOf(function, entry));
+  REQUIRE(targets.size() == 2);
+  CHECK(std::find(targets.begin(), targets.end(), t0) != targets.end());
+  CHECK(std::find(targets.begin(), targets.end(), t1) != targets.end());
+}
