@@ -3,7 +3,6 @@ xdec_add_library(xdec_devirt
     memory.cpp
     oracle.cpp
     specializer.cpp
-    stack_vm.cpp
     verifier.cpp
   DEPS
     xdec_analysis

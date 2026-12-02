@@ -343,7 +343,6 @@ int commandDecompile(std::string_view path, std::span<const std::string_view> op
   xdec::emit::EmitLanguage language = xdec::emit::EmitLanguage::C;
   uint64_t maxSpan = 0;
   uint64_t discoveryCap = 0;
-  std::filesystem::path stackVmSpecPath;
   xdec::analysis::PathExploreOptions pathExplore;
   for (std::size_t i = 0; i < options.size(); ++i) {
     const std::string_view option = options[i];
@@ -377,8 +376,6 @@ int commandDecompile(std::string_view path, std::span<const std::string_view> op
       outPath = std::filesystem::path{std::string{value()}};
     } else if (option == "--engine") {
       enginePath = std::filesystem::path{std::string{value()}};
-    } else if (option == "--stack-vm") {
-      stackVmSpecPath = std::filesystem::path{std::string{value()}};
     } else if (option == "--rounds") {
       if (!parseRoundCap(value(), roundCap)) {
         printError("'{}' is not a usable round cap", value());
@@ -586,17 +583,6 @@ int commandDecompile(std::string_view path, std::span<const std::string_view> op
       }
     }
   }
-  std::optional<xdec::devirt::StackVmOptions> stackVmOpts;
-  if (!stackVmSpecPath.empty()) {
-    auto loaded = xdec::devirt::StackVmOptions::loadFile(stackVmSpecPath);
-    if (!loaded) {
-      return reportError(loaded.error());
-    }
-    note("stack-vm: loaded {} binding(s) from '{}'", loaded->bindings.size(),
-         stackVmSpecPath.string());
-    stackVmOpts = std::move(*loaded);
-  }
-
   std::vector<xdec::plugin::Plugin> plugins;
   xdec::pass::Registry registry;
   xdec::passes::registerBuiltinPasses(registry);
@@ -745,7 +731,6 @@ int commandDecompile(std::string_view path, std::span<const std::string_view> op
     toCOptions.emit.hlTransforms = pluginHlTransforms;
     toCOptions.computeEmitRedundancy = emitReport;
     toCOptions.computeObfuscationProfile = emitReport;
-    toCOptions.stackVm = stackVmOpts;
     return xdec::Diag{xdec::DiagCode::Ok, ""};
   };
 

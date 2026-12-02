@@ -9,11 +9,9 @@
 #include "xdec/analysis/dominators.h"
 #include "xdec/analysis/loops.h"
 #include "xdec/analysis/typed_variables.h"
-#include "xdec/devirt/stack_vm.h"
 #include "xdec/obs/context.h"
 #include "xdec/obs/job.h"
 #include "xdec/obs/span.h"
-#include "xdec/pass/manager.h"
 #include "xdec/support/stop.h"
 #include "xdec/types/binder.h"
 #include "xdec/types/database.h"
@@ -29,32 +27,6 @@ Result<DecompileToCResult> decompileToC(const spec::SpecEngine& engine, const By
   XDEC_TRY(DriverResult driven, decompile(engine, reader, entry, registry, options.driver));
   return catchStop([&]() -> Result<DecompileToCResult> {
     XDEC_LOG_CONTEXT("entry", obs::hex(entry));
-    if (options.stackVm.has_value()) {
-      XDEC_TRY(const devirt::StackVmReport vmRep,
-               devirt::StackVmDevirtualizer::run(*driven.function, *options.stackVm));
-      XDEC_LOG_INFO(emitLog(),
-                    "stack-vm: {} error guard(s) folded, {} stack op(s) eliminated, "
-                    "{} cross-block phi(s), {} local load(s) forwarded, {} dead local store(s), "
-                    "{} empty block(s) bypassed",
-                    vmRep.errorGuardsFolded, vmRep.stackOpsEliminated,
-                    vmRep.crossBlockPhisCreated, vmRep.localLoadsForwarded,
-                    vmRep.deadLocalStoresRemoved, vmRep.emptyBlocksBypassed);
-      // Re-run SSA optimization + Vars passes on the simplified CFG/dataflow.
-      driven.function->setMaturity(il::Maturity::Ssa);
-      pass::Manager mgr(options.driver.observer);
-      mgr.setImage(reader);
-      mgr.setMemoryFacts(options.driver.memory);
-      mgr.setSealUnresolvedBranches(options.driver.sealUnresolvedBranches);
-      mgr.setTypeDatabase(options.driver.types);
-      mgr.setSyscallTable(options.driver.syscalls);
-      mgr.setEntryRegFacts(options.driver.entryRegs);
-      mgr.setPathExploreOptions(&options.driver.pathExplore);
-      mgr.setAbi(options.abi);
-      if (options.driver.names) {
-        mgr.setNames(options.driver.names);
-      }
-      XDEC_TRY_VOID(mgr.runTo(*driven.function, registry, il::Maturity::Vars));
-    }
     RenderToCResult rendered = renderToC(*driven.function, options);
     return DecompileToCResult{std::move(driven.function),     std::move(driven.report),
                               std::move(rendered.variables),  rendered.frame,

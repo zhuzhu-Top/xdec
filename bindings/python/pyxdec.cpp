@@ -200,7 +200,9 @@ class PyImage {
 
   PyDecompileResult decompile(uint64_t entryVa, bool structuredExprs = true,
                               bool allowUnresolved = true,
-                              unsigned maxRounds = 8) {
+                              unsigned maxRounds = 8,
+                              uint64_t maxSpan = 0,
+                              bool captureAst = true) {
     if (!engine_) {
       engine_ = loadDefaultEngine();
     }
@@ -235,6 +237,9 @@ class PyImage {
     opts.driver.target = xdec::il::Maturity::Vars;
     opts.driver.maxRounds = maxRounds;
     opts.driver.sealUnresolvedBranches = allowUnresolved;
+    if (maxSpan != 0) {
+      opts.driver.fence = {entryVa, entryVa + maxSpan, /*enforce=*/true};
+    }
     opts.driver.memory = facts;
     opts.driver.names = [&img, machoMeta](uint64_t va) {
       xdec::pass::SymbolName out;
@@ -253,7 +258,7 @@ class PyImage {
       return out;
     };
     opts.emit.structuredExprs = structuredExprs;
-    opts.captureAst = true;
+    opts.captureAst = captureAst;
     opts.emit.imageReader = reader;
     opts.emit.symbols = [&img, machoMeta](uint64_t va) {
       xdec::emit::SymbolRef out;
@@ -456,6 +461,21 @@ PYBIND11_MODULE(xdec, m) {
           return out;
         }
         return std::nullopt;
+      })
+      .def("has_value", [](const PyFunctionBox& b, xdec::il::ValueId id) {
+        return b.ref().hasValue(id);
+      })
+      .def("has_op", [](const PyFunctionBox& b, xdec::il::OpId id) {
+        return b.ref().hasOp(id);
+      })
+      .def("value_def", [](const PyFunctionBox& b, xdec::il::ValueId id) {
+        return b.ref().value(id).definition;
+      })
+      .def("value_block", [](const PyFunctionBox& b, xdec::il::ValueId id) {
+        return b.ref().value(id).block;
+      })
+      .def("value_type", [](const PyFunctionBox& b, xdec::il::ValueId id) {
+        return b.ref().value(id).type;
       })
       .def("print_il", [](const PyFunctionBox& b) { return xdec::il::print(b.ref()); });
 
@@ -1046,7 +1066,8 @@ PYBIND11_MODULE(xdec, m) {
       .def("find_symbol", &PyImage::findSymbol, py::arg("name"))
       .def("decompile", &PyImage::decompile, py::arg("entry"),
            py::arg("structured_exprs") = true, py::arg("allow_unresolved") = true,
-           py::arg("max_rounds") = 8);
+           py::arg("max_rounds") = 8, py::arg("max_span") = 0,
+           py::arg("capture_ast") = true);
 
   m.def(
       "decompile_from_il",
