@@ -22,7 +22,7 @@ namespace {
   if (opts.stateKeyFn) {
     return opts.stateKeyFn(pc, state);
   }
-  if (opts.stateRegs.empty()) {
+  if (opts.stateRegs.empty() && opts.stateSlots.empty()) {
     return {};
   }
   std::string key;
@@ -34,7 +34,60 @@ namespace {
       key += std::format("{}:?;", root.index());
     }
   }
+  for (uint32_t i = 0; i < opts.stateSlots.size(); ++i) {
+    if (const auto it = state.slotValues.find(i); it != state.slotValues.end()) {
+      key += std::format("s{}:{:x};", i, it->second);
+    } else {
+      key += std::format("s{}:?;", i);
+    }
+  }
   return key;
+}
+
+[[nodiscard]] std::optional<std::pair<uint32_t, int64_t>> matchBaseRegOffset(
+    const il::Function& fn, const il::RegisterFile& rf, il::ExprId id,
+    const std::unordered_set<uint32_t>& writtenRegs, unsigned depth = 0) {
+  if (!id.valid() || depth > 12) {
+    return std::nullopt;
+  }
+  const il::Expr& e = fn.expr(id);
+  if (e.op == il::ExprOp::EntryReg) {
+    const il::RegId root = rf.rootOf(il::RegId{static_cast<uint32_t>(e.immediate)});
+    return std::pair{root.index(), int64_t{0}};
+  }
+  if (e.op == il::ExprOp::Value) {
+    const il::ValueId val{static_cast<uint32_t>(e.immediate)};
+    if (fn.hasValue(val)) {
+      const il::OpId defId = fn.value(val).definition;
+      if (defId.valid() && fn.hasOp(defId) && fn.op(defId).code == il::OpCode::ReadReg) {
+        const il::RegId root = rf.rootOf(fn.op(defId).reg());
+        if (!writtenRegs.contains(root.index())) {
+          return std::pair{root.index(), int64_t{0}};
+        }
+      }
+    }
+    return std::nullopt;
+  }
+  if ((e.op == il::ExprOp::ZExt || e.op == il::ExprOp::Bitcast) && e.operandCount == 1) {
+    return matchBaseRegOffset(fn, rf, e.operands[0], writtenRegs, depth + 1);
+  }
+  if ((e.op == il::ExprOp::Add || e.op == il::ExprOp::Sub) && e.operandCount == 2) {
+    uint64_t c = 0;
+    if (fn.asConstant(e.operands[1], c)) {
+      if (const auto base = matchBaseRegOffset(fn, rf, e.operands[0], writtenRegs, depth + 1)) {
+        const int64_t delta = static_cast<int64_t>(c);
+        return std::pair{base->first,
+                         e.op == il::ExprOp::Add ? (base->second + delta)
+                                                 : (base->second - delta)};
+      }
+    }
+    if (e.op == il::ExprOp::Add && fn.asConstant(e.operands[0], c)) {
+      if (const auto base = matchBaseRegOffset(fn, rf, e.operands[1], writtenRegs, depth + 1)) {
+        return std::pair{base->first, base->second + static_cast<int64_t>(c)};
+      }
+    }
+  }
+  return std::nullopt;
 }
 
 struct NodeKey {
@@ -172,6 +225,35 @@ Result<std::unique_ptr<il::Function>> Specializer::run(const il::Function& input
       stateRoots.insert(rf.rootOf(r).index());
     }
   }
+  std::unordered_set<uint32_t> writtenRegs;
+  if (!options.stateSlots.empty()) {
+    for (const il::BlockId bid : input.blockHandles()) {
+      for (const il::OpId oid : input.block(bid).ops) {
+        const il::Op& op = input.op(oid);
+        if (op.code == il::OpCode::WriteReg && op.reg().valid()) {
+          writtenRegs.insert(rf.rootOf(op.reg()).index());
+        }
+      }
+    }
+  }
+  const auto matchStateSlot = [&](il::ExprId addr) -> std::optional<uint32_t> {
+    if (options.stateSlots.empty()) {
+      return std::nullopt;
+    }
+    const auto matched = matchBaseRegOffset(*outFn, rf, addr, writtenRegs);
+    if (!matched.has_value()) {
+      return std::nullopt;
+    }
+    for (uint32_t i = 0; i < options.stateSlots.size(); ++i) {
+      const StateSlot& slot = options.stateSlots[i];
+      if (slot.baseReg.valid() &&
+          rf.rootOf(slot.baseReg).index() == matched->first &&
+          slot.offset == matched->second) {
+        return i;
+      }
+    }
+    return std::nullopt;
+  };
   // Only registers that distinguish NodeKeys may propagate across CFG edges;
   // otherwise two predecessors with the same NodeKey but different non-state
   // constants would silently share a specialized block folded for only the
@@ -186,6 +268,7 @@ Result<std::unique_ptr<il::Function>> Specializer::run(const il::Function& input
         projected.regValues.emplace(rootIdx, it->second);
       }
     }
+    projected.slotValues = full.slotValues;
     return projected;
   };
   const auto clobberNonStateRegs = [&](SpecializerState& st) {
@@ -225,6 +308,7 @@ Result<std::unique_ptr<il::Function>> Specializer::run(const il::Function& input
   };
 
   SpecializerState normalizedInitial;
+  normalizedInitial.slotValues = options.initialState.slotValues;
   for (const auto& [regIdx, val] : options.initialState.regValues) {
     const il::RegId reg{regIdx};
     if (rf.contains(reg)) {
@@ -309,6 +393,16 @@ Result<std::unique_ptr<il::Function>> Specializer::run(const il::Function& input
               break;
             }
           }
+          if (op.type.isScalarInteger()) {
+            if (const auto slotIdx = matchStateSlot(addr)) {
+              if (const auto it = state.slotValues.find(*slotIdx);
+                  it != state.slotValues.end()) {
+                valueMap[op.result.index()] =
+                    outFn->constant(op.type, zeroExtend(it->second, op.type.bits()));
+                break;
+              }
+            }
+          }
           const il::ValueId v = outFn->appendLoad(outBlock, op.va, op.type, addr);
           valueMap[op.result.index()] = outFn->valueRef(v);
           break;
@@ -318,6 +412,14 @@ Result<std::unique_ptr<il::Function>> Specializer::run(const il::Function& input
               cloneAndFoldExpr(input, *outFn, operands[0], valueMap, exprMemo);
           const il::ExprId val =
               cloneAndFoldExpr(input, *outFn, operands[1], valueMap, exprMemo);
+          if (const auto slotIdx = matchStateSlot(addr)) {
+            uint64_t c = 0;
+            if (op.type.isScalarInteger() && outFn->asConstant(val, c)) {
+              state.slotValues[*slotIdx] = zeroExtend(c, op.type.bits());
+            } else {
+              state.slotValues.erase(*slotIdx);
+            }
+          }
           outFn->appendStore(outBlock, op.va, op.type, addr, val);
           break;
         }

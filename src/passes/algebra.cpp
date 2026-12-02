@@ -331,6 +331,15 @@ class Algebra {
     if (pred_.isAllOnes(y) || x == y) {
       return x;
     }
+    // Boolean absorption: a & (a | b) -> a.
+    for (const int arm : {0, 1}) {
+      const il::Expr other = function_.expr(expr.operands[arm ^ 1]);
+      if (other.op == il::ExprOp::Or &&
+          (other.operands[0] == expr.operands[arm] ||
+           other.operands[1] == expr.operands[arm])) {
+        return expr.operands[arm];
+      }
+    }
     uint64_t k2 = 0;
     if (pred_.constant(y, k2) && function_.expr(x).op == il::ExprOp::And) {
       const il::Expr inner = function_.expr(x);
@@ -374,6 +383,15 @@ class Algebra {
     }
     if (pred_.isAllOnes(y)) {
       return y;
+    }
+    // Boolean absorption: a | (a & b) -> a.
+    for (const int arm : {0, 1}) {
+      const il::Expr other = function_.expr(expr.operands[arm ^ 1]);
+      if (other.op == il::ExprOp::And &&
+          (other.operands[0] == expr.operands[arm] ||
+           other.operands[1] == expr.operands[arm])) {
+        return expr.operands[arm];
+      }
     }
     // The sign-extension idiom: an or of a spread sign bit and a masked field.
     if (const il::ExprId sext = matchSignExtend(function_, expr); sext.valid()) {

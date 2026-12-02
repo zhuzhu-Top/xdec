@@ -24,9 +24,18 @@
 
 namespace xdec::devirt {
 
+struct StateSlot {
+  il::RegId baseReg;
+  int64_t offset = 0;
+
+  friend bool operator==(const StateSlot&, const StateSlot&) = default;
+};
+
 struct SpecializerState {
   /// Concrete values of root registers (`RegId.index() -> uint64_t`).
   std::unordered_map<uint32_t, uint64_t> regValues;
+  /// Concrete values of tracked state memory slots (`index in stateSlots -> uint64_t`).
+  std::unordered_map<uint32_t, uint64_t> slotValues;
 
   [[nodiscard]] std::optional<uint64_t> get(il::RegId reg) const noexcept {
     if (const auto it = regValues.find(reg.index()); it != regValues.end()) {
@@ -47,6 +56,9 @@ struct SpecializerOptions {
   /// Root registers whose concrete values automatically form the `StateKey`
   /// when `stateKeyFn` is unset.
   std::vector<il::RegId> stateRegs;
+  /// Memory slots `(baseReg + offset)` whose concrete constant values are
+  /// tracked across loads/stores and included in `StateKey`.
+  std::vector<StateSlot> stateSlots;
   /// Optional custom key function `(pc, state) -> key`.
   StateKeyFn stateKeyFn;
   /// Optional layered memory for folding immutable constant reads.

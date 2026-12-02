@@ -967,4 +967,23 @@ TEST_CASE("structural: the rewrite produces the promised shape", "[passes][algeb
   }
 }
 
+TEST_CASE("boolean absorption simplifies a&(a|b) and a|(a&b) to a", "[passes][algebra]") {
+  Fixture f;
+  const ExprId a = f.function.entryReg(f.function.registers().find("x0"));
+  const ExprId b = f.function.entryReg(f.function.registers().find("x1"));
+
+  CHECK(xdec::passes::simplifyAlgebra(
+            f.function, f.function.binary(ExprOp::And, a, f.function.binary(ExprOp::Or, a, b))) ==
+        a);
+  CHECK(xdec::passes::simplifyAlgebra(
+            f.function, f.function.binary(ExprOp::And, f.function.binary(ExprOp::Or, b, a), a)) ==
+        a);
+  CHECK(xdec::passes::simplifyAlgebra(
+            f.function, f.function.binary(ExprOp::Or, a, f.function.binary(ExprOp::And, a, b))) ==
+        a);
+  CHECK(xdec::passes::simplifyAlgebra(
+            f.function, f.function.binary(ExprOp::Or, f.function.binary(ExprOp::And, b, a), a)) ==
+        a);
+}
+
 }  // namespace

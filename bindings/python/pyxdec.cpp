@@ -31,6 +31,7 @@
 #include "xdec/passes/builtin.h"
 #include "xdec/spec/compile.h"
 #include "xdec/spec/engine.h"
+#include "xdec/spec/lift.h"
 #include "xdec/spec/parse.h"
 #include "xdec/support/target.h"
 
@@ -330,6 +331,31 @@ class PyImage {
     facts.executable = [img](uint64_t va) { return img->isExecutable(va); };
     mem->nativeMut().setBase(std::move(reader), std::move(facts));
     return mem;
+  }
+
+  std::shared_ptr<PyFunctionBox> lift(uint64_t entryVa,
+                                      const std::vector<uint64_t>& extraEntries = {}) {
+    if (!engine_) {
+      engine_ = loadDefaultEngine();
+    }
+    const xdec::binary::BinaryImage& img = *image_;
+    xdec::ByteReader reader = [&img](uint64_t va, std::span<std::byte> out) {
+      return img.read(va, out);
+    };
+    xdec::MemoryFacts facts;
+    facts.immutable = [&img](uint64_t va, uint64_t sz) { return img.isImmutable(va, sz); };
+    facts.executable = [&img](uint64_t va) { return img.isExecutable(va); };
+
+    auto lifted = unwrap(xdec::spec::liftFunction(*engine_, reader, entryVa, facts));
+    if (!extraEntries.empty()) {
+      (void)unwrap(xdec::spec::liftBlocksInto(*lifted.function, *engine_, reader,
+                                              extraEntries, facts));
+      lifted.function->rebuildEdges();
+    }
+    lifted.function->setMaturity(xdec::il::Maturity::Cfg);
+    auto box = std::make_shared<PyFunctionBox>();
+    box->fn = std::move(lifted.function);
+    return box;
   }
 
   PyDecompileResult decompile(uint64_t entryVa, bool structuredExprs = true,
@@ -1199,6 +1225,8 @@ PYBIND11_MODULE(xdec, m) {
       .def("read_bytes", &PyImage::readBytes, py::arg("va"), py::arg("size"))
       .def("symbol_at", &PyImage::symbolAt, py::arg("va"))
       .def("find_symbol", &PyImage::findSymbol, py::arg("name"))
+      .def("lift", &PyImage::lift, py::arg("entry"),
+           py::arg("extra_entries") = std::vector<uint64_t>{})
       .def("decompile", &PyImage::decompile, py::arg("entry"),
            py::arg("structured_exprs") = true, py::arg("allow_unresolved") = true,
            py::arg("max_rounds") = 8, py::arg("max_span") = 0,
@@ -1278,12 +1306,17 @@ PYBIND11_MODULE(xdec, m) {
          std::optional<std::function<std::string(uint64_t, const xdec::devirt::SpecializerState&)>>
              stateKeyFn,
          const std::shared_ptr<PyLayeredMemory>& memory,
-         std::size_t maxNodes) -> std::shared_ptr<PyFunctionBox> {
+         std::size_t maxNodes,
+         const std::vector<std::pair<xdec::il::RegId, int64_t>>& stateSlots)
+          -> std::shared_ptr<PyFunctionBox> {
         xdec::devirt::SpecializerOptions opts;
         for (const auto& [regIdx, val] : initialRegs) {
           opts.initialState.set(xdec::il::RegId{regIdx}, val);
         }
         opts.stateRegs = stateRegs;
+        for (const auto& [baseReg, offset] : stateSlots) {
+          opts.stateSlots.push_back(xdec::devirt::StateSlot{baseReg, offset});
+        }
         if (stateKeyFn.has_value()) {
           opts.stateKeyFn = *stateKeyFn;
         }
@@ -1300,7 +1333,8 @@ PYBIND11_MODULE(xdec, m) {
       py::arg("state_regs") = std::vector<xdec::il::RegId>{},
       py::arg("state_key_fn") = std::nullopt,
       py::arg("memory") = nullptr,
-      py::arg("max_nodes") = 4096);
+      py::arg("max_nodes") = 4096,
+      py::arg("state_slots") = std::vector<std::pair<xdec::il::RegId, int64_t>>{});
 
   py::class_<xdec::devirt::DiffVector>(m, "DiffVector")
       .def(py::init([](std::vector<uint64_t> args, uint64_t stackTop,

@@ -399,3 +399,55 @@ TEST_CASE("DiffVerifier reads both base image and overlays from LayeredByteReade
   std::vector<DiffVector> vecs{DiffVector{{}, 0, 0x44bbaa11ULL}};
   REQUIRE(DiffVerifier::verifyAgainstExpected(**built, vecs, &mem, &abi).hasValue());
 }
+
+TEST_CASE("Specializer tracks concrete stateSlots across calls and indirect branches",
+          "[devirt][specializer]") {
+  RegisterFile rf;
+  const RegId x0 = rf.add("x0", 64, RegClass::General);
+  const RegId ctx = rf.add("x25", 64, RegClass::General);
+  const RegId pc = rf.add("x21", 64, RegClass::General);
+
+  FunctionBuilder b(Arch::Custom64, rf, 0x1000, "spill_pc_across_call");
+  const BlockId b0 = b.createBlock(0x1000);
+  const BlockId b1 = b.createBlock(0x1020);
+  const BlockId bDone = b.createBlock(0x1040);
+
+  // b0: store constant 0x1040 into [x25 + 0x78], call helper, branch b1
+  b.setInsertPoint(b0);
+  b.store(64, b.add(b.readReg(ctx), b.i64(0x78)), b.i64(0x1040));
+  (void)b.call(b.i64(0x9000), {});
+  b.branch(b1);
+
+  // b1: reload x21 from [x25 + 0x78] and indirect-branch to x21
+  b.setInsertPoint(b1);
+  b.writeReg(pc, b.load(64, b.add(b.readReg(ctx), b.i64(0x78))));
+  b.indirectBranch(b.readReg(pc));
+
+  // bDone: x0 = 123; ret
+  b.setInsertPoint(bDone);
+  b.writeReg(x0, b.i64(123));
+  b.ret();
+
+  auto raw = b.finalize(Maturity::Cfg);
+  REQUIRE(raw.hasValue());
+
+  SpecializerOptions opts;
+  opts.stateRegs = {pc};
+  opts.stateSlots = {xdec::devirt::StateSlot{ctx, 0x78}};
+  auto spec = Specializer::run(**raw, opts);
+  REQUIRE(spec.hasValue());
+
+  // The IndirectBranch in b1 must have resolved directly to bDone (no remaining
+  // IndirectBranch ops, and bDone's constant 123 must be reachable).
+  bool sawIndirect = false;
+  bool sawReturn = false;
+  for (const BlockId bid : (*spec)->blockHandles()) {
+    for (const auto oid : (*spec)->block(bid).ops) {
+      const auto code = (*spec)->op(oid).code;
+      sawIndirect |= (code == il::OpCode::IndirectBranch);
+      sawReturn |= (code == il::OpCode::Return);
+    }
+  }
+  CHECK_FALSE(sawIndirect);
+  CHECK(sawReturn);
+}
