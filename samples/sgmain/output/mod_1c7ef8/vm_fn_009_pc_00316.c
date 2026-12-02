@@ -1,0 +1,1035 @@
+#include <stdint.h>
+#include <stdbool.h>
+// 128-bit machine values: vector registers and wide arithmetic.
+typedef unsigned __int128 uint128_t;
+typedef __int128 int128_t;
+uint64_t sub_16e220(); // 0x16e220
+uint64_t sub_16e23c(); // 0x16e23c
+uint64_t sub_16e25c(); // 0x16e25c
+uint64_t sub_16e2dc(); // 0x16e2dc
+extern const uint64_t __entry_x25;
+extern const uint64_t __entry_x26;
+extern const uint64_t __entry_x27;
+
+void sub_186768(uint64_t arg1 /* unused */, uint64_t arg2) {
+  uint64_t t0, t1, t2, t3, t4, t5, t6, t7, t8, t9, t10, t11;
+  uint64_t t12, t13, t14, t15, t16, t17, t18, t19, t20, t21, t22, t23;
+  uint64_t t24, t25, t26, t27, t28, t29, t30, t31, t32, t33, t34, t35;
+  uint64_t t36, t37, t38, t39, t40, t41, t42, t43, t44, t45, t46, t47;
+  uint64_t t48, t49, t50, t51, t52, t53, t54, t55, t56, t57, t58, t59;
+  uint64_t t60, t61, t62, t63, t64, t65, t66, t67, t68, t69, t70, t71;
+  uint64_t t72, t73, t74, t75, t76, t77, t78, t79, t81, t82, t83, t84;
+  uint64_t t86, t89, t92, t94, t96, t98, t101, t104, t106, t108, t109, t111;
+  uint64_t t114, t118, t120, t122, t123, t126, t129, t134, t135, t136, t137, t138;
+  uint64_t t139, t140, t141, t142, t143, t144, t145, t146, t147, t148, t149, t150;
+  uint64_t t153, t155, t159, t160, t163, t168, t170, t172, t179, t184, t188, t190;
+  uint64_t _cse0, _cse1, _cse2, _cse3, _cse4, _cse5, _cse6, _cse7, _cse8, _cse9, _cse11, _cse10;
+  uint64_t _cse12, _cse13, _cse14, _cse15, _cse16, _cse17, _cse18, _cse19, _cse20, _cse21, _cse23, _cse24;
+  uint64_t _cse25, _cse26, _cse27, _cse28, _cse29, _cse30, _cse31, _cse32, _cse33, _cse34, _cse35, _cse36;
+  uint64_t _cse37, _cse38, _cse39, _cse40, _cse41, _cse42, _cse43, _cse44, _cse45, _cse46, _cse47, _cse48;
+  uint64_t _cse49, _cse50, _cse51, _cse52, _cse53, _cse54;
+  uint8_t t80, t95, t100, t102, t103, t110, t112, t113, t115, t116, t117, t119;
+  uint8_t t124, t125, t127, t128, t131, t132, t133, t151, t152, t156, t157, t158;
+  uint8_t t161, t162, t166, t167, t171, t173, t174, t178, t180, t183, t185, t187;
+  uint8_t t189;
+  uint32_t t85, t87, t88, t90, t91, t93, t97, t99, t105, t107, t121, t130;
+  uint32_t t154, t164, t165, t169, t175, t176, t177, t181, t182, t186, _cse22;
+
+  // b0 @0x186768
+  _cse0 = __entry_x25 + 0x70;
+  t6 = (*(uint64_t*)((uint64_t*)(_cse0)));
+  (*(uint64_t*)((uint64_t*)(_cse0))) = t6 - 0xb0;
+  t7 = (*(uint64_t*)((uint64_t*)((__entry_x25 + 0x88))));
+  (*(uint64_t*)((uint64_t*)(t6))) = (*(uint64_t*)((uint64_t*)((__entry_x25 + 0x80))));
+  (*(uint64_t*)((uint64_t*)((t6 + 0x8)))) = t7;
+  t8 = (*(uint64_t*)((uint64_t*)((__entry_x25 + 0x98))));
+  (*(uint64_t*)((uint64_t*)((t6 + 0x10)))) = (*(uint64_t*)((uint64_t*)((__entry_x25 + 0x90))));
+  (*(uint64_t*)((uint64_t*)((t6 + 0x18)))) = t8;
+  t9 = (*(uint64_t*)((uint64_t*)((__entry_x25 + 0xa8))));
+  (*(uint64_t*)((uint64_t*)((t6 + 0x20)))) = (*(uint64_t*)((uint64_t*)((__entry_x25 + 0xa0))));
+  (*(uint64_t*)((uint64_t*)((t6 + 0x28)))) = t9;
+  t10 = (*(uint64_t*)((uint64_t*)((__entry_x25 + 0xb8))));
+  (*(uint64_t*)((uint64_t*)((t6 + 0x30)))) = (*(uint64_t*)((uint64_t*)((__entry_x25 + 0xb0))));
+  (*(uint64_t*)((uint64_t*)((t6 + 0x38)))) = t10;
+  _cse1 = __entry_x25 + 0xc8;
+  t11 = (*(uint64_t*)((uint64_t*)(_cse1)));
+  _cse2 = __entry_x25 + 0xc0;
+  (*(uint64_t*)((uint64_t*)((t6 + 0x40)))) = (*(uint64_t*)((uint64_t*)(_cse2)));
+  (*(uint64_t*)((uint64_t*)((t6 + 0x48)))) = t11;
+  _cse3 = __entry_x25 + 0xd8;
+  t12 = (*(uint64_t*)((uint64_t*)(_cse3)));
+  _cse4 = __entry_x25 + 0xd0;
+  (*(uint64_t*)((uint64_t*)((t6 + 0x50)))) = (*(uint64_t*)((uint64_t*)(_cse4)));
+  (*(uint64_t*)((uint64_t*)((t6 + 0x58)))) = t12;
+  _cse5 = __entry_x25 + 0xe8;
+  t13 = (*(uint64_t*)((uint64_t*)(_cse5)));
+  _cse6 = __entry_x25 + 0xe0;
+  (*(uint64_t*)((uint64_t*)((t6 + 0x60)))) = (*(uint64_t*)((uint64_t*)(_cse6)));
+  (*(uint64_t*)((uint64_t*)((t6 + 0x68)))) = t13;
+  _cse7 = __entry_x25 + 0xf8;
+  t14 = (*(uint64_t*)((uint64_t*)(_cse7)));
+  _cse8 = __entry_x25 + 0xf0;
+  (*(uint64_t*)((uint64_t*)((t6 + 0x70)))) = (*(uint64_t*)((uint64_t*)(_cse8)));
+  (*(uint64_t*)((uint64_t*)((t6 + 0x78)))) = t14;
+  t15 = (*(uint64_t*)((uint64_t*)((__entry_x25 + 0x48))));
+  (*(uint64_t*)((uint64_t*)(_cse2))) = (*(uint64_t*)((uint64_t*)((__entry_x25 + 0x40))));
+  (*(uint64_t*)((uint64_t*)(_cse1))) = t15;
+  t16 = (*(uint64_t*)((uint64_t*)((__entry_x25 + 0x58))));
+  (*(uint64_t*)((uint64_t*)(_cse4))) = (*(uint64_t*)((uint64_t*)((__entry_x25 + 0x50))));
+  (*(uint64_t*)((uint64_t*)(_cse3))) = t16;
+  t17 = (*(uint64_t*)((uint64_t*)((__entry_x25 + 0x68))));
+  (*(uint64_t*)((uint64_t*)(_cse6))) = (*(uint64_t*)((uint64_t*)((__entry_x25 + 0x60))));
+  (*(uint64_t*)((uint64_t*)(_cse5))) = t17;
+  (*(uint64_t*)((uint64_t*)(_cse8))) = t6;
+  (*(uint64_t*)((uint64_t*)(_cse7))) = (*(uint64_t*)((uint64_t*)((__entry_x25 + 0x78))));
+  /* 1 argument slot(s) hold values this function never wrote: either the callee reads a stale register or a definition was lost here */
+  t18 = sub_16e23c(__entry_x27, arg2, 0xffffffffffffff50);
+  // b1 @0x10000000
+  t19 = (*(uint64_t*)((uint64_t*)((__entry_x25 + 0xd0))));
+  t20 = (*(uint64_t*)((uint64_t*)((__entry_x25 + 0xd8))));
+  if ((int32_t)((uint32_t)(t19)) >= (int32_t)((uint32_t)(t20))) {
+    goto L_0x10000020;
+  }
+  // b2 @0x10000010
+  // b4 @0x10000030
+  (*(uint64_t*)((uint64_t*)((__entry_x25 + 0x88)))) = (int64_t)((int32_t)((uint32_t)(t20)));
+  // b6 @0x10000050
+  (*(uint64_t*)((uint64_t*)((__entry_x25 + 0x90)))) = (int64_t)((int32_t)((uint32_t)((*(uint64_t*)((uint64_t*)((__entry_x25 + 0xc8)))))));
+  (*(uint64_t*)((uint64_t*)((__entry_x27 + 0x8)))) = 0x62001410;
+  // b7 @0x10000060
+  /* 2 argument slot(s) hold values this function never wrote: either the callee reads a stale register or a definition was lost here */
+  t35 = sub_16e2dc(__entry_x26, __entry_x27, 0x10f71, /*undef*/0x0, /*undef*/0x0, 0x17a1f4, 0x1b, 0x12);
+  (*(uint64_t*)((uint64_t*)((__entry_x25 + 0x98)))) = t35;
+  // b8 @0x10000070
+  // b9 @0x10000080
+  t36 = (*(uint64_t*)((uint64_t*)((__entry_x25 + 0xd0))));
+  t37 = (*(uint64_t*)((uint64_t*)((__entry_x25 + 0xd8))));
+  // b10 @0x10000090
+  // b11 @0x100000a0
+  // b12 @0x100000b0
+  // b13 @0x100000c0
+  t38 = (*(uint64_t*)((uint64_t*)((__entry_x25 + 0xc8))));
+  // b14 @0x100000d0
+  _cse9 = (int64_t)((int32_t)((uint32_t)((t36 * t38))));
+  (*(uint64_t*)((uint64_t*)((__entry_x25 + 0x80)))) = _cse9;
+  t39 = (*(uint64_t*)((uint64_t*)((__entry_x25 + 0xc0))));
+  (*(uint64_t*)((uint64_t*)((__entry_x25 + 0xe8)))) = t39 + _cse9;
+  // b15 @0x100000e0
+  // b16 @0x100000f0
+  _cse11 = t36 + t37;
+  _cse10 = (int64_t)((int32_t)((uint32_t)(((int64_t)((int32_t)(((int32_t)((uint32_t)((_cse11 + ((uint64_t)(((uint32_t)(_cse11) >> 0x1f)) & 0xffffffff)))) >> 0x1))) * t38))));
+  (*(uint64_t*)((uint64_t*)((__entry_x25 + 0x10)))) = _cse10;
+  (*(uint64_t*)((uint64_t*)((__entry_x25 + 0x48)))) = t39 + _cse10;
+  // b17 @0x10000100
+  t40 = (*(uint64_t*)((uint64_t*)(__entry_x25)));
+  (*(uint64_t*)((uint64_t*)((__entry_x25 + 0x40)))) = t40 | (t39 + (int64_t)((int32_t)((uint32_t)((t36 * t38)))));
+  (*(uint64_t*)((uint64_t*)((__entry_x27 + 0x8)))) = 0x62001630;
+  // b18 @0x10000110
+  _cse12 = t40 | t38;
+  (*(uint64_t*)((uint64_t*)((__entry_x25 + 0x50)))) = _cse12;
+  t41 = sub_16e220(__entry_x27, 0x0, _cse12, t40, _cse12, 0x18ee20, t39 + (int64_t)((int32_t)((uint32_t)((t36 * t38)))), 0x19);
+  (*(uint64_t*)((uint64_t*)((__entry_x25 + 0x30)))) = 0x0;
+  (*(uint64_t*)((uint64_t*)((__entry_x25 + 0x78)))) = 0x62001630;
+  (*(uint64_t*)((uint64_t*)((__entry_x27 + 0x8)))) = 0x620011f0;
+  // b19 @0x10000120
+  _cse13 = __entry_x25 + 0x70;
+  t42 = (*(uint64_t*)((uint64_t*)(_cse13)));
+  (*(uint64_t*)((uint64_t*)(_cse13))) = t42 - 0x80;
+  t43 = (*(uint64_t*)((uint64_t*)((__entry_x25 + 0x88))));
+  (*(uint64_t*)((uint64_t*)(t42))) = (*(uint64_t*)((uint64_t*)((__entry_x25 + 0x80))));
+  (*(uint64_t*)((uint64_t*)((t42 + 0x8)))) = t43;
+  t44 = (*(uint64_t*)((uint64_t*)((__entry_x25 + 0x98))));
+  (*(uint64_t*)((uint64_t*)((t42 + 0x10)))) = (*(uint64_t*)((uint64_t*)((__entry_x25 + 0x90))));
+  (*(uint64_t*)((uint64_t*)((t42 + 0x18)))) = t44;
+  t45 = (*(uint64_t*)((uint64_t*)((__entry_x25 + 0xa8))));
+  (*(uint64_t*)((uint64_t*)((t42 + 0x20)))) = (*(uint64_t*)((uint64_t*)((__entry_x25 + 0xa0))));
+  (*(uint64_t*)((uint64_t*)((t42 + 0x28)))) = t45;
+  t46 = (*(uint64_t*)((uint64_t*)((__entry_x25 + 0xb8))));
+  (*(uint64_t*)((uint64_t*)((t42 + 0x30)))) = (*(uint64_t*)((uint64_t*)((__entry_x25 + 0xb0))));
+  (*(uint64_t*)((uint64_t*)((t42 + 0x38)))) = t46;
+  _cse14 = __entry_x25 + 0xc8;
+  t47 = (*(uint64_t*)((uint64_t*)(_cse14)));
+  _cse15 = __entry_x25 + 0xc0;
+  (*(uint64_t*)((uint64_t*)((t42 + 0x40)))) = (*(uint64_t*)((uint64_t*)(_cse15)));
+  (*(uint64_t*)((uint64_t*)((t42 + 0x48)))) = t47;
+  _cse16 = __entry_x25 + 0xd8;
+  t48 = (*(uint64_t*)((uint64_t*)(_cse16)));
+  _cse17 = __entry_x25 + 0xd0;
+  (*(uint64_t*)((uint64_t*)((t42 + 0x50)))) = (*(uint64_t*)((uint64_t*)(_cse17)));
+  (*(uint64_t*)((uint64_t*)((t42 + 0x58)))) = t48;
+  _cse18 = __entry_x25 + 0xe8;
+  t49 = (*(uint64_t*)((uint64_t*)(_cse18)));
+  _cse19 = __entry_x25 + 0xe0;
+  (*(uint64_t*)((uint64_t*)((t42 + 0x60)))) = (*(uint64_t*)((uint64_t*)(_cse19)));
+  (*(uint64_t*)((uint64_t*)((t42 + 0x68)))) = t49;
+  _cse20 = __entry_x25 + 0xf8;
+  t50 = (*(uint64_t*)((uint64_t*)(_cse20)));
+  _cse21 = __entry_x25 + 0xf0;
+  (*(uint64_t*)((uint64_t*)((t42 + 0x70)))) = (*(uint64_t*)((uint64_t*)(_cse21)));
+  (*(uint64_t*)((uint64_t*)((t42 + 0x78)))) = t50;
+  t51 = (*(uint64_t*)((uint64_t*)((__entry_x25 + 0x48))));
+  (*(uint64_t*)((uint64_t*)(_cse15))) = (*(uint64_t*)((uint64_t*)((__entry_x25 + 0x40))));
+  (*(uint64_t*)((uint64_t*)(_cse14))) = t51;
+  t52 = (*(uint64_t*)((uint64_t*)((__entry_x25 + 0x58))));
+  (*(uint64_t*)((uint64_t*)(_cse17))) = (*(uint64_t*)((uint64_t*)((__entry_x25 + 0x50))));
+  (*(uint64_t*)((uint64_t*)(_cse16))) = t52;
+  t53 = (*(uint64_t*)((uint64_t*)((__entry_x25 + 0x68))));
+  (*(uint64_t*)((uint64_t*)(_cse19))) = (*(uint64_t*)((uint64_t*)((__entry_x25 + 0x60))));
+  (*(uint64_t*)((uint64_t*)(_cse18))) = t53;
+  (*(uint64_t*)((uint64_t*)(_cse21))) = t42;
+  (*(uint64_t*)((uint64_t*)(_cse20))) = 0x62001630;
+  /* 3 argument slot(s) hold values this function never wrote: either the callee reads a stale register or a definition was lost here */
+  t54 = sub_16e23c(__entry_x27, /*undef*/0x0, 0xffffffffffffff80, /*undef*/0x0, /*undef*/0x0, 0x186768);
+  // b20 @0x10000130
+  t55 = (*(uint64_t*)((uint64_t*)((__entry_x25 + 0xd0))));
+  // b21 @0x10000140
+  // b22 @0x10000150
+  // b23 @0x10000160
+  (*(uint64_t*)((uint64_t*)((__entry_x25 + 0xe8)))) = 0x100000000;
+  // b24 @0x10000170
+  // b25 @0x10000180
+  t56 = (*(uint64_t*)((uint64_t*)((__entry_x25 + 0x70))));
+  (*(uint64_t*)((uint64_t*)((__entry_x25 + 0xe0)))) = t56 - ((((uint64_t)((uint32_t)(t55)) & 0xffffffff) + 0xf) & 0x1fffffff0);
+  // b26 @0x10000190
+  (*(uint64_t*)((uint64_t*)((__entry_x25 + 0xd8)))) = (t56 - ((((uint64_t)((uint32_t)(t55)) & 0xffffffff) + 0xf) & 0x1fffffff0)) + 0x80;
+  // b27 @0x100001a0
+  t57 = (*(uint64_t*)((uint64_t*)(__entry_x25)));
+  // b28 @0x100001b0
+  (*(uint64_t*)((uint64_t*)((__entry_x25 + 0xd0)))) = (int64_t)((int32_t)((uint32_t)(t55)));
+  // b29 @0x100001c0
+  (*(uint64_t*)((uint64_t*)((__entry_x25 + 0x70)))) = (t57 | (t56 - ((((uint64_t)((uint32_t)(t55)) & 0xffffffff) + 0xf) & 0x1fffffff0))) - 0x30;
+  // b30 @0x100001d0
+  _cse22 = (uint32_t)(t55);
+  (*(uint64_t*)((uint64_t*)((__entry_x25 + 0x40)))) = t57 | ((t56 - ((((uint64_t)(_cse22) & 0xffffffff) + 0xf) & 0x1fffffff0)) + 0x80);
+  t58 = (*(uint64_t*)((uint64_t*)((__entry_x25 + 0xc0))));
+  (*(uint64_t*)((uint64_t*)((__entry_x25 + 0x48)))) = t57 | t58;
+  (*(uint64_t*)((uint64_t*)((__entry_x25 + 0x50)))) = t57 | (int64_t)((int32_t)(_cse22));
+  (*(uint64_t*)((uint64_t*)((__entry_x27 + 0x8)))) = 0x620012f0;
+  // b31 @0x100001e0
+  t59 = sub_16e220(__entry_x27, 0x12, 0x170cd4, 0x1a, t57 | t58, t57 | ((t56 - ((((uint64_t)((uint32_t)(t55)) & 0xffffffff) + 0xf) & 0x1fffffff0)) + 0x80), 0x0, 0x1b);
+  (*(uint64_t*)((uint64_t*)((__entry_x25 + 0x30)))) = 0x0;
+  (*(uint64_t*)((uint64_t*)((__entry_x25 + 0x78)))) = 0x620012f0;
+  (*(uint64_t*)((uint64_t*)((__entry_x27 + 0x8)))) = 0x6203bfa0;
+  // b32 @0x100001f0
+  _cse23 = __entry_x25 + 0x70;
+  t60 = (*(uint64_t*)((uint64_t*)(_cse23)));
+  (*(uint64_t*)((uint64_t*)(_cse23))) = t60 - 0x80;
+  t61 = (*(uint64_t*)((uint64_t*)((__entry_x25 + 0x88))));
+  (*(uint64_t*)((uint64_t*)(t60))) = (*(uint64_t*)((uint64_t*)((__entry_x25 + 0x80))));
+  (*(uint64_t*)((uint64_t*)((t60 + 0x8)))) = t61;
+  t62 = (*(uint64_t*)((uint64_t*)((__entry_x25 + 0x98))));
+  (*(uint64_t*)((uint64_t*)((t60 + 0x10)))) = (*(uint64_t*)((uint64_t*)((__entry_x25 + 0x90))));
+  (*(uint64_t*)((uint64_t*)((t60 + 0x18)))) = t62;
+  t63 = (*(uint64_t*)((uint64_t*)((__entry_x25 + 0xa8))));
+  (*(uint64_t*)((uint64_t*)((t60 + 0x20)))) = (*(uint64_t*)((uint64_t*)((__entry_x25 + 0xa0))));
+  (*(uint64_t*)((uint64_t*)((t60 + 0x28)))) = t63;
+  t64 = (*(uint64_t*)((uint64_t*)((__entry_x25 + 0xb8))));
+  (*(uint64_t*)((uint64_t*)((t60 + 0x30)))) = (*(uint64_t*)((uint64_t*)((__entry_x25 + 0xb0))));
+  (*(uint64_t*)((uint64_t*)((t60 + 0x38)))) = t64;
+  _cse24 = __entry_x25 + 0xc8;
+  t65 = (*(uint64_t*)((uint64_t*)(_cse24)));
+  _cse25 = __entry_x25 + 0xc0;
+  (*(uint64_t*)((uint64_t*)((t60 + 0x40)))) = (*(uint64_t*)((uint64_t*)(_cse25)));
+  (*(uint64_t*)((uint64_t*)((t60 + 0x48)))) = t65;
+  _cse26 = __entry_x25 + 0xd8;
+  t66 = (*(uint64_t*)((uint64_t*)(_cse26)));
+  _cse27 = __entry_x25 + 0xd0;
+  (*(uint64_t*)((uint64_t*)((t60 + 0x50)))) = (*(uint64_t*)((uint64_t*)(_cse27)));
+  (*(uint64_t*)((uint64_t*)((t60 + 0x58)))) = t66;
+  _cse28 = __entry_x25 + 0xe8;
+  t67 = (*(uint64_t*)((uint64_t*)(_cse28)));
+  _cse29 = __entry_x25 + 0xe0;
+  (*(uint64_t*)((uint64_t*)((t60 + 0x60)))) = (*(uint64_t*)((uint64_t*)(_cse29)));
+  (*(uint64_t*)((uint64_t*)((t60 + 0x68)))) = t67;
+  _cse30 = __entry_x25 + 0xf8;
+  t68 = (*(uint64_t*)((uint64_t*)(_cse30)));
+  _cse31 = __entry_x25 + 0xf0;
+  (*(uint64_t*)((uint64_t*)((t60 + 0x70)))) = (*(uint64_t*)((uint64_t*)(_cse31)));
+  (*(uint64_t*)((uint64_t*)((t60 + 0x78)))) = t68;
+  t69 = (*(uint64_t*)((uint64_t*)((__entry_x25 + 0x48))));
+  (*(uint64_t*)((uint64_t*)(_cse25))) = (*(uint64_t*)((uint64_t*)((__entry_x25 + 0x40))));
+  (*(uint64_t*)((uint64_t*)(_cse24))) = t69;
+  t70 = (*(uint64_t*)((uint64_t*)((__entry_x25 + 0x58))));
+  (*(uint64_t*)((uint64_t*)(_cse27))) = (*(uint64_t*)((uint64_t*)((__entry_x25 + 0x50))));
+  (*(uint64_t*)((uint64_t*)(_cse26))) = t70;
+  t71 = (*(uint64_t*)((uint64_t*)((__entry_x25 + 0x68))));
+  (*(uint64_t*)((uint64_t*)(_cse29))) = (*(uint64_t*)((uint64_t*)((__entry_x25 + 0x60))));
+  (*(uint64_t*)((uint64_t*)(_cse28))) = t71;
+  (*(uint64_t*)((uint64_t*)(_cse31))) = t60;
+  (*(uint64_t*)((uint64_t*)(_cse30))) = 0x620012f0;
+  /* 1 argument slot(s) hold values this function never wrote: either the callee reads a stale register or a definition was lost here */
+  t72 = sub_16e23c(__entry_x27, /*undef*/0x0, 0xffffffffffffff80);
+  // b33 @0x10000200
+  t73 = (*(uint64_t*)((uint64_t*)(__entry_x25)));
+  t74 = (*(uint64_t*)((uint64_t*)((__entry_x25 + 0xc0))));
+  (*(uint64_t*)((uint64_t*)((__entry_x25 + 0xd8)))) = t73 | t74;
+  if ((*(uint64_t*)((uint64_t*)((__entry_x25 + 0xd0)))) != 0x0) {
+    // b34 @0x10000210
+    // b36 @0x10000230
+    t75 = (*(uint64_t*)((uint64_t*)((__entry_x25 + 0xc8))));
+    // b38 @0x10000250
+    if ((t75 & 0x3) != 0x0) {
+      // b40 @0x10000270
+      // b44 @0x100002b0
+      goto L_0x100002e0;
+    }
+    // b41 @0x10000280
+    t0 = 0xf;
+    goto L_0x10000240;
+L_0x10000020:
+    // b3 @0x10000020
+    (*(uint64_t*)((uint64_t*)((__entry_x27 + 0x8)))) = 0x620017b0;
+    // b5 @0x10000040
+    _cse32 = __entry_x25 + 0xf0;
+    t21 = (*(uint64_t*)((uint64_t*)(_cse32)));
+    _cse33 = __entry_x25 + 0xc8;
+    t22 = (*(uint64_t*)((uint64_t*)(_cse33)));
+    _cse34 = __entry_x25 + 0xc0;
+    (*(uint64_t*)((uint64_t*)((__entry_x25 + 0x40)))) = (*(uint64_t*)((uint64_t*)(_cse34)));
+    (*(uint64_t*)((uint64_t*)((__entry_x25 + 0x48)))) = t22;
+    (*(uint64_t*)((uint64_t*)((__entry_x25 + 0x50)))) = t19;
+    (*(uint64_t*)((uint64_t*)((__entry_x25 + 0x58)))) = t20;
+    _cse35 = __entry_x25 + 0xe8;
+    t23 = (*(uint64_t*)((uint64_t*)(_cse35)));
+    _cse36 = __entry_x25 + 0xe0;
+    (*(uint64_t*)((uint64_t*)((__entry_x25 + 0x60)))) = (*(uint64_t*)((uint64_t*)(_cse36)));
+    (*(uint64_t*)((uint64_t*)((__entry_x25 + 0x68)))) = t23;
+    _cse37 = __entry_x25 + 0xf8;
+    t24 = (*(uint64_t*)((uint64_t*)(_cse37)));
+    (*(uint64_t*)((uint64_t*)((__entry_x25 + 0x78)))) = t24;
+    t25 = (*(uint64_t*)((uint64_t*)((t21 + 0x8))));
+    (*(uint64_t*)((uint64_t*)((__entry_x25 + 0x80)))) = (*(uint64_t*)((uint64_t*)(t21)));
+    (*(uint64_t*)((uint64_t*)((__entry_x25 + 0x88)))) = t25;
+    t26 = (*(uint64_t*)((uint64_t*)((t21 + 0x18))));
+    (*(uint64_t*)((uint64_t*)((__entry_x25 + 0x90)))) = (*(uint64_t*)((uint64_t*)((t21 + 0x10))));
+    (*(uint64_t*)((uint64_t*)((__entry_x25 + 0x98)))) = t26;
+    t27 = (*(uint64_t*)((uint64_t*)((t21 + 0x28))));
+    (*(uint64_t*)((uint64_t*)((__entry_x25 + 0xa0)))) = (*(uint64_t*)((uint64_t*)((t21 + 0x20))));
+    (*(uint64_t*)((uint64_t*)((__entry_x25 + 0xa8)))) = t27;
+    t28 = (*(uint64_t*)((uint64_t*)((t21 + 0x38))));
+    (*(uint64_t*)((uint64_t*)((__entry_x25 + 0xb0)))) = (*(uint64_t*)((uint64_t*)((t21 + 0x30))));
+    (*(uint64_t*)((uint64_t*)((__entry_x25 + 0xb8)))) = t28;
+    t29 = (*(uint64_t*)((uint64_t*)((t21 + 0x48))));
+    (*(uint64_t*)((uint64_t*)(_cse34))) = (*(uint64_t*)((uint64_t*)((t21 + 0x40))));
+    (*(uint64_t*)((uint64_t*)(_cse33))) = t29;
+    t30 = (*(uint64_t*)((uint64_t*)((t21 + 0x58))));
+    (*(uint64_t*)((uint64_t*)((__entry_x25 + 0xd0)))) = (*(uint64_t*)((uint64_t*)((t21 + 0x50))));
+    (*(uint64_t*)((uint64_t*)((__entry_x25 + 0xd8)))) = t30;
+    t31 = (*(uint64_t*)((uint64_t*)((t21 + 0x68))));
+    (*(uint64_t*)((uint64_t*)(_cse36))) = (*(uint64_t*)((uint64_t*)((t21 + 0x60))));
+    (*(uint64_t*)((uint64_t*)(_cse35))) = t31;
+    t32 = (*(uint64_t*)((uint64_t*)((t21 + 0x78))));
+    (*(uint64_t*)((uint64_t*)(_cse32))) = (*(uint64_t*)((uint64_t*)((t21 + 0x70))));
+    (*(uint64_t*)((uint64_t*)(_cse37))) = t32;
+    (*(uint64_t*)((uint64_t*)((__entry_x25 + 0x70)))) = t21;
+    /* 5 argument slot(s) hold values this function never wrote: either the callee reads a stale register or a definition was lost here */
+    t33 = sub_16e25c(__entry_x27, /*undef*/0x0, /*undef*/0x0, /*undef*/0x0, /*undef*/0x0, /*undef*/0x0, 0x1b, 0x3e);
+    _cse38 = t24 + 0x10;
+    t34 = (*(uint64_t*)((uint64_t*)((((uint64_t)((*(uint16_t*)((uint16_t*)(_cse38)))) << 0x3) + 0x63000000))));
+    (*(uint64_t*)((uint64_t*)((__entry_x27 + 0x8)))) = _cse38;
+    __xdec_unimplemented("unresolved indirect branch at 0x187614 to %177 = load:i64 add:i64(shl:i64(zext:i64(val:i16(%175)), const:i64(0x3)), const:i64(0x63000000))");
+    while (true) {
+L_0x100002e0:
+      // b47 @0x100002e0
+      t79 = (*(uint64_t*)((uint64_t*)((__entry_x25 + 0xc8))));
+      t80 = (*(uint8_t*)((uint8_t*)((t79 + t73))));
+      // b52 @0x10000330
+      t81 = (*(uint64_t*)((uint64_t*)((__entry_x25 + 0xd0))));
+      (*(uint64_t*)((uint64_t*)((__entry_x25 + 0xe8)))) = t73 | t81;
+      // b57 @0x10000380
+      (*(uint64_t*)((uint64_t*)((__entry_x25 + 0xc8)))) = t79 + 0x1;
+      // b63 @0x100003e0
+      t86 = (*(uint64_t*)((uint64_t*)((__entry_x25 + 0xd8))));
+      (*(uint8_t*)((uint8_t*)((t86 + t73)))) = t80;
+      // b71 @0x10000460
+      (*(uint64_t*)((uint64_t*)((__entry_x25 + 0xd8)))) = t86 + 0x1;
+      // b80 @0x100004f0
+      (*(uint64_t*)((uint64_t*)((__entry_x25 + 0xd0)))) = t81 - 0x1;
+      // b89 @0x10000580
+      if ((t73 | t81) != 0x1) {
+        // b101 @0x10000640
+        // b113 @0x10000700
+        // b124 @0x100007b0
+        if (((t79 + 0x1) & 0x3) == 0x0) {
+          // b137 @0x10000880
+          t0 = 0xe0;
+          goto L_0x10000240;
+        } else {
+          // b138 @0x10000890
+          continue;
+        }
+      } else {
+        // b102 @0x10000650
+        t0 = 0xe0;
+        goto L_0x10000240;
+      }
+    }
+    while (true) {
+L_0x10000900:
+      // b145 @0x10000900
+      t120 = (*(uint64_t*)((uint64_t*)((__entry_x25 + 0xc8))));
+      t121 = (*(uint32_t*)((uint32_t*)((t120 - 0xc))));
+      // b155 @0x100009a0
+      t126 = (*(uint64_t*)((uint64_t*)((__entry_x25 + 0x10))));
+      // b167 @0x10000a60
+      t130 = (*(uint32_t*)((uint32_t*)((t120 - 0x8))));
+      // b178 @0x10000b10
+      // b188 @0x10000bb0
+      t155 = (*(uint64_t*)((uint64_t*)((__entry_x25 + 0xe0))));
+      (*(uint32_t*)((uint32_t*)((t155 + t73)))) = (uint32_t)((((uint64_t)((t121 << 0x18)) & 0xffffffff) | ((uint64_t)(((uint32_t)(t126) >> 0x8)) & 0xffffffff)));
+      // b198 @0x10000c50
+      // b208 @0x10000cf0
+      t165 = (*(uint32_t*)((uint32_t*)((t120 - 0x4))));
+      // b215 @0x10000d60
+      // b222 @0x10000dd0
+      (*(uint32_t*)((uint32_t*)((t155 + 0x4)))) = (uint32_t)((((uint64_t)((t130 << 0x18)) & 0xffffffff) | ((uint64_t)((t121 >> 0x8)) & 0xffffffff)));
+      // b229 @0x10000e40
+      (*(uint64_t*)((uint64_t*)((__entry_x25 + 0x28)))) = (uint64_t)((t165 << 0x18)) & 0xffffffff;
+      // b236 @0x10000eb0
+      t177 = (*(uint32_t*)((uint32_t*)((t120 + t73))));
+      (*(uint64_t*)((uint64_t*)((__entry_x25 + 0x10)))) = t177;
+      // b242 @0x10000f10
+      // b247 @0x10000f60
+      (*(uint32_t*)((uint32_t*)((t155 + 0x8)))) = (uint32_t)((((uint64_t)((t165 << 0x18)) & 0xffffffff) | ((uint64_t)((t130 >> 0x8)) & 0xffffffff)));
+      // b252 @0x10000fb0
+      _cse39 = (uint64_t)((t177 << 0x18)) & 0xffffffff;
+      (*(uint64_t*)((uint64_t*)((__entry_x25 + 0x20)))) = _cse39;
+      (*(uint64_t*)((uint64_t*)((__entry_x25 + 0x18)))) = _cse39 | ((uint64_t)((t165 >> 0x8)) & 0xffffffff);
+      // b257 @0x10001000
+      (*(uint32_t*)((uint32_t*)((t155 + 0xc)))) = (uint32_t)((((uint64_t)((t177 << 0x18)) & 0xffffffff) | ((uint64_t)((t165 >> 0x8)) & 0xffffffff)));
+      // b262 @0x10001050
+      (*(uint64_t*)((uint64_t*)((__entry_x25 + 0xe0)))) = t155 + 0x10;
+      // b266 @0x10001090
+      _cse40 = __entry_x25 + 0xe8;
+      t184 = (*(uint64_t*)((uint64_t*)(_cse40)));
+      (*(uint64_t*)((uint64_t*)(_cse40))) = t184 - 0x10;
+      // b270 @0x100010d0
+      (*(uint64_t*)((uint64_t*)((__entry_x25 + 0xc8)))) = t120 + 0x10;
+      // b274 @0x10001110
+      if ((t184 - 0x10) <= 0x12) {
+        // b278 @0x10001150
+        // b283 @0x100011a0
+        // b287 @0x100011e0
+        (*(uint64_t*)((uint64_t*)((__entry_x25 + 0xd0)))) = (t78 - ((t78 - 0x14) & 0xfffffffffffffff0)) - 0x11;
+        // b291 @0x10001220
+        (*(uint64_t*)((uint64_t*)((__entry_x25 + 0xc8)))) = t120 + 0x1;
+        // b296 @0x10001270
+L_0x100012b0:
+        // b300 @0x100012b0
+        (*(uint64_t*)((uint64_t*)((__entry_x25 + 0xd8)))) = t73 | (*(uint64_t*)((uint64_t*)((__entry_x25 + 0xe0))));
+        t0 = 0x17d424;
+        goto L_0x10000370;
+      } else {
+        // b279 @0x10001160
+        continue;
+      }
+    }
+    while (true) {
+L_0x10000ba0:
+      // b187 @0x10000ba0
+      t153 = (*(uint64_t*)((uint64_t*)((__entry_x25 + 0xc8))));
+      t154 = (*(uint32_t*)((uint32_t*)((t153 - 0xc))));
+      // b197 @0x10000c40
+      t160 = (*(uint64_t*)((uint64_t*)((__entry_x25 + 0x10))));
+      // b207 @0x10000ce0
+      t164 = (*(uint32_t*)((uint32_t*)((t153 - 0x8))));
+      // b214 @0x10000d50
+      // b221 @0x10000dc0
+      t170 = (*(uint64_t*)((uint64_t*)((__entry_x25 + 0xe0))));
+      (*(uint32_t*)((uint32_t*)((t170 + t73)))) = (uint32_t)((((uint64_t)((t154 << 0x10)) & 0xffffffff) | ((uint64_t)(((uint32_t)(t160) >> 0x10)) & 0xffffffff)));
+      // b228 @0x10000e30
+      // b235 @0x10000ea0
+      t176 = (*(uint32_t*)((uint32_t*)((t153 - 0x4))));
+      // b241 @0x10000f00
+      // b246 @0x10000f50
+      (*(uint32_t*)((uint32_t*)((t170 + 0x4)))) = (uint32_t)((((uint64_t)((t164 << 0x10)) & 0xffffffff) | ((uint64_t)((t154 >> 0x10)) & 0xffffffff)));
+      // b251 @0x10000fa0
+      (*(uint64_t*)((uint64_t*)((__entry_x25 + 0x28)))) = (uint64_t)((t176 << 0x10)) & 0xffffffff;
+      // b256 @0x10000ff0
+      t182 = (*(uint32_t*)((uint32_t*)((t153 + t73))));
+      (*(uint64_t*)((uint64_t*)((__entry_x25 + 0x10)))) = t182;
+      // b261 @0x10001040
+      // b265 @0x10001080
+      (*(uint32_t*)((uint32_t*)((t170 + 0x8)))) = (uint32_t)((((uint64_t)((t176 << 0x10)) & 0xffffffff) | ((uint64_t)((t164 >> 0x10)) & 0xffffffff)));
+      // b269 @0x100010c0
+      _cse41 = (uint64_t)((t182 << 0x10)) & 0xffffffff;
+      (*(uint64_t*)((uint64_t*)((__entry_x25 + 0x20)))) = _cse41;
+      (*(uint64_t*)((uint64_t*)((__entry_x25 + 0x18)))) = _cse41 | ((uint64_t)((t176 >> 0x10)) & 0xffffffff);
+      // b273 @0x10001100
+      (*(uint32_t*)((uint32_t*)((t170 + 0xc)))) = (uint32_t)((((uint64_t)((t182 << 0x10)) & 0xffffffff) | ((uint64_t)((t176 >> 0x10)) & 0xffffffff)));
+      // b277 @0x10001140
+      (*(uint64_t*)((uint64_t*)((__entry_x25 + 0xe0)))) = t170 + 0x10;
+      // b282 @0x10001190
+      _cse42 = __entry_x25 + 0xe8;
+      t188 = (*(uint64_t*)((uint64_t*)(_cse42)));
+      (*(uint64_t*)((uint64_t*)(_cse42))) = t188 - 0x10;
+      // b286 @0x100011d0
+      (*(uint64_t*)((uint64_t*)((__entry_x25 + 0xc8)))) = t153 + 0x10;
+      // b290 @0x10001210
+      if ((t188 - 0x10) <= 0x11) {
+        // b294 @0x10001250
+        // b299 @0x100012a0
+        // b303 @0x100012e0
+        (*(uint64_t*)((uint64_t*)((__entry_x25 + 0xd0)))) = (t78 - ((t78 - 0x14) & 0xfffffffffffffff0)) - 0x12;
+        // b306 @0x10001310
+        (*(uint64_t*)((uint64_t*)((__entry_x25 + 0xc8)))) = t153 + 0x2;
+        goto L_0x100012b0;
+      } else {
+        // b295 @0x10001260
+        continue;
+      }
+    }
+    while (true) {
+L_0x10000db0:
+      // b220 @0x10000db0
+      t168 = (*(uint64_t*)((uint64_t*)((__entry_x25 + 0xc8))));
+      t169 = (*(uint32_t*)((uint32_t*)((t168 - 0xc))));
+      // b227 @0x10000e20
+      t172 = (*(uint64_t*)((uint64_t*)((__entry_x25 + 0x10))));
+      // b234 @0x10000e90
+      t175 = (*(uint32_t*)((uint32_t*)((t168 - 0x8))));
+      // b240 @0x10000ef0
+      // b245 @0x10000f40
+      t179 = (*(uint64_t*)((uint64_t*)((__entry_x25 + 0xe0))));
+      (*(uint32_t*)((uint32_t*)((t179 + t73)))) = (uint32_t)((((uint64_t)((t169 << 0x8)) & 0xffffffff) | ((uint64_t)(((uint32_t)(t172) >> 0x18)) & 0xffffffff)));
+      // b250 @0x10000f90
+      // b255 @0x10000fe0
+      t181 = (*(uint32_t*)((uint32_t*)((t168 - 0x4))));
+      // b260 @0x10001030
+      // b264 @0x10001070
+      (*(uint32_t*)((uint32_t*)((t179 + 0x4)))) = (uint32_t)((((uint64_t)((t175 << 0x8)) & 0xffffffff) | ((uint64_t)((t169 >> 0x18)) & 0xffffffff)));
+      // b268 @0x100010b0
+      (*(uint64_t*)((uint64_t*)((__entry_x25 + 0x28)))) = (uint64_t)((t181 << 0x8)) & 0xffffffff;
+      // b272 @0x100010f0
+      t186 = (*(uint32_t*)((uint32_t*)((t168 + t73))));
+      (*(uint64_t*)((uint64_t*)((__entry_x25 + 0x10)))) = t186;
+      // b276 @0x10001130
+      // b281 @0x10001180
+      (*(uint32_t*)((uint32_t*)((t179 + 0x8)))) = (uint32_t)((((uint64_t)((t181 << 0x8)) & 0xffffffff) | ((uint64_t)((t175 >> 0x18)) & 0xffffffff)));
+      // b285 @0x100011c0
+      _cse43 = (uint64_t)((t186 << 0x8)) & 0xffffffff;
+      (*(uint64_t*)((uint64_t*)((__entry_x25 + 0x20)))) = _cse43;
+      (*(uint64_t*)((uint64_t*)((__entry_x25 + 0x18)))) = _cse43 | ((uint64_t)((t181 >> 0x18)) & 0xffffffff);
+      // b289 @0x10001200
+      (*(uint32_t*)((uint32_t*)((t179 + 0xc)))) = (uint32_t)((((uint64_t)((t186 << 0x8)) & 0xffffffff) | ((uint64_t)((t181 >> 0x18)) & 0xffffffff)));
+      // b293 @0x10001240
+      (*(uint64_t*)((uint64_t*)((__entry_x25 + 0xe0)))) = t179 + 0x10;
+      // b298 @0x10001290
+      _cse44 = __entry_x25 + 0xe8;
+      t190 = (*(uint64_t*)((uint64_t*)(_cse44)));
+      (*(uint64_t*)((uint64_t*)(_cse44))) = t190 - 0x10;
+      // b302 @0x100012d0
+      (*(uint64_t*)((uint64_t*)((__entry_x25 + 0xc8)))) = t168 + 0x10;
+      // b305 @0x10001300
+      if ((t190 - 0x10) <= 0x10) {
+        // b307 @0x10001320
+        // b309 @0x10001340
+        // b310 @0x10001350
+        (*(uint64_t*)((uint64_t*)((__entry_x25 + 0xd0)))) = (t78 - ((t78 - 0x14) & 0xfffffffffffffff0)) - 0x13;
+        // b311 @0x10001360
+        (*(uint64_t*)((uint64_t*)((__entry_x25 + 0xc8)))) = t168 + 0x3;
+        // b312 @0x10001370
+        goto L_0x100012b0;
+      } else {
+        // b308 @0x10001330
+        continue;
+      }
+    }
+L_0x100003d0:
+    // b62 @0x100003d0
+    if ((t83 & 0x10) != 0x0) {
+      // b69 @0x10000440
+      // b78 @0x100004d0
+      t94 = (*(uint64_t*)((uint64_t*)((__entry_x25 + 0xc8))));
+      t95 = (*(uint8_t*)((uint8_t*)((t94 + t73))));
+      // b87 @0x10000560
+      t100 = (*(uint8_t*)((uint8_t*)((t94 + 0x1))));
+      // b98 @0x10000610
+      t103 = (*(uint8_t*)((uint8_t*)((t94 + 0x2))));
+      // b110 @0x100006d0
+      t108 = (*(uint64_t*)((uint64_t*)((__entry_x25 + 0xd8))));
+      (*(uint8_t*)((uint8_t*)((t108 + t73)))) = t95;
+      // b121 @0x10000780
+      (*(uint8_t*)((uint8_t*)((t108 + 0x1)))) = t100;
+      // b133 @0x10000840
+      t116 = (*(uint8_t*)((uint8_t*)((t94 + 0x3))));
+      // b146 @0x10000910
+      (*(uint8_t*)((uint8_t*)((t108 + 0x2)))) = t103;
+      // b156 @0x100009b0
+      t127 = (*(uint8_t*)((uint8_t*)((t94 + 0x4))));
+      // b168 @0x10000a70
+      t131 = (*(uint8_t*)((uint8_t*)((t94 + 0x5))));
+      // b179 @0x10000b20
+      (*(uint8_t*)((uint8_t*)((t108 + 0x3)))) = t116;
+      // b189 @0x10000bc0
+      t156 = (*(uint8_t*)((uint8_t*)((t94 + 0x6))));
+      // b199 @0x10000c60
+      (*(uint8_t*)((uint8_t*)((t108 + 0x4)))) = t127;
+      (*(uint8_t*)((uint8_t*)((t108 + 0x5)))) = t131;
+      // b209 @0x10000d00
+      t166 = (*(uint8_t*)((uint8_t*)((t94 + 0x7))));
+      // b216 @0x10000d70
+      (*(uint8_t*)((uint8_t*)((t108 + 0x6)))) = t156;
+      // b223 @0x10000de0
+      t171 = (*(uint8_t*)((uint8_t*)((t94 + 0x8))));
+      // b230 @0x10000e50
+      t173 = (*(uint8_t*)((uint8_t*)((t94 + 0x9))));
+      // b237 @0x10000ec0
+      (*(uint8_t*)((uint8_t*)((t108 + 0x7)))) = t166;
+      // b243 @0x10000f20
+      t178 = (*(uint8_t*)((uint8_t*)((t94 + 0xa))));
+      // b248 @0x10000f70
+      (*(uint8_t*)((uint8_t*)((t108 + 0x8)))) = t171;
+      (*(uint8_t*)((uint8_t*)((t108 + 0x9)))) = t173;
+      // b253 @0x10000fc0
+      t180 = (*(uint8_t*)((uint8_t*)((t94 + 0xb))));
+      // b258 @0x10001010
+      (*(uint8_t*)((uint8_t*)((t108 + 0xa)))) = t178;
+      // b263 @0x10001060
+      t183 = (*(uint8_t*)((uint8_t*)((t94 + 0xc))));
+      // b267 @0x100010a0
+      t185 = (*(uint8_t*)((uint8_t*)((t94 + 0xd))));
+      (*(uint64_t*)((uint64_t*)((__entry_x25 + 0x10)))) = t185;
+      // b271 @0x100010e0
+      (*(uint8_t*)((uint8_t*)((t108 + 0xb)))) = t180;
+      // b275 @0x10001120
+      t187 = (*(uint8_t*)((uint8_t*)((t94 + 0xe))));
+      // b280 @0x10001170
+      (*(uint8_t*)((uint8_t*)((t108 + 0xc)))) = t183;
+      (*(uint8_t*)((uint8_t*)((t108 + 0xd)))) = t185;
+      // b284 @0x100011b0
+      t189 = (*(uint8_t*)((uint8_t*)((t94 + 0xf))));
+      (*(uint64_t*)((uint64_t*)((__entry_x25 + 0xe8)))) = t189;
+      // b288 @0x100011f0
+      (*(uint8_t*)((uint8_t*)((t108 + 0xe)))) = t187;
+      // b292 @0x10001230
+      (*(uint64_t*)((uint64_t*)((__entry_x25 + 0xc8)))) = t94 + 0x10;
+      // b297 @0x10001280
+      // b301 @0x100012c0
+      (*(uint8_t*)((uint8_t*)((t108 + 0xf)))) = t189;
+      // b304 @0x100012f0
+      (*(uint64_t*)((uint64_t*)((__entry_x25 + 0xd8)))) = t73 | (t108 + 0x10);
+      t0 = t189;
+    } else {
+      // b70 @0x10000450
+    }
+    // b79 @0x100004e0
+    // b88 @0x10000570
+    if ((t83 & 0x8) != 0x0) {
+      // b99 @0x10000620
+      // b111 @0x100006e0
+      t109 = (*(uint64_t*)((uint64_t*)((__entry_x25 + 0xc8))));
+      t110 = (*(uint8_t*)((uint8_t*)((t109 + t73))));
+      // b122 @0x10000790
+      t113 = (*(uint8_t*)((uint8_t*)((t109 + 0x1))));
+      // b134 @0x10000850
+      t117 = (*(uint8_t*)((uint8_t*)((t109 + 0x2))));
+      // b147 @0x10000920
+      t122 = (*(uint64_t*)((uint64_t*)((__entry_x25 + 0xd8))));
+      (*(uint8_t*)((uint8_t*)((t122 + t73)))) = t110;
+      // b157 @0x100009c0
+      (*(uint8_t*)((uint8_t*)((t122 + 0x1)))) = t113;
+      // b169 @0x10000a80
+      t132 = (*(uint8_t*)((uint8_t*)((t109 + 0x3))));
+      // b180 @0x10000b30
+      (*(uint8_t*)((uint8_t*)((t122 + 0x2)))) = t117;
+      // b190 @0x10000bd0
+      t157 = (*(uint8_t*)((uint8_t*)((t109 + 0x4))));
+      // b200 @0x10000c70
+      t161 = (*(uint8_t*)((uint8_t*)((t109 + 0x5))));
+      (*(uint64_t*)((uint64_t*)((__entry_x25 + 0x10)))) = t161;
+      // b210 @0x10000d10
+      (*(uint8_t*)((uint8_t*)((t122 + 0x3)))) = t132;
+      // b217 @0x10000d80
+      t167 = (*(uint8_t*)((uint8_t*)((t109 + 0x6))));
+      // b224 @0x10000df0
+      (*(uint8_t*)((uint8_t*)((t122 + 0x4)))) = t157;
+      (*(uint8_t*)((uint8_t*)((t122 + 0x5)))) = t161;
+      // b231 @0x10000e60
+      t174 = (*(uint8_t*)((uint8_t*)((t109 + 0x7))));
+      (*(uint64_t*)((uint64_t*)((__entry_x25 + 0xe8)))) = t174;
+      // b238 @0x10000ed0
+      (*(uint8_t*)((uint8_t*)((t122 + 0x6)))) = t167;
+      // b244 @0x10000f30
+      (*(uint64_t*)((uint64_t*)((__entry_x25 + 0xc8)))) = t109 + 0x8;
+      // b249 @0x10000f80
+      // b254 @0x10000fd0
+      (*(uint8_t*)((uint8_t*)((t122 + 0x7)))) = t174;
+      // b259 @0x10001020
+      (*(uint64_t*)((uint64_t*)((__entry_x25 + 0xd8)))) = t73 | (t122 + 0x8);
+      t0 = t174;
+    } else {
+      // b100 @0x10000630
+    }
+    // b112 @0x100006f0
+    // b123 @0x100007a0
+    if ((t83 & 0x4) != 0x0) {
+      // b135 @0x10000860
+      // b148 @0x10000930
+      t123 = (*(uint64_t*)((uint64_t*)((__entry_x25 + 0xc8))));
+      t124 = (*(uint8_t*)((uint8_t*)((t123 + t73))));
+      // b158 @0x100009d0
+      t128 = (*(uint8_t*)((uint8_t*)((t123 + 0x1))));
+      // b170 @0x10000a90
+      t133 = (*(uint8_t*)((uint8_t*)((t123 + 0x2))));
+      (*(uint64_t*)((uint64_t*)((__entry_x25 + 0x10)))) = t133;
+      // b181 @0x10000b40
+      t149 = (*(uint64_t*)((uint64_t*)((__entry_x25 + 0xd8))));
+      (*(uint8_t*)((uint8_t*)((t149 + t73)))) = t124;
+      // b191 @0x10000be0
+      (*(uint8_t*)((uint8_t*)((t149 + 0x1)))) = t128;
+      // b201 @0x10000c80
+      t162 = (*(uint8_t*)((uint8_t*)((t123 + 0x3))));
+      // b211 @0x10000d20
+      (*(uint8_t*)((uint8_t*)((t149 + 0x2)))) = t133;
+      // b218 @0x10000d90
+      (*(uint64_t*)((uint64_t*)((__entry_x25 + 0xc8)))) = t123 + 0x4;
+      // b225 @0x10000e00
+      (*(uint64_t*)((uint64_t*)((__entry_x25 + 0xe8)))) = t149 + 0x4;
+      // b232 @0x10000e70
+      (*(uint8_t*)((uint8_t*)((t149 + 0x3)))) = t162;
+      // b239 @0x10000ee0
+      (*(uint64_t*)((uint64_t*)((__entry_x25 + 0xd8)))) = t73 | (t149 + 0x4);
+      t0 = t162;
+    } else {
+      // b136 @0x10000870
+    }
+    // b149 @0x10000940
+    (*(uint64_t*)((uint64_t*)((__entry_x25 + 0xe0)))) = t83 & 0x2;
+    // b159 @0x100009e0
+    if ((t83 & 0x2) != 0x0) {
+      // b171 @0x10000aa0
+      // b182 @0x10000b50
+      t150 = (*(uint64_t*)((uint64_t*)((__entry_x25 + 0xc8))));
+      t151 = (*(uint8_t*)((uint8_t*)((t150 + t73))));
+      // b192 @0x10000bf0
+      t158 = (*(uint8_t*)((uint8_t*)((t150 + 0x1))));
+      (*(uint64_t*)((uint64_t*)((__entry_x25 + 0xe8)))) = t158;
+      // b202 @0x10000c90
+      t163 = (*(uint64_t*)((uint64_t*)((__entry_x25 + 0xd8))));
+      (*(uint8_t*)((uint8_t*)((t163 + t73)))) = t151;
+      // b212 @0x10000d30
+      (*(uint64_t*)((uint64_t*)((__entry_x25 + 0xc8)))) = t150 + 0x2;
+      // b219 @0x10000da0
+      (*(uint64_t*)((uint64_t*)((__entry_x25 + 0xe0)))) = t163 + 0x2;
+      // b226 @0x10000e10
+      (*(uint8_t*)((uint8_t*)((t163 + 0x1)))) = t158;
+      // b233 @0x10000e80
+      (*(uint64_t*)((uint64_t*)((__entry_x25 + 0xd8)))) = t73 | (t163 + 0x2);
+      t0 = t158;
+    } else {
+      // b172 @0x10000ab0
+    }
+    // b183 @0x10000b60
+    (*(uint64_t*)((uint64_t*)((__entry_x25 + 0xd0)))) = t83 & 0x1;
+    // b193 @0x10000c00
+    if ((t83 & 0x1) != 0x0) {
+      // b203 @0x10000ca0
+      t5 = 0x1e5;
+L_0x10000b80:
+      // b185 @0x10000b80
+      _cse45 = __entry_x25 + 0xc8;
+      t152 = (*(uint8_t*)((uint8_t*)(((*(uint64_t*)((uint64_t*)(_cse45))) + t73))));
+      (*(uint64_t*)((uint64_t*)(_cse45))) = t152;
+      // b195 @0x10000c20
+      t159 = (*(uint64_t*)((uint64_t*)((__entry_x25 + 0xd8))));
+      (*(uint8_t*)((uint8_t*)((t159 + t73)))) = t152;
+      (*(uint64_t*)((uint64_t*)((__entry_x27 + 0x8)))) = 0x6203d130;
+      t0 = 0xc8;
+      t1 = t159;
+      t2 = 0x19;
+      t3 = 0x273;
+      t4 = 0x1b;
+      goto L_0x10000ae0;
+    }
+    // b204 @0x10000cb0
+    (*(uint64_t*)((uint64_t*)((__entry_x27 + 0x8)))) = 0x6203d130;
+    t1 = 0x4;
+    t2 = 0x1a;
+    t3 = 0x1a;
+    t4 = 0x1;
+    t5 = 0x292;
+L_0x10000ae0:
+    // b175 @0x10000ae0
+    _cse46 = __entry_x25 + 0xf0;
+    t134 = (*(uint64_t*)((uint64_t*)(_cse46)));
+    _cse47 = __entry_x25 + 0xc8;
+    t135 = (*(uint64_t*)((uint64_t*)(_cse47)));
+    (*(uint64_t*)((uint64_t*)((__entry_x25 + 0x40)))) = t74;
+    (*(uint64_t*)((uint64_t*)((__entry_x25 + 0x48)))) = t135;
+    _cse48 = __entry_x25 + 0xd8;
+    t136 = (*(uint64_t*)((uint64_t*)(_cse48)));
+    _cse49 = __entry_x25 + 0xd0;
+    (*(uint64_t*)((uint64_t*)((__entry_x25 + 0x50)))) = (*(uint64_t*)((uint64_t*)(_cse49)));
+    (*(uint64_t*)((uint64_t*)((__entry_x25 + 0x58)))) = t136;
+    _cse50 = __entry_x25 + 0xe8;
+    t137 = (*(uint64_t*)((uint64_t*)(_cse50)));
+    _cse51 = __entry_x25 + 0xe0;
+    (*(uint64_t*)((uint64_t*)((__entry_x25 + 0x60)))) = (*(uint64_t*)((uint64_t*)(_cse51)));
+    (*(uint64_t*)((uint64_t*)((__entry_x25 + 0x68)))) = t137;
+    _cse52 = __entry_x25 + 0xf8;
+    t138 = (*(uint64_t*)((uint64_t*)(_cse52)));
+    (*(uint64_t*)((uint64_t*)((__entry_x25 + 0x78)))) = t138;
+    t139 = (*(uint64_t*)((uint64_t*)((t134 + 0x8))));
+    (*(uint64_t*)((uint64_t*)((__entry_x25 + 0x80)))) = (*(uint64_t*)((uint64_t*)(t134)));
+    (*(uint64_t*)((uint64_t*)((__entry_x25 + 0x88)))) = t139;
+    t140 = (*(uint64_t*)((uint64_t*)((t134 + 0x18))));
+    (*(uint64_t*)((uint64_t*)((__entry_x25 + 0x90)))) = (*(uint64_t*)((uint64_t*)((t134 + 0x10))));
+    (*(uint64_t*)((uint64_t*)((__entry_x25 + 0x98)))) = t140;
+    t141 = (*(uint64_t*)((uint64_t*)((t134 + 0x28))));
+    (*(uint64_t*)((uint64_t*)((__entry_x25 + 0xa0)))) = (*(uint64_t*)((uint64_t*)((t134 + 0x20))));
+    (*(uint64_t*)((uint64_t*)((__entry_x25 + 0xa8)))) = t141;
+    t142 = (*(uint64_t*)((uint64_t*)((t134 + 0x38))));
+    (*(uint64_t*)((uint64_t*)((__entry_x25 + 0xb0)))) = (*(uint64_t*)((uint64_t*)((t134 + 0x30))));
+    (*(uint64_t*)((uint64_t*)((__entry_x25 + 0xb8)))) = t142;
+    t143 = (*(uint64_t*)((uint64_t*)((t134 + 0x48))));
+    (*(uint64_t*)((uint64_t*)((__entry_x25 + 0xc0)))) = (*(uint64_t*)((uint64_t*)((t134 + 0x40))));
+    (*(uint64_t*)((uint64_t*)(_cse47))) = t143;
+    t144 = (*(uint64_t*)((uint64_t*)((t134 + 0x58))));
+    (*(uint64_t*)((uint64_t*)(_cse49))) = (*(uint64_t*)((uint64_t*)((t134 + 0x50))));
+    (*(uint64_t*)((uint64_t*)(_cse48))) = t144;
+    t145 = (*(uint64_t*)((uint64_t*)((t134 + 0x68))));
+    (*(uint64_t*)((uint64_t*)(_cse51))) = (*(uint64_t*)((uint64_t*)((t134 + 0x60))));
+    (*(uint64_t*)((uint64_t*)(_cse50))) = t145;
+    t146 = (*(uint64_t*)((uint64_t*)((t134 + 0x78))));
+    (*(uint64_t*)((uint64_t*)(_cse46))) = (*(uint64_t*)((uint64_t*)((t134 + 0x70))));
+    (*(uint64_t*)((uint64_t*)(_cse52))) = t146;
+    (*(uint64_t*)((uint64_t*)((__entry_x25 + 0x70)))) = t134;
+    t147 = sub_16e25c(__entry_x27, t0, 0x0, t1, t2, t3, t4, t5);
+    _cse53 = t138 + 0x10;
+    t148 = (*(uint64_t*)((uint64_t*)((((uint64_t)((*(uint16_t*)((uint16_t*)(_cse53)))) << 0x3) + 0x63000000))));
+    (*(uint64_t*)((uint64_t*)((__entry_x27 + 0x8)))) = _cse53;
+    __xdec_unimplemented("unresolved indirect branch at 0x187614 to %1485 = load:i64 add:i64(shl:i64(zext:i64(val:i16(%1483)), const:i64(0x3)), const:i64(0x63000000))");
+    while (true) {
+L_0x10000390:
+      // b58 @0x10000390
+      t84 = (*(uint64_t*)((uint64_t*)((__entry_x25 + 0xc8))));
+      t85 = (*(uint32_t*)((uint32_t*)((t84 + t73))));
+      (*(uint64_t*)((uint64_t*)((__entry_x25 + 0xe8)))) = t85;
+      // b64 @0x100003f0
+      t87 = (*(uint32_t*)((uint32_t*)((t84 + 0x4))));
+      (*(uint64_t*)((uint64_t*)((__entry_x25 + 0x10)))) = t87;
+      t88 = (*(uint32_t*)((uint32_t*)((t84 + 0x8))));
+      (*(uint64_t*)((uint64_t*)((__entry_x25 + 0x18)))) = t88;
+      // b72 @0x10000470
+      t91 = (*(uint32_t*)((uint32_t*)((t84 + 0xc))));
+      (*(uint64_t*)((uint64_t*)((__entry_x25 + 0x20)))) = t91;
+      // b81 @0x10000500
+      t96 = (*(uint64_t*)((uint64_t*)((__entry_x25 + 0xd8))));
+      (*(uint32_t*)((uint32_t*)((t96 + t73)))) = t85;
+      // b90 @0x10000590
+      (*(uint32_t*)((uint32_t*)((t96 + 0x4)))) = t87;
+      (*(uint32_t*)((uint32_t*)((t96 + 0x8)))) = t88;
+      // b103 @0x10000660
+      (*(uint32_t*)((uint32_t*)((t96 + 0xc)))) = t91;
+      // b114 @0x10000710
+      (*(uint64_t*)((uint64_t*)((__entry_x25 + 0xc8)))) = t84 + 0x10;
+      // b125 @0x100007c0
+      _cse54 = __entry_x25 + 0xd0;
+      t114 = (*(uint64_t*)((uint64_t*)(_cse54)));
+      (*(uint64_t*)((uint64_t*)(_cse54))) = t114 - 0x10;
+      // b139 @0x100008a0
+      (*(uint64_t*)((uint64_t*)((__entry_x25 + 0xd8)))) = t96 + 0x10;
+      // b150 @0x10000950
+      if ((t114 - 0x10) <= 0xf) {
+        // b160 @0x100009f0
+        t0 = 0x17d424;
+        goto L_0x10000350;
+      } else {
+        // b161 @0x10000a00
+        continue;
+      }
+    }
+L_0x100003a0:
+    // b59 @0x100003a0
+    if ((t82 & 0x8) != 0x0) {
+      // b65 @0x10000400
+      // b73 @0x10000480
+      t92 = (*(uint64_t*)((uint64_t*)((__entry_x25 + 0xc8))));
+      t93 = (*(uint32_t*)((uint32_t*)((t92 + t73))));
+      // b82 @0x10000510
+      t97 = (*(uint32_t*)((uint32_t*)((t92 + 0x4))));
+      (*(uint64_t*)((uint64_t*)((__entry_x25 + 0xe8)))) = t97;
+      // b91 @0x100005a0
+      t101 = (*(uint64_t*)((uint64_t*)((__entry_x25 + 0xd8))));
+      (*(uint32_t*)((uint32_t*)((t101 + t73)))) = t93;
+      // b104 @0x10000670
+      (*(uint32_t*)((uint32_t*)((t101 + 0x4)))) = t97;
+      // b115 @0x10000720
+      (*(uint64_t*)((uint64_t*)((__entry_x25 + 0xd8)))) = t101 + 0x8;
+      // b126 @0x100007d0
+      (*(uint64_t*)((uint64_t*)((__entry_x25 + 0xc8)))) = t92 + 0x8;
+      t0 = 0x17d424;
+    } else {
+      // b66 @0x10000410
+    }
+    // b74 @0x10000490
+    // b83 @0x10000520
+    if ((t82 & 0x4) != 0x0) {
+      // b92 @0x100005b0
+      // b105 @0x10000680
+      t104 = (*(uint64_t*)((uint64_t*)((__entry_x25 + 0xc8))));
+      t105 = (*(uint32_t*)((uint32_t*)((t104 + t73))));
+      // b116 @0x10000730
+      t111 = (*(uint64_t*)((uint64_t*)((__entry_x25 + 0xd8))));
+      (*(uint32_t*)((uint32_t*)((t111 + t73)))) = t105;
+      // b127 @0x100007e0
+      (*(uint64_t*)((uint64_t*)((__entry_x25 + 0xd8)))) = t111 + 0x4;
+      // b140 @0x100008b0
+      (*(uint64_t*)((uint64_t*)((__entry_x25 + 0xc8)))) = t104 + 0x4;
+      t0 = t105;
+    } else {
+      // b93 @0x100005c0
+    }
+    // b106 @0x10000690
+    // b117 @0x10000740
+    if ((t82 & 0x2) != 0x0) {
+      // b128 @0x100007f0
+      // b141 @0x100008c0
+      t118 = (*(uint64_t*)((uint64_t*)((__entry_x25 + 0xc8))));
+      t119 = (*(uint8_t*)((uint8_t*)((t118 + t73))));
+      // b151 @0x10000960
+      t125 = (*(uint8_t*)((uint8_t*)((t118 + 0x1))));
+      (*(uint64_t*)((uint64_t*)((__entry_x25 + 0xe8)))) = t125;
+      // b162 @0x10000a10
+      t129 = (*(uint64_t*)((uint64_t*)((__entry_x25 + 0xd8))));
+      (*(uint8_t*)((uint8_t*)((t129 + t73)))) = t119;
+      // b173 @0x10000ac0
+      (*(uint64_t*)((uint64_t*)((__entry_x25 + 0xc8)))) = t118 + 0x2;
+      // b184 @0x10000b70
+      // b194 @0x10000c10
+      (*(uint8_t*)((uint8_t*)((t129 + 0x1)))) = t125;
+      // b205 @0x10000cc0
+      (*(uint64_t*)((uint64_t*)((__entry_x25 + 0xd8)))) = t73 | (t129 + 0x2);
+      t0 = t125;
+    } else {
+      // b129 @0x10000800
+    }
+    // b142 @0x100008d0
+    (*(uint64_t*)((uint64_t*)((__entry_x25 + 0xd0)))) = t82 & 0x1;
+    // b152 @0x10000970
+    if ((t82 & 0x1) != 0x0) {
+      // b163 @0x10000a20
+      // b174 @0x10000ad0
+      t5 = 0xe;
+      goto L_0x10000b80;
+    } else {
+      // b164 @0x10000a30
+      (*(uint64_t*)((uint64_t*)((__entry_x27 + 0x8)))) = 0x6203d130;
+      t1 = 0xd6;
+      t2 = 0x1c;
+      t3 = 0x1a;
+      t4 = 0x1;
+      t5 = 0x292;
+      goto L_0x10000ae0;
+    }
+  }
+  // b35 @0x10000220
+  t0 = 0x13;
+L_0x10000240:
+  // b37 @0x10000240
+  t76 = (*(uint64_t*)((uint64_t*)((__entry_x25 + 0xd8))));
+  // b39 @0x10000260
+  if ((t76 & 0x3) != 0x0) {
+    // b43 @0x100002a0
+    // b46 @0x100002d0
+    t78 = (*(uint64_t*)((uint64_t*)((__entry_x25 + 0xd0))));
+    if (0x20 <= t78) {
+      // b50 @0x10000310
+      // b55 @0x10000360
+      if ((t76 & 0x3) == 0x3) {
+        // b61 @0x100003c0
+        // b68 @0x10000430
+        t89 = (*(uint64_t*)((uint64_t*)((__entry_x25 + 0xc8))));
+        t90 = (*(uint32_t*)((uint32_t*)((t89 + t73))));
+        (*(uint64_t*)((uint64_t*)((__entry_x25 + 0x10)))) = t90;
+        // b77 @0x100004c0
+        (*(uint64_t*)((uint64_t*)((__entry_x25 + 0xe0)))) = t76 + 0x1;
+        // b86 @0x10000550
+        (*(uint8_t*)((uint8_t*)((t76 + t73)))) = (uint8_t)(t90);
+        // b97 @0x10000600
+        (*(uint64_t*)((uint64_t*)((__entry_x25 + 0xe8)))) = t78 - 0x1;
+        // b109 @0x100006c0
+        // b120 @0x10000770
+        // b132 @0x10000830
+        (*(uint64_t*)((uint64_t*)((__entry_x25 + 0xc8)))) = t89 + 0x10;
+        goto L_0x10000900;
+      }
+      // b60 @0x100003b0
+      // b67 @0x10000420
+      if ((t76 & 0x3) != 0x2) {
+        // b75 @0x100004a0
+        // b84 @0x10000530
+        if ((t76 & 0x3) == 0x1) {
+          // b94 @0x100005d0
+          // b107 @0x100006a0
+          t106 = (*(uint64_t*)((uint64_t*)((__entry_x25 + 0xc8))));
+          t107 = (*(uint32_t*)((uint32_t*)((t106 + t73))));
+          (*(uint64_t*)((uint64_t*)((__entry_x25 + 0x10)))) = t107;
+          // b118 @0x10000750
+          t112 = (*(uint8_t*)((uint8_t*)((t106 + 0x1))));
+          // b130 @0x10000810
+          t115 = (*(uint8_t*)((uint8_t*)((t106 + 0x2))));
+          // b143 @0x100008e0
+          (*(uint8_t*)((uint8_t*)((t76 + t73)))) = (uint8_t)(t107);
+          // b153 @0x10000980
+          (*(uint8_t*)((uint8_t*)((t76 + 0x1)))) = t112;
+          // b165 @0x10000a40
+          (*(uint64_t*)((uint64_t*)((__entry_x25 + 0xe0)))) = t76 + 0x3;
+          // b176 @0x10000af0
+          (*(uint8_t*)((uint8_t*)((t76 + 0x2)))) = t115;
+          // b186 @0x10000b90
+          (*(uint64_t*)((uint64_t*)((__entry_x25 + 0xe8)))) = t78 - 0x3;
+          // b196 @0x10000c30
+          // b206 @0x10000cd0
+          // b213 @0x10000d40
+          (*(uint64_t*)((uint64_t*)((__entry_x25 + 0xc8)))) = t106 + 0x10;
+          goto L_0x10000db0;
+        }
+        // b95 @0x100005e0
+        goto L_0x10000370;
+      }
+      // b76 @0x100004b0
+      // b85 @0x10000540
+      t98 = (*(uint64_t*)((uint64_t*)((__entry_x25 + 0xc8))));
+      t99 = (*(uint32_t*)((uint32_t*)((t98 + t73))));
+      (*(uint64_t*)((uint64_t*)((__entry_x25 + 0x10)))) = t99;
+      // b96 @0x100005f0
+      t102 = (*(uint8_t*)((uint8_t*)((t98 + 0x1))));
+      // b108 @0x100006b0
+      (*(uint8_t*)((uint8_t*)((t76 + t73)))) = (uint8_t)(t99);
+      // b119 @0x10000760
+      (*(uint64_t*)((uint64_t*)((__entry_x25 + 0xe0)))) = t76 + 0x2;
+      // b131 @0x10000820
+      (*(uint8_t*)((uint8_t*)((t76 + 0x1)))) = t102;
+      // b144 @0x100008f0
+      (*(uint64_t*)((uint64_t*)((__entry_x25 + 0xe8)))) = t78 - 0x2;
+      // b154 @0x10000990
+      // b166 @0x10000a50
+      // b177 @0x10000b00
+      (*(uint64_t*)((uint64_t*)((__entry_x25 + 0xc8)))) = t98 + 0x10;
+      goto L_0x10000ba0;
+    }
+    // b51 @0x10000320
+L_0x10000370:
+    // b56 @0x10000370
+    t83 = (*(uint64_t*)((uint64_t*)((__entry_x25 + 0xd0))));
+    goto L_0x100003d0;
+  }
+  // b42 @0x10000290
+  // b45 @0x100002c0
+  t77 = (*(uint64_t*)((uint64_t*)((__entry_x25 + 0xd0))));
+  (*(uint64_t*)((uint64_t*)((__entry_x25 + 0xe0)))) = t73 | t77;
+  if (0x10 > t77) {
+    // b49 @0x10000300
+    t0 = 0x10;
+L_0x10000350:
+    // b54 @0x10000350
+    t82 = (*(uint64_t*)((uint64_t*)((__entry_x25 + 0xe0))));
+    goto L_0x100003a0;
+  }
+  // b48 @0x100002f0
+  // b53 @0x10000340
+  (*(uint64_t*)((uint64_t*)((__entry_x25 + 0xe0)))) = t77 - 0x10;
+  goto L_0x10000390;
+}

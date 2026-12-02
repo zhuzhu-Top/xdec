@@ -1,0 +1,211 @@
+#include <stdint.h>
+#include <stdbool.h>
+// 128-bit machine values: vector registers and wide arithmetic.
+typedef unsigned __int128 uint128_t;
+typedef __int128 int128_t;
+uint64_t sub_16e23c(); // 0x16e23c
+uint64_t sub_16e25c(); // 0x16e25c
+uint64_t sub_16e2dc(); // 0x16e2dc
+extern const uint64_t __entry_x25;
+extern const uint64_t __entry_x26;
+extern const uint64_t __entry_x27;
+
+void sub_186768(uint64_t arg1 /* unused */, uint64_t arg2) {
+  uint64_t t0, t1, t2, t3, t4, t5, t6, t7, t8, t9, t10, t11;
+  uint64_t t12, t13, t14, t15, t16, t17, t18, t19, t20, t21, t22, t23;
+  uint64_t t24, t25, t26, t27, t28, t29, t30, t31, t32, t33, t34, t35;
+  uint64_t t36, t37, t38, t39, t40, _cse0, _cse1, _cse2, _cse3, _cse4, _cse5, _cse6;
+  uint64_t _cse7, _cse8, _cse9, _cse10, _cse11, _cse12, _cse13, _cse14, _cse15, _cse16, _cse17;
+
+  // b0 @0x186768
+  _cse0 = __entry_x25 + 0x70;
+  t9 = (*(uint64_t*)((uint64_t*)(_cse0)));
+  (*(uint64_t*)((uint64_t*)(_cse0))) = t9 - 0x80;
+  t10 = (*(uint64_t*)((uint64_t*)((__entry_x25 + 0x88))));
+  (*(uint64_t*)((uint64_t*)(t9))) = (*(uint64_t*)((uint64_t*)((__entry_x25 + 0x80))));
+  (*(uint64_t*)((uint64_t*)((t9 + 0x8)))) = t10;
+  t11 = (*(uint64_t*)((uint64_t*)((__entry_x25 + 0x98))));
+  (*(uint64_t*)((uint64_t*)((t9 + 0x10)))) = (*(uint64_t*)((uint64_t*)((__entry_x25 + 0x90))));
+  (*(uint64_t*)((uint64_t*)((t9 + 0x18)))) = t11;
+  t12 = (*(uint64_t*)((uint64_t*)((__entry_x25 + 0xa8))));
+  (*(uint64_t*)((uint64_t*)((t9 + 0x20)))) = (*(uint64_t*)((uint64_t*)((__entry_x25 + 0xa0))));
+  (*(uint64_t*)((uint64_t*)((t9 + 0x28)))) = t12;
+  t13 = (*(uint64_t*)((uint64_t*)((__entry_x25 + 0xb8))));
+  (*(uint64_t*)((uint64_t*)((t9 + 0x30)))) = (*(uint64_t*)((uint64_t*)((__entry_x25 + 0xb0))));
+  (*(uint64_t*)((uint64_t*)((t9 + 0x38)))) = t13;
+  _cse1 = __entry_x25 + 0xc8;
+  t14 = (*(uint64_t*)((uint64_t*)(_cse1)));
+  _cse2 = __entry_x25 + 0xc0;
+  (*(uint64_t*)((uint64_t*)((t9 + 0x40)))) = (*(uint64_t*)((uint64_t*)(_cse2)));
+  (*(uint64_t*)((uint64_t*)((t9 + 0x48)))) = t14;
+  _cse3 = __entry_x25 + 0xd8;
+  t15 = (*(uint64_t*)((uint64_t*)(_cse3)));
+  _cse4 = __entry_x25 + 0xd0;
+  (*(uint64_t*)((uint64_t*)((t9 + 0x50)))) = (*(uint64_t*)((uint64_t*)(_cse4)));
+  (*(uint64_t*)((uint64_t*)((t9 + 0x58)))) = t15;
+  _cse5 = __entry_x25 + 0xe8;
+  t16 = (*(uint64_t*)((uint64_t*)(_cse5)));
+  _cse6 = __entry_x25 + 0xe0;
+  (*(uint64_t*)((uint64_t*)((t9 + 0x60)))) = (*(uint64_t*)((uint64_t*)(_cse6)));
+  (*(uint64_t*)((uint64_t*)((t9 + 0x68)))) = t16;
+  _cse7 = __entry_x25 + 0xf8;
+  t17 = (*(uint64_t*)((uint64_t*)(_cse7)));
+  _cse8 = __entry_x25 + 0xf0;
+  (*(uint64_t*)((uint64_t*)((t9 + 0x70)))) = (*(uint64_t*)((uint64_t*)(_cse8)));
+  (*(uint64_t*)((uint64_t*)((t9 + 0x78)))) = t17;
+  t18 = (*(uint64_t*)((uint64_t*)((__entry_x25 + 0x48))));
+  (*(uint64_t*)((uint64_t*)(_cse2))) = (*(uint64_t*)((uint64_t*)((__entry_x25 + 0x40))));
+  (*(uint64_t*)((uint64_t*)(_cse1))) = t18;
+  t19 = (*(uint64_t*)((uint64_t*)((__entry_x25 + 0x58))));
+  (*(uint64_t*)((uint64_t*)(_cse4))) = (*(uint64_t*)((uint64_t*)((__entry_x25 + 0x50))));
+  (*(uint64_t*)((uint64_t*)(_cse3))) = t19;
+  t20 = (*(uint64_t*)((uint64_t*)((__entry_x25 + 0x68))));
+  (*(uint64_t*)((uint64_t*)(_cse6))) = (*(uint64_t*)((uint64_t*)((__entry_x25 + 0x60))));
+  (*(uint64_t*)((uint64_t*)(_cse5))) = t20;
+  (*(uint64_t*)((uint64_t*)(_cse8))) = t9;
+  (*(uint64_t*)((uint64_t*)(_cse7))) = (*(uint64_t*)((uint64_t*)((__entry_x25 + 0x78))));
+  /* 1 argument slot(s) hold values this function never wrote: either the callee reads a stale register or a definition was lost here */
+  t21 = sub_16e23c(__entry_x27, arg2, 0xffffffffffffff80);
+  // b1 @0x10000000
+  t22 = (*(uint64_t*)((uint64_t*)(__entry_x25)));
+  t23 = (*(uint64_t*)((uint64_t*)((__entry_x25 + 0xc0))));
+  (*(uint64_t*)((uint64_t*)((__entry_x25 + 0xc8)))) = t22 | t23;
+  // b2 @0x10000010
+  (*(uint64_t*)((uint64_t*)((__entry_x25 + 0xc0)))) = t22;
+  // b3 @0x10000020
+  if ((int32_t)((uint32_t)((t22 | t23))) > 0x834) {
+    goto L_0x10000040;
+  }
+  // b4 @0x10000030
+  // b6 @0x10000050
+  (*(uint64_t*)((uint64_t*)((__entry_x25 + 0xd0)))) = 0x0;
+  // b8 @0x10000070
+  if ((uint32_t)((t22 | t23)) == 0x3f5) {
+    // b12 @0x100000b0
+    t0 = 0x189d58;
+    t1 = t23;
+    goto L_0x100000f0;
+  }
+  // b11 @0x100000a0
+  // b15 @0x100000e0
+  if ((uint32_t)((t22 | t23)) == 0x7d1) {
+    // b20 @0x10000130
+    // b25 @0x10000180
+    (*(uint64_t*)((uint64_t*)((__entry_x25 + 0xd0)))) = 0x1;
+    t0 = 0x16fb94;
+    t1 = 0x1a;
+    goto L_0x100000f0;
+  }
+  // b19 @0x10000120
+  // b24 @0x10000170
+  (*(uint64_t*)((uint64_t*)((__entry_x27 + 0x8)))) = 0x62074bd0;
+  t2 = 0x1a;
+  t3 = 0xe;
+  t4 = 0x206;
+  t5 = 0x7d1;
+  t6 = 0x0;
+  t7 = 0x10;
+  t8 = 0x179d00;
+  goto L_0x100001a0;
+L_0x10000040:
+  // b5 @0x10000040
+  // b7 @0x10000060
+  if ((uint32_t)((t22 | t23)) != 0x835) {
+    // b9 @0x10000080
+    // b13 @0x100000c0
+    if ((uint32_t)((t22 | t23)) != 0x899) {
+      // b17 @0x10000100
+      // b22 @0x10000150
+      (*(uint64_t*)((uint64_t*)((__entry_x27 + 0x8)))) = 0x62074bd0;
+      t2 = 0x0; /* t2: never set up on this edge */
+      t3 = 0xe;
+      t4 = 0x179;
+      t5 = 0x899;
+      t6 = 0x0;
+      t7 = 0x9;
+      t8 = 0x179d00;
+      goto L_0x100001a0;
+    }
+    // b18 @0x10000110
+    // b23 @0x10000160
+    (*(uint64_t*)((uint64_t*)((__entry_x25 + 0xd0)))) = 0x3;
+    t0 = 0x16fb94;
+    t1 = 0x1a;
+    goto L_0x100000f0;
+  }
+  // b10 @0x10000090
+  // b14 @0x100000d0
+  (*(uint64_t*)((uint64_t*)((__entry_x25 + 0xd0)))) = 0x2;
+  t0 = 0x2;
+  t1 = t23;
+L_0x100000f0:
+  // b16 @0x100000f0
+  (*(uint64_t*)((uint64_t*)((__entry_x25 + 0xc0)))) = (*(uint64_t*)((uint64_t*)((__entry_x25 + 0xd0)))) << 0x3;
+  (*(uint64_t*)((uint64_t*)((__entry_x27 + 0x8)))) = 0x62074b90;
+  // b21 @0x10000140
+  t24 = sub_16e2dc(__entry_x26, __entry_x27, 0x57f4c, 0x3, 0x18, t0, t1, 0x179d00);
+  (*(uint64_t*)((uint64_t*)((__entry_x25 + 0xc8)))) = t24;
+  // b26 @0x10000190
+  t25 = (*(uint64_t*)((uint64_t*)((__entry_x25 + 0xc0))));
+  // b28 @0x100001b0
+  (*(uint64_t*)((uint64_t*)((__entry_x25 + 0xc0)))) = (*(uint32_t*)((uint32_t*)(((t24 + t25) + 0x4))));
+  (*(uint64_t*)((uint64_t*)((__entry_x27 + 0x8)))) = 0x62074bd0;
+  t2 = t3 = 0x0; /* t2, t3: never set up on this edge */
+  t4 = 0x187594;
+  t5 = 0x249;
+  t6 = 0x1;
+  t7 = 0xc0;
+  t8 = 0x18;
+L_0x100001a0:
+  // b27 @0x100001a0
+  _cse9 = __entry_x25 + 0xf0;
+  t26 = (*(uint64_t*)((uint64_t*)(_cse9)));
+  _cse10 = __entry_x25 + 0xc8;
+  t27 = (*(uint64_t*)((uint64_t*)(_cse10)));
+  _cse11 = __entry_x25 + 0xc0;
+  (*(uint64_t*)((uint64_t*)((__entry_x25 + 0x40)))) = (*(uint64_t*)((uint64_t*)(_cse11)));
+  (*(uint64_t*)((uint64_t*)((__entry_x25 + 0x48)))) = t27;
+  _cse12 = __entry_x25 + 0xd8;
+  t28 = (*(uint64_t*)((uint64_t*)(_cse12)));
+  _cse13 = __entry_x25 + 0xd0;
+  (*(uint64_t*)((uint64_t*)((__entry_x25 + 0x50)))) = (*(uint64_t*)((uint64_t*)(_cse13)));
+  (*(uint64_t*)((uint64_t*)((__entry_x25 + 0x58)))) = t28;
+  _cse14 = __entry_x25 + 0xe8;
+  t29 = (*(uint64_t*)((uint64_t*)(_cse14)));
+  _cse15 = __entry_x25 + 0xe0;
+  (*(uint64_t*)((uint64_t*)((__entry_x25 + 0x60)))) = (*(uint64_t*)((uint64_t*)(_cse15)));
+  (*(uint64_t*)((uint64_t*)((__entry_x25 + 0x68)))) = t29;
+  _cse16 = __entry_x25 + 0xf8;
+  t30 = (*(uint64_t*)((uint64_t*)(_cse16)));
+  (*(uint64_t*)((uint64_t*)((__entry_x25 + 0x78)))) = t30;
+  t31 = (*(uint64_t*)((uint64_t*)((t26 + 0x8))));
+  (*(uint64_t*)((uint64_t*)((__entry_x25 + 0x80)))) = (*(uint64_t*)((uint64_t*)(t26)));
+  (*(uint64_t*)((uint64_t*)((__entry_x25 + 0x88)))) = t31;
+  t32 = (*(uint64_t*)((uint64_t*)((t26 + 0x18))));
+  (*(uint64_t*)((uint64_t*)((__entry_x25 + 0x90)))) = (*(uint64_t*)((uint64_t*)((t26 + 0x10))));
+  (*(uint64_t*)((uint64_t*)((__entry_x25 + 0x98)))) = t32;
+  t33 = (*(uint64_t*)((uint64_t*)((t26 + 0x28))));
+  (*(uint64_t*)((uint64_t*)((__entry_x25 + 0xa0)))) = (*(uint64_t*)((uint64_t*)((t26 + 0x20))));
+  (*(uint64_t*)((uint64_t*)((__entry_x25 + 0xa8)))) = t33;
+  t34 = (*(uint64_t*)((uint64_t*)((t26 + 0x38))));
+  (*(uint64_t*)((uint64_t*)((__entry_x25 + 0xb0)))) = (*(uint64_t*)((uint64_t*)((t26 + 0x30))));
+  (*(uint64_t*)((uint64_t*)((__entry_x25 + 0xb8)))) = t34;
+  t35 = (*(uint64_t*)((uint64_t*)((t26 + 0x48))));
+  (*(uint64_t*)((uint64_t*)(_cse11))) = (*(uint64_t*)((uint64_t*)((t26 + 0x40))));
+  (*(uint64_t*)((uint64_t*)(_cse10))) = t35;
+  t36 = (*(uint64_t*)((uint64_t*)((t26 + 0x58))));
+  (*(uint64_t*)((uint64_t*)(_cse13))) = (*(uint64_t*)((uint64_t*)((t26 + 0x50))));
+  (*(uint64_t*)((uint64_t*)(_cse12))) = t36;
+  t37 = (*(uint64_t*)((uint64_t*)((t26 + 0x68))));
+  (*(uint64_t*)((uint64_t*)(_cse15))) = (*(uint64_t*)((uint64_t*)((t26 + 0x60))));
+  (*(uint64_t*)((uint64_t*)(_cse14))) = t37;
+  t38 = (*(uint64_t*)((uint64_t*)((t26 + 0x78))));
+  (*(uint64_t*)((uint64_t*)(_cse9))) = (*(uint64_t*)((uint64_t*)((t26 + 0x70))));
+  (*(uint64_t*)((uint64_t*)(_cse16))) = t38;
+  (*(uint64_t*)((uint64_t*)((__entry_x25 + 0x70)))) = t26;
+  t39 = sub_16e25c(__entry_x27, t2, t3, t4, t5, t6, t7, t8);
+  _cse17 = t30 + 0x10;
+  t40 = (*(uint64_t*)((uint64_t*)((((uint64_t)((*(uint16_t*)((uint16_t*)(_cse17)))) << 0x3) + 0x63000000))));
+  (*(uint64_t*)((uint64_t*)((__entry_x27 + 0x8)))) = _cse17;
+  __xdec_unimplemented("unresolved indirect branch at 0x187614 to %254 = load:i64 add:i64(shl:i64(zext:i64(val:i16(%252)), const:i64(0x3)), const:i64(0x63000000))");
+}
