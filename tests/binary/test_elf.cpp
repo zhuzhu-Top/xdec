@@ -403,6 +403,47 @@ TEST_CASE("elf loader rejects malformed images", "[elf]") {
   }
 }
 
+TEST_CASE("corrupted relocation section headers fall back to PT_DYNAMIC", "[elf]") {
+  ElfBuilder builder;
+  // Add a 3rd program header: PT_DYNAMIC pointing at 0x480 inside the code segment.
+  builder.put16(56, 3);  // e_phnum = 3
+  // Program header 2 at 0x40 + 56 * 2 = 0xB0: PT_DYNAMIC (type = 2), flags = RW (6).
+  builder.put32(0xB0 + 0, 2);
+  builder.put32(0xB0 + 4, 6);
+  builder.put64(0xB0 + 8, 0x480);
+  builder.put64(0xB0 + 16, 0x480);
+  builder.put64(0xB0 + 24, 0x480);
+  builder.put64(0xB0 + 32, 16 * 4);
+  builder.put64(0xB0 + 40, 16 * 4);
+  builder.put64(0xB0 + 48, 8);
+  // DT_RELA (7) = 0x300, DT_RELASZ (8) = 48, DT_RELAENT (9) = 24, DT_NULL (0).
+  builder.put64(0x480 + 0, 7);
+  builder.put64(0x480 + 8, 0x300);
+  builder.put64(0x480 + 16, 8);
+  builder.put64(0x480 + 24, 24 * 2);
+  builder.put64(0x480 + 32, 9);
+  builder.put64(0x480 + 40, 24);
+  builder.put64(0x480 + 48, 0);
+  builder.put64(0x480 + 56, 0);
+
+  // Corrupt section 6 (.rela.dyn at 0x600 + 64 * 6) with an out-of-bounds offset
+  // and truncated size, matching obfuscated Android shared objects.
+  const uint64_t relaSh = 0x600 + 64 * 6;
+  builder.put64(relaSh + 24, ~uint64_t{0});  // sh_offset = 0xffffffffffffffff
+  builder.put64(relaSh + 32, 0x10);          // sh_size = 16 (< sizeof(Elf64_Rela))
+
+  auto loaded = loadBuilt(builder);
+  REQUIRE(loaded);
+  const BinaryImage& image = *loaded.value();
+
+  // Relocations must still be recovered from PT_DYNAMIC.
+  REQUIRE(image.relocations().size() == 2);
+  const Relocation* rel = image.relocationAt(ElfBuilder::kRelativeSlot);
+  REQUIRE(rel != nullptr);
+  CHECK(rel->hasValue);
+  CHECK(rel->value == ElfBuilder::kRelativeTarget);
+}
+
 TEST_CASE("openBinary names formats it cannot load yet", "[elf]") {
   const std::filesystem::path missing = "definitely-not-here.bin";
   auto loaded = openBinary(missing);

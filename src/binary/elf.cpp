@@ -816,19 +816,17 @@ class ElfLoader {
   void parseRelocations() {
     bool parsedFromSections = false;
     for (const SectionHeader& header : sectionHeaders_) {
+      const std::size_t before = relocations_.size();
       switch (header.type) {
         case kShtRela:
           parseRelaTable(header.offset, header.size, symbolBaseForSection(header.link), true);
-          parsedFromSections = true;
           break;
         case kShtRel:
           parseRelaTable(header.offset, header.size, symbolBaseForSection(header.link), false);
-          parsedFromSections = true;
           break;
         case kShtRelr:
         case kShtAndroidRelr:
           parseRelrTable(header.offset, header.size);
-          parsedFromSections = true;
           break;
         case kShtAndroidRela:
           XDEC_LOG_WARN(logBinary(),
@@ -839,6 +837,9 @@ class ElfLoader {
           break;
         default:
           break;
+      }
+      if (relocations_.size() > before) {
+        parsedFromSections = true;
       }
     }
     if (parsedFromSections) {
