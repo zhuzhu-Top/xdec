@@ -117,6 +117,7 @@ add_executable(xdec_tests
     passes/test_resolve_indirect.cpp
     passes/test_resolve_indirect_path_eval.cpp
     passes/test_algebra.cpp
+    passes/test_mba_solver.cpp
     passes/test_ssa_construct.cpp
     passes/test_ssa_optimize.cpp
     passes/test_stack_prop.cpp

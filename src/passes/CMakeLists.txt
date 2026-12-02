@@ -14,6 +14,7 @@ xdec_add_library(xdec_passes
     fold_resolved_branch.cpp
     load_forward.cpp
     local_simplify.cpp
+    mba_solver.cpp
     recover_syscall.cpp
     recover_tailcall.cpp
     region_mem2reg.cpp

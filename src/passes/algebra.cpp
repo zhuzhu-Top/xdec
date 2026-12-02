@@ -10,6 +10,7 @@
 #include "xdec/obs/log.h"
 
 #include "algebra_idioms.h"
+#include "mba_solver.h"
 
 namespace xdec::passes {
 
@@ -154,6 +155,7 @@ class Algebra {
       case il::ExprOp::Bitcast: id = rewriteCast(expr, id); break;
       default: break;
     }
+    id = simplifyMba(function_, id);
     return AlgebraRuleRegistry::global().applyAll(function_, id);
   }
 
