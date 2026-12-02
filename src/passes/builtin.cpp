@@ -39,10 +39,10 @@ void registerBuiltinPasses(pass::Registry& registry) {
   // After the optimiser: stack-prop wants folded addresses and entry leaves,
   // and same-level passes run in registration order.
   (void)registry.add(makeStackPropPass());
-  // Fold constants, algebraic identities, and constant branches exposed by
-  // stack/global forwarding before call/indirect-branch resolution.
-  (void)registry.add(makeSsaOptimizePass("ssa-post-stack"));
   (void)registry.add(makeRegionDsePass());
+  // Fold constants, algebraic identities, dead loads, and constant branches
+  // exposed by stack/global/region forwarding and DSE before resolution.
+  (void)registry.add(makeSsaOptimizePass("ssa-post-stack"));
   // Before resolve-call, because the call this creates out of a tail-calling
   // indirect branch is one resolve-call can then prove direct or name as an
   // import, exactly like a `blr` the lifter produced.

@@ -1155,16 +1155,20 @@ PYBIND11_MODULE(xdec, m) {
   py::class_<xdec::devirt::MemoryRegion>(m, "MemoryRegion")
       .def(py::init([](std::string name, xdec::devirt::RegionKind kind,
                        std::optional<uint64_t> fixedBase,
-                       std::optional<xdec::il::RegId> baseReg, uint64_t size) {
-             return xdec::devirt::MemoryRegion{std::move(name), kind, fixedBase, baseReg, size};
+                       std::optional<xdec::il::RegId> baseReg, uint64_t size,
+                       bool callClobbered) {
+             return xdec::devirt::MemoryRegion{std::move(name), kind, fixedBase, baseReg, size,
+                                               callClobbered};
            }),
            py::arg("name"), py::arg("kind"), py::arg("fixed_base") = std::nullopt,
-           py::arg("base_reg") = std::nullopt, py::arg("size") = 0)
+           py::arg("base_reg") = std::nullopt, py::arg("size") = 0,
+           py::arg("call_clobbered") = false)
       .def_readwrite("name", &xdec::devirt::MemoryRegion::name)
       .def_readwrite("kind", &xdec::devirt::MemoryRegion::kind)
       .def_readwrite("fixed_base", &xdec::devirt::MemoryRegion::fixedBase)
       .def_readwrite("base_reg", &xdec::devirt::MemoryRegion::baseReg)
-      .def_readwrite("size", &xdec::devirt::MemoryRegion::size);
+      .def_readwrite("size", &xdec::devirt::MemoryRegion::size)
+      .def_readwrite("call_clobbered", &xdec::devirt::MemoryRegion::callClobbered);
 
   py::class_<PyLayeredMemory, std::shared_ptr<PyLayeredMemory>>(m, "LayeredMemory")
       .def(py::init<>())

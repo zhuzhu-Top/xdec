@@ -32,6 +32,11 @@ struct MemoryRegion {
   std::optional<uint64_t> fixedBase;
   std::optional<il::RegId> baseReg;
   uint64_t size = 0;
+  /// When true, `Call`/`Intrinsic`/`Unimplemented` ops act as full read+write
+  /// barriers on this region (preventing promotion/forwarding/DSE across calls,
+  /// while allowing `baseReg` itself to be passed as a `Call` argument without
+  /// disqualifying optimization between calls).
+  bool callClobbered = false;
 };
 
 class MemoryRegionMap {

@@ -186,3 +186,223 @@ TEST_CASE("RegionMem2Reg detects overlap with a width-conflicted slot's wider ac
                            : interp.readRegister(res->function->registers().find("r0")).lo;
   CHECK(got == 0x22222222ULL);
 }
+
+TEST_CASE("callClobbered PrivateRegFile forwards across blocks, drops identity & overwritten stores, and respects Call barriers",
+          "[passes][region-mem2reg][devirt]") {
+  RegisterFile rf;
+  const RegId ctx = rf.add("ctx", 64, RegClass::General);
+  const RegId r0 = rf.add("r0", 64, RegClass::General);
+
+  AbiSpec abi;
+  abi.name = "call-clobber-64";
+  abi.intArgRegs = {ctx};
+  abi.intRetRegs = {r0};
+
+  MemoryRegionMap regions;
+  regions.add(MemoryRegion{.name = "vreg",
+                           .kind = RegionKind::PrivateRegFile,
+                           .fixedBase = std::nullopt,
+                           .baseReg = ctx,
+                           .size = 0x100,
+                           .callClobbered = true});
+
+  // b0: live-in load v0 = [ctx+0]; identity store [ctx+0] = v0 & (v0 | 8);
+  //     store [ctx+8] = 11 (overwritten in b1); br b1
+  // b1: store [ctx+8] = 22 (live into call); call 0x9000(ctx); br b2
+  // b2: load post = [ctx+8] (MUST NOT forward 22 across call!);
+  //     store [ctx+16] = post + [ctx+0]; ret post
+  FunctionBuilder b(Arch::Custom64, rf, 0x1000, "call_clobbered_vreg");
+  const BlockId b0 = b.createBlock(0x1000);
+  const BlockId b1 = b.createBlock(0x1010);
+  const BlockId b2 = b.createBlock(0x1020);
+
+  b.setInsertPoint(b0);
+  const ExprId v0 = b.load(64, b.readReg(ctx));
+  // Boolean absorption reduces `v0 & (v0 | 8)` to `v0`, exposing an identity store!
+  b.store(64, b.readReg(ctx), b.and_(v0, b.or_(v0, b.i64(8))));
+  b.store(64, b.add(b.readReg(ctx), b.i64(8)), b.i64(11));
+  b.branch(b1);
+
+  b.setInsertPoint(b1);
+  b.store(64, b.add(b.readReg(ctx), b.i64(8)), b.i64(22));
+  b.writeReg(r0, b.readReg(ctx));
+  (void)b.call(b.i64(0x9000), {});
+  b.branch(b2);
+
+  b.setInsertPoint(b2);
+  const ExprId post = b.load(64, b.add(b.readReg(ctx), b.i64(8)));
+  const ExprId afterV0 = b.load(64, b.readReg(ctx));
+  b.store(64, b.add(b.readReg(ctx), b.i64(16)), b.add(post, afterV0));
+  b.writeReg(r0, post);
+  b.ret();
+
+  auto built = b.finalize(Maturity::Cfg);
+  REQUIRE(built.hasValue());
+
+  xdec::pass::Registry registry;
+  xdec::passes::registerBuiltinPasses(registry);
+  DecompileFromILOptions opts;
+  opts.abi = abi;
+  opts.regions = &regions;
+  auto res = decompileFromIL(std::move(*built), registry, opts);
+  REQUIRE(res.hasValue());
+
+  // 1) Identity store `[ctx+0] = v0` and dead overwritten store `[ctx+8] = 11`
+  //    in b0 must both be eliminated; b1's store `[ctx+8] = 22` and b2's loads
+  //    (after Call!) must survive!
+  std::size_t storeCount = 0;
+  std::size_t loadCount = 0;
+  bool sawConst11 = false;
+  bool sawConst22 = false;
+  for (const BlockId bid : res->function->blockHandles()) {
+    for (const auto oid : res->function->block(bid).ops) {
+      const auto& op = res->function->op(oid);
+      if (op.code == OpCode::Store) {
+        ++storeCount;
+        uint64_t val = 0;
+        if (res->function->asConstant(res->function->operands(op)[1], val)) {
+          sawConst11 |= (val == 11);
+          sawConst22 |= (val == 22);
+        }
+      } else if (op.code == OpCode::Load) {
+        ++loadCount;
+      }
+    }
+  }
+  CHECK_FALSE(sawConst11);
+  CHECK(sawConst22);
+  CHECK(storeCount == 2);  // [ctx+8] = 22 before Call, and [ctx+16] = ... live-out
+  CHECK(loadCount == 2);   // post = [ctx+8] and afterV0 = [ctx+0] after Call
+}
+
+TEST_CASE("cross-block RegionDSE preserves store not overwritten on all successor paths",
+          "[passes][region-mem2reg][devirt]") {
+  RegisterFile rf;
+  const RegId ctx = rf.add("ctx", 64, RegClass::General);
+  const RegId cond = rf.add("cond", 64, RegClass::General);
+
+  AbiSpec abi;
+  abi.name = "partial-dse-64";
+  abi.intArgRegs = {ctx, cond};
+
+  MemoryRegionMap regions;
+  regions.add(MemoryRegion{.name = "vreg",
+                           .kind = RegionKind::PrivateRegFile,
+                           .fixedBase = std::nullopt,
+                           .baseReg = ctx,
+                           .size = 0x100,
+                           .callClobbered = true});
+
+  FunctionBuilder b(Arch::Custom64, rf, 0x1000, "diamond_liveout");
+  const BlockId b0 = b.createBlock(0x1000);
+  const BlockId b1 = b.createBlock(0x1010);
+  const BlockId b2 = b.createBlock(0x1020);
+  const BlockId exit = b.createBlock(0x1030);
+
+  b.setInsertPoint(b0);
+  b.store(64, b.add(b.readReg(ctx), b.i64(8)), b.i64(111));
+  b.condBranch(b.cmp(ExprOp::CmpNe, b.readReg(cond), b.i64(0)), b1, b2);
+
+  b.setInsertPoint(b1);
+  b.store(64, b.add(b.readReg(ctx), b.i64(8)), b.i64(222));
+  b.branch(exit);
+
+  b.setInsertPoint(b2);
+  b.branch(exit);
+
+  b.setInsertPoint(exit);
+  b.ret();
+
+  auto built = b.finalize(Maturity::Cfg);
+  REQUIRE(built.hasValue());
+
+  xdec::pass::Registry registry;
+  xdec::passes::registerBuiltinPasses(registry);
+  DecompileFromILOptions opts;
+  opts.abi = abi;
+  opts.regions = &regions;
+  auto res = decompileFromIL(std::move(*built), registry, opts);
+  REQUIRE(res.hasValue());
+
+  // Both 111 (live along b0->b2->exit) and 222 (live along b0->b1->exit) must survive!
+  bool saw111 = false;
+  bool saw222 = false;
+  for (const BlockId bid : res->function->blockHandles()) {
+    for (const auto oid : res->function->block(bid).ops) {
+      const auto& op = res->function->op(oid);
+      if (op.code == OpCode::Store) {
+        uint64_t val = 0;
+        if (res->function->asConstant(res->function->operands(op)[1], val)) {
+          saw111 |= (val == 111);
+          saw222 |= (val == 222);
+        }
+      }
+    }
+  }
+  CHECK(saw111);
+  CHECK(saw222);
+}
+
+TEST_CASE("cross-slot chained forwarding never leaves dangling references to deleted loads",
+          "[passes][region-mem2reg][devirt]") {
+  RegisterFile rf;
+  const RegId ctx = rf.add("ctx", 64, RegClass::General);
+  const RegId r0 = rf.add("r0", 64, RegClass::General);
+
+  AbiSpec abi;
+  abi.name = "chain-64";
+  abi.intArgRegs = {ctx};
+  abi.intRetRegs = {r0};
+
+  MemoryRegionMap regions;
+  regions.add(MemoryRegion{.name = "vreg",
+                           .kind = RegionKind::PrivateRegFile,
+                           .fixedBase = std::nullopt,
+                           .baseReg = ctx,
+                           .size = 0x100,
+                           .callClobbered = true});
+
+  // b0: store [ctx+16] = 0x55; br b1
+  // b1: v = load [ctx+16]; store [ctx+0] = v; br b2   (slot 0 < slot 16!)
+  // b2: out = load [ctx+0]; ret out
+  FunctionBuilder b(Arch::Custom64, rf, 0x1000, "chained_slots");
+  const BlockId b0 = b.createBlock(0x1000);
+  const BlockId b1 = b.createBlock(0x1010);
+  const BlockId b2 = b.createBlock(0x1020);
+
+  b.setInsertPoint(b0);
+  b.store(64, b.add(b.readReg(ctx), b.i64(16)), b.i64(0x55));
+  b.branch(b1);
+
+  b.setInsertPoint(b1);
+  const ExprId v = b.load(64, b.add(b.readReg(ctx), b.i64(16)));
+  b.store(64, b.readReg(ctx), v);
+  b.branch(b2);
+
+  b.setInsertPoint(b2);
+  b.writeReg(r0, b.load(64, b.readReg(ctx)));
+  b.ret();
+
+  auto built = b.finalize(Maturity::Cfg);
+  REQUIRE(built.hasValue());
+
+  xdec::pass::Registry registry;
+  xdec::passes::registerBuiltinPasses(registry);
+  DecompileFromILOptions opts;
+  opts.abi = abi;
+  opts.regions = &regions;
+  auto res = decompileFromIL(std::move(*built), registry, opts);
+  REQUIRE(res.hasValue());
+
+  ExecMemory mem;
+  std::vector<std::byte> blank(0x100, std::byte{0});
+  mem.seed(0x500000, blank);
+  Interpreter interp(*res->function, &mem);
+  interp.writeRegister(res->function->registers().find("ctx"), ConcreteValue{0x500000, 0});
+  const auto out = interp.runFunction(res->function->entryBlock());
+  REQUIRE(out.stop == ExecStop::Return);
+  const uint64_t got = out.returnValue.has_value()
+                           ? out.returnValue->lo
+                           : interp.readRegister(res->function->registers().find("r0")).lo;
+  CHECK(got == 0x55ULL);
+}
