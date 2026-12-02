@@ -291,3 +291,33 @@ def test_specializer_cff_and_diff_verify_python():
     assert "0x9" in out.c_text
     assert xdec.diff_verify(raw_fn, out.il, vecs, abi=abi).matched
 
+
+def test_execute_with_writable_memory_and_overlay():
+    """Tests generic xdec.execute() with LayeredMemory overlays and writable scratch buffers."""
+    rf = xdec.il.RegisterFile()
+    x0 = rf.add("x0", 64, xdec.il.RegClass.General)
+    x1 = rf.add("x1", 64, xdec.il.RegClass.General)
+
+    b = xdec.il.FunctionBuilder(xdec.Arch.Custom64, rf, 0x1000, "copy_xor")
+    entry = b.create_block(0x1000)
+    b.set_insert_point(entry)
+    val = b.load(b.read_reg(x0), 32)
+    b.store(b.read_reg(x1), b.xor_(val, b.i32(0x11223344)), 32)
+    b.write_reg(x0, b.i64(0))
+    b.ret()
+    fn = b.finalize(xdec.il.Maturity.Cfg)
+
+    mem = xdec.LayeredMemory()
+    mem.add_overlay(0x10000, struct.pack("<I", 0xAABBCCDD), immutable=True)
+
+    res = xdec.execute(
+        fn,
+        regs={"x0": 0x10000, "x1": 0x20000},
+        memory=mem,
+        writable_regions=[(0x20000, 0x100)],
+    )
+    assert res.stop == "return"
+    assert res.regs["x0"] == 0
+    assert struct.unpack("<I", res.read_bytes(0x20000, 4))[0] == (0xAABBCCDD ^ 0x11223344)
+
+
