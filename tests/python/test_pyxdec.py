@@ -8,11 +8,13 @@ import sys
 
 import pytest
 
-# Allow importing compiled xdec.*.pyd from build/gcc-release/bin directly.
+# Allow importing compiled xdec.*.pyd from build/bin or build/gcc-release/bin
+# when PYTHONPATH is not set explicitly.
 _REPO_ROOT = Path(__file__).resolve().parents[2]
-_BIN_DIR = _REPO_ROOT / "build" / "gcc-release" / "bin"
-if _BIN_DIR.exists() and str(_BIN_DIR) not in sys.path:
-    sys.path.insert(0, str(_BIN_DIR))
+for _rel in (("build", "bin"), ("build", "gcc-release", "bin")):
+    _bin_dir = _REPO_ROOT.joinpath(*_rel)
+    if _bin_dir.exists() and str(_bin_dir) not in sys.path:
+        sys.path.append(str(_bin_dir))
 
 import xdec  # noqa: E402
 
@@ -301,8 +303,8 @@ def test_execute_with_writable_memory_and_overlay():
     b = xdec.il.FunctionBuilder(xdec.Arch.Custom64, rf, 0x1000, "copy_xor")
     entry = b.create_block(0x1000)
     b.set_insert_point(entry)
-    val = b.load(b.read_reg(x0), 32)
-    b.store(b.read_reg(x1), b.xor_(val, b.i32(0x11223344)), 32)
+    val = b.load(32, b.read_reg(x0))
+    b.store(32, b.read_reg(x1), b.xor_(val, b.i32(0x11223344)))
     b.write_reg(x0, b.i64(0))
     b.ret()
     fn = b.finalize(xdec.il.Maturity.Cfg)
