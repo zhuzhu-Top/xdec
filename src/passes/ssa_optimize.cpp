@@ -723,7 +723,7 @@ bool simplifyPhis(il::Function& function) {
     if (expr.op == il::ExprOp::Value) {
       const uint32_t vIdx = static_cast<uint32_t>(expr.immediate);
       if (vIdx < substMap.size() && substMap[vIdx].valid()) {
-        result = substMap[vIdx];
+        result = self(self, substMap[vIdx]);
       }
     } else if (expr.operandCount > 0) {
       il::Expr rebuilt = expr;
@@ -823,12 +823,21 @@ bool simplifyPhis(il::Function& function) {
     subst.set(res, resolved);
   }
 
+  std::vector<uint8_t> removedVal(function.valueCount(), 0);
+  for (const PhiNode& phi : phis) {
+    if (phi.removed) {
+      removedVal[phi.result.index()] = 1;
+    }
+  }
+
   for (const il::BlockId blockId : function.blockHandles()) {
     for (const il::OpId opId : function.block(blockId).ops) {
-      if (function.op(opId).code == il::OpCode::Phi) {
-        continue;  // surviving phis were already rewritten in place
+      const il::Op& op = function.op(opId);
+      if (op.code == il::OpCode::Phi && op.result.valid() &&
+          op.result.index() < removedVal.size() && removedVal[op.result.index()] != 0) {
+        continue;
       }
-      const auto operands = function.operands(function.op(opId));
+      const auto operands = function.operands(op);
       if (operands.empty()) {
         continue;
       }

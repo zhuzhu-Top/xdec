@@ -115,13 +115,24 @@ AliasResult StackFrame::mayAlias(il::ExprId addressA, unsigned sizeA, il::ExprId
     // Frame versus image: disjoint by target convention.
     return AliasResult::No;
   }
-  const uint64_t baseA =
-      a.kind == AddressKind::StackSlot ? static_cast<uint64_t>(a.delta) : a.address;
-  const uint64_t baseB =
-      b.kind == AddressKind::StackSlot ? static_cast<uint64_t>(b.delta) : b.address;
-  const uint64_t endA = baseA + sizeA;
-  const uint64_t endB = baseB + sizeB;
-  if (endA <= baseB || endB <= baseA) {
+  if (a.kind == AddressKind::StackSlot) {
+    // Compare signed frame deltas via unsigned distance so slots abutting SP
+    // (e.g. delta=-4, size=4 or delta=-8, size=8) never wrap uint64_t to 0.
+    const bool overlaps =
+        a.delta < b.delta
+            ? (static_cast<uint64_t>(b.delta) - static_cast<uint64_t>(a.delta)) < sizeA
+            : (static_cast<uint64_t>(a.delta) - static_cast<uint64_t>(b.delta)) < sizeB;
+    if (!overlaps) {
+      return AliasResult::No;
+    }
+    return (a.delta == b.delta && sizeA == sizeB) ? AliasResult::Must : AliasResult::May;
+  }
+
+  const uint64_t baseA = a.address;
+  const uint64_t baseB = b.address;
+  const bool overlaps =
+      baseA < baseB ? (baseB - baseA) < sizeA : (baseA - baseB) < sizeB;
+  if (!overlaps) {
     return AliasResult::No;
   }
   if (baseA == baseB && sizeA == sizeB) {

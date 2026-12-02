@@ -307,6 +307,7 @@ template <typename HandleT>
 void bindHandle(py::module_& m, const char* name) {
   py::class_<HandleT>(m, name)
       .def(py::init<>())
+      .def(py::init<uint32_t>())
       .def_property_readonly("index", &HandleT::index)
       .def_property_readonly("valid", &HandleT::valid)
       .def("__eq__", [](const HandleT& a, const HandleT& b) { return a == b; })

@@ -97,6 +97,14 @@ TEST_CASE("the alias oracle is three-valued and frame-image disjoint", "[analysi
   // An unclassified pointer may reach anything.
   CHECK(frame.mayAlias(slotA, 8, pointer, 8) == AliasResult::May);
   CHECK(frame.mayAlias(pointer, 8, global, 8) == AliasResult::May);
+
+  // Negative frame slots abutting SP (delta=-4, size=4 -> end=0) must alias
+  // themselves and overlapping negative slots without uint64_t wraparound.
+  const ExprId neg4 = f.function.binary(ExprOp::Sub, entrySp, f.i64(4));
+  const ExprId neg8 = f.function.binary(ExprOp::Sub, entrySp, f.i64(8));
+  CHECK(frame.mayAlias(neg4, 4, neg4, 4) == AliasResult::Must);
+  CHECK(frame.mayAlias(neg8, 8, neg4, 4) == AliasResult::May);
+  CHECK(frame.mayAlias(neg4, 4, entrySp, 4) == AliasResult::No);
 }
 
 }  // namespace
