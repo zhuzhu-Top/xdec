@@ -12,6 +12,7 @@
 #include "xdec/api.h"
 #include "xdec/devirt/memory.h"
 #include "xdec/devirt/specializer.h"
+#include "xdec/devirt/stack_vm.h"
 #include "xdec/devirt/verifier.h"
 #include "xdec/il/builder.h"
 #include "xdec/passes/algebra_rules.h"
@@ -398,4 +399,169 @@ TEST_CASE("DiffVerifier reads both base image and overlays from LayeredByteReade
 
   std::vector<DiffVector> vecs{DiffVector{{}, 0, 0x44bbaa11ULL}};
   REQUIRE(DiffVerifier::verifyAgainstExpected(**built, vecs, &mem, &abi).hasValue());
+}
+
+TEST_CASE("StackVmDevirtualizer lifts compiled stack-VM push/pop/swap/pick/locals into clean SSA",
+          "[devirt][stack-vm]") {
+  // Synthetic compiled stack-VM function with error guards:
+  //   PUSH(x2); PUSH(0x19); SWAP(1); PICK(1); a=POP(); b=POP(); PUSH(a + b);
+  //   PUSH(0); slot=POP(); val=POP(); STORE_LOCAL(slot, val);
+  //   if (x2 == 0) PUSH(LOAD_LOCAL(0)) else PUSH(LOAD_LOCAL(0) ^ 0x55);
+  //   return POP();
+  // Result should collapse to: x2 == 0 ? (x2 + 0x19) : ((x2 + 0x19) ^ 0x55).
+  constexpr uint64_t kPush = 0x147630;
+  constexpr uint64_t kPop = 0x147734;
+  constexpr uint64_t kPick = 0x14784c;
+  constexpr uint64_t kSwap = 0x147a20;
+  constexpr uint64_t kStoreLoc = 0x146ed8;
+  constexpr uint64_t kLoadLoc = 0x147304;
+
+  RegisterFile rf;
+  const RegId x0 = rf.add("x0", 64, RegClass::General);  // err* / arg0 / ret
+  const RegId x1 = rf.add("x1", 64, RegClass::General);  // ctx* / arg1
+  const RegId x2 = rf.add("x2", 64, RegClass::General);  // input / arg2
+  const RegId x3 = rf.add("x3", 64, RegClass::General);  // arg3
+  const RegId x19 = rf.add("x19", 64, RegClass::General);  // callee-saved err*
+  const RegId x20 = rf.add("x20", 64, RegClass::General);  // callee-saved ctx*
+  const RegId x21 = rf.add("x21", 64, RegClass::General);  // callee-saved input
+
+  AbiSpec abi;
+  abi.name = "stack-vm-64";
+  abi.intArgRegs = {x0, x1, x2, x3};
+  abi.intRetRegs = {x0};
+  abi.calleeSavedRegs = {x19, x20, x21};
+  abi.callerSavedRegs = {x0, x1, x2, x3};
+
+  FunctionBuilder b(Arch::Custom64, rf, 0x1000, "vm_fn");
+  const BlockId b0 = b.createBlock(0x1000);
+  const BlockId b1 = b.createBlock(0x1020);
+  const BlockId b2 = b.createBlock(0x1040);
+  const BlockId bTrue = b.createBlock(0x1060);
+  const BlockId bFalse = b.createBlock(0x1080);
+  const BlockId bJoin = b.createBlock(0x10a0);
+  const BlockId bErr = b.createBlock(0x10c0);
+
+  auto emitGuard = [&](BlockId next) {
+    const ExprId errVal = b.load(32, b.readReg(x19));
+    b.condBranch(b.cmp(ExprOp::CmpNe, errVal, b.i32(0)), bErr, next);
+  };
+  auto vmCall = [&](uint64_t tgt, std::initializer_list<ExprId> args) -> ExprId {
+    const RegId argRegs[4] = {x0, x1, x2, x3};
+    std::size_t idx = 0;
+    for (const ExprId arg : args) {
+      b.writeReg(argRegs[idx++], arg);
+    }
+    const ExprId ret = b.call(b.i64(tgt), {});
+    b.writeReg(x0, ret);
+    return b.readReg(x0);
+  };
+
+  b.setInsertPoint(b0);
+  {
+    b.writeReg(x19, b.readReg(x0));
+    b.writeReg(x20, b.readReg(x1));
+    b.writeReg(x21, b.readReg(x2));
+    const ExprId stk = b.load(64, b.readReg(x20));
+    (void)vmCall(kPush, {b.readReg(x19), stk, b.readReg(x21)});
+    (void)vmCall(kPush, {b.readReg(x19), stk, b.i64(0x19)});
+    emitGuard(b1);
+  }
+
+  b.setInsertPoint(b1);
+  {
+    const ExprId stk = b.load(64, b.readReg(x20));
+    (void)vmCall(kSwap, {b.readReg(x19), stk, b.i64(1)});
+    (void)vmCall(kPick, {b.readReg(x19), stk, b.i64(1)});
+    const ExprId a = vmCall(kPop, {b.readReg(x19), stk});
+    const ExprId c = vmCall(kPop, {b.readReg(x19), stk});
+    const ExprId d = vmCall(kPop, {b.readReg(x19), stk});
+    const ExprId sum = b.zext(64, b.add(b.add(b.trunc(32, c), b.trunc(32, a)), b.trunc(32, d)));
+    (void)vmCall(kPush, {b.readReg(x19), stk, sum});
+    emitGuard(b2);
+  }
+
+  b.setInsertPoint(b2);
+  {
+    const ExprId stk = b.load(64, b.readReg(x20));
+    const ExprId loc = b.load(64, b.add(b.readReg(x20), b.i64(8)));
+    (void)vmCall(kPush, {b.readReg(x19), stk, b.i64(0)});
+    const ExprId slot = vmCall(kPop, {b.readReg(x19), stk});
+    const ExprId val = vmCall(kPop, {b.readReg(x19), stk});
+    (void)vmCall(kStoreLoc, {b.readReg(x19), loc, slot, val});
+    b.condBranch(b.cmp(ExprOp::CmpEq, b.readReg(x21), b.i64(0)), bTrue, bFalse);
+  }
+
+  b.setInsertPoint(bTrue);
+  {
+    const ExprId stk = b.load(64, b.readReg(x20));
+    const ExprId loc = b.load(64, b.add(b.readReg(x20), b.i64(8)));
+    const ExprId v = vmCall(kLoadLoc, {loc, b.i64(0)});
+    (void)vmCall(kPush, {b.readReg(x19), stk, v});
+    b.branch(bJoin);
+  }
+
+  b.setInsertPoint(bFalse);
+  {
+    const ExprId stk = b.load(64, b.readReg(x20));
+    const ExprId loc = b.load(64, b.add(b.readReg(x20), b.i64(8)));
+    const ExprId v = vmCall(kLoadLoc, {loc, b.i64(0)});
+    const ExprId xored = b.zext(64, b.xor_(b.trunc(32, v), b.i32(0x55)));
+    (void)vmCall(kPush, {b.readReg(x19), stk, xored});
+    b.branch(bJoin);
+  }
+
+  b.setInsertPoint(bJoin);
+  {
+    const ExprId stk = b.load(64, b.readReg(x20));
+    const ExprId res = vmCall(kPop, {b.readReg(x19), stk});
+    b.writeReg(x0, res);
+    b.ret();
+  }
+
+  b.setInsertPoint(bErr);
+  b.writeReg(x0, b.i64(0xffffffffULL));
+  b.ret();
+
+  auto built = b.finalize(Maturity::Cfg);
+  REQUIRE(built.hasValue());
+
+  xdec::pass::Registry registry;
+  xdec::passes::registerBuiltinPasses(registry);
+  xdec::pass::Manager mgr;
+  mgr.setAbi(&abi);
+  REQUIRE(mgr.runTo(**built, registry, Maturity::Ssa).hasValue());
+
+  xdec::devirt::StackVmOptions opts;
+  opts.bindings = {
+      {kPush, xdec::devirt::StackVmOp::Push, 1, 2, -1},
+      {kPop, xdec::devirt::StackVmOp::Pop, 1, -1, -1},
+      {kPick, xdec::devirt::StackVmOp::Pick, 1, 2, -1},
+      {kSwap, xdec::devirt::StackVmOp::Swap, 1, 2, -1},
+      {kStoreLoc, xdec::devirt::StackVmOp::StoreLocal, 1, 2, 3},
+      {kLoadLoc, xdec::devirt::StackVmOp::LoadLocal, 0, 1, -1},
+  };
+  auto report = xdec::devirt::StackVmDevirtualizer::run(**built, opts);
+  const std::string repErr = report ? std::string{} : report.error().format();
+  INFO(repErr);
+  REQUIRE(report.hasValue());
+  CHECK(report->errorGuardsFolded == 2);
+  CHECK(report->stackOpsEliminated >= 9);
+  CHECK(report->crossBlockPhisCreated >= 1);
+
+  // Re-optimize after stack lifting and check zero remaining Push/Pop/Pick/Swap calls!
+  REQUIRE(mgr.runTo(**built, registry, Maturity::Ssa).hasValue());
+  std::size_t remainingStackCalls = 0;
+  for (const BlockId bid : (*built)->blockHandles()) {
+    for (const auto oid : (*built)->block(bid).ops) {
+      const auto& op = (*built)->op(oid);
+      if (op.code == il::OpCode::Call) {
+        uint64_t tgt = 0;
+        if ((*built)->asConstant((*built)->operands(op)[0], tgt) &&
+            (tgt == kPush || tgt == kPop || tgt == kPick || tgt == kSwap)) {
+          ++remainingStackCalls;
+        }
+      }
+    }
+  }
+  CHECK(remainingStackCalls == 0);
 }

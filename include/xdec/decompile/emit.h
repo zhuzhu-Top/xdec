@@ -40,6 +40,7 @@
 #include "xdec/analysis/variables.h"
 #include "xdec/binary/target_profile.h"
 #include "xdec/decompile/driver.h"
+#include "xdec/devirt/stack_vm.h"
 #include "xdec/emit/c_printer.h"
 #include "xdec/emit/structure.h"
 #include "xdec/il/function.h"
@@ -128,6 +129,9 @@ struct DecompileToCOptions {
   /// When true (or when `emit.structuredExprs` is true), populate `ast` on
   /// `DecompileToCResult` / `RenderToCResult` with the Dual-View `HlFunction`.
   bool captureAst = false;
+  /// Optional stack-machine VM devirtualization spec run between driver
+  /// convergence and C emission, followed by a re-optimization pass.
+  std::optional<devirt::StackVmOptions> stackVm;
 };
 
 struct DecompileToCResult {
