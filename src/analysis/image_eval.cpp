@@ -196,12 +196,18 @@ ValueSet ImageEval::evalUnescapedStackLoad(il::ValueId loadVal, il::OpId loadOp,
     return ValueSet::top();
   }
 
-  // Flow-sensitive backward reachability from `loadBlock`: only dynamic sp
-  // escapes / lower-bounded dynamic writes in blocks that can reach `loadBlock`
-  // can possibly execute before `loadOp` and alias `[delta, delta + size)`.
+  // Flow-sensitive backward reachability from `loadBlock`: start from
+  // `loadBlock`'s predecessors without pre-inserting `loadBlock` so we also
+  // detect whether `loadBlock` lies on a loop cycle (`loadBlockInCycle`). If
+  // `loadBlock` can reach itself, stores *after* `loadOp` inside `loadBlock`
+  // can reach `loadOp` on the next loop iteration and MUST be included.
   std::unordered_set<uint32_t> canReachLoad;
-  std::vector<il::BlockId> bwork{loadBlock};
-  canReachLoad.insert(loadBlock.index());
+  std::vector<il::BlockId> bwork;
+  for (const il::BlockId pred : function_.block(loadBlock).predecessors) {
+    if (stackCache_.dominators->reachable(pred) && canReachLoad.insert(pred.index()).second) {
+      bwork.push_back(pred);
+    }
+  }
   while (!bwork.empty()) {
     const il::BlockId cur = bwork.back();
     bwork.pop_back();
@@ -211,6 +217,8 @@ ValueSet ImageEval::evalUnescapedStackLoad(il::ValueId loadVal, il::OpId loadOp,
       }
     }
   }
+  const bool loadBlockInCycle = canReachLoad.contains(loadBlock.index());
+  canReachLoad.insert(loadBlock.index());
 
   const int64_t slotEnd = info.delta + static_cast<int64_t>(size);
   for (const uint32_t bIdx : canReachLoad) {
@@ -244,7 +252,7 @@ ValueSet ImageEval::evalUnescapedStackLoad(il::ValueId loadVal, il::OpId loadOp,
     if (!canReachLoad.contains(store.block.index())) {
       continue;
     }
-    if (store.block == loadBlock && store.opIndex >= loadIdxIt->second) {
+    if (!loadBlockInCycle && store.block == loadBlock && store.opIndex >= loadIdxIt->second) {
       continue;
     }
     if (store.delta != info.delta || store.size < size) {

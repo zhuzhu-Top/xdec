@@ -395,6 +395,41 @@ il::ExprId simplifySelectExpr(il::Function& function, const il::Expr& expr, il::
         // select(c, d, c) -> c & d
         return function.binary(il::ExprOp::And, cond, tVal);
       }
+      // Rotated unsigned comparison idiom:
+      //   select(xor(a <u C, b <u C), a <u C, b <u a)  ===  (b - C) <u (a - C)
+      //   select(xor(a <u C, b <u C), b <u C, a <u b)  ===  (a - C) <u (b - C)
+      //   select(xor(C <=u a, C <=u b), C <=u b, b <u a) === (b - C) <u (a - C)
+      //   select(xor(C <=u a, C <=u b), C <=u a, a <u b) === (a - C) <u (b - C)
+      const il::Expr condE = function.expr(cond);
+      const il::Expr fE = function.expr(fVal);
+      if (condE.op == il::ExprOp::Xor && condE.operandCount == 2 &&
+          fE.op == il::ExprOp::CmpLtU && fE.operandCount == 2 &&
+          (tVal == condE.operands[0] || tVal == condE.operands[1])) {
+        const il::ExprId otherArm =
+            tVal == condE.operands[0] ? condE.operands[1] : condE.operands[0];
+        const il::Expr tE = function.expr(tVal);
+        const il::Expr oE = function.expr(otherArm);
+        uint64_t c1 = 0;
+        uint64_t c2 = 0;
+        // Case A: CmpLtU(a, C) and CmpLtU(b, C) with tVal = CmpLtU(a, C), fVal = CmpLtU(b, a).
+        if (tE.op == il::ExprOp::CmpLtU && oE.op == il::ExprOp::CmpLtU &&
+            function.asConstant(tE.operands[1], c1) && function.asConstant(oE.operands[1], c2) &&
+            c1 == c2 && fE.operands[0] == oE.operands[0] && fE.operands[1] == tE.operands[0]) {
+          const il::ExprId cExpr = tE.operands[1];
+          const il::ExprId bSub = function.binary(il::ExprOp::Sub, oE.operands[0], cExpr);
+          const il::ExprId aSub = function.binary(il::ExprOp::Sub, tE.operands[0], cExpr);
+          return function.binary(il::ExprOp::CmpLtU, bSub, aSub);
+        }
+        // Case B: CmpLeU(C, b) and CmpLeU(C, a) with tVal = CmpLeU(C, b), fVal = CmpLtU(b, a).
+        if (tE.op == il::ExprOp::CmpLeU && oE.op == il::ExprOp::CmpLeU &&
+            function.asConstant(tE.operands[0], c1) && function.asConstant(oE.operands[0], c2) &&
+            c1 == c2 && fE.operands[0] == tE.operands[1] && fE.operands[1] == oE.operands[1]) {
+          const il::ExprId cExpr = tE.operands[0];
+          const il::ExprId bSub = function.binary(il::ExprOp::Sub, tE.operands[1], cExpr);
+          const il::ExprId aSub = function.binary(il::ExprOp::Sub, oE.operands[1], cExpr);
+          return function.binary(il::ExprOp::CmpLtU, bSub, aSub);
+        }
+      }
       const bool hasT = function.asConstant(tVal, kt);
       const bool hasF = function.asConstant(fVal, kf);
       if (hasT && hasF) {

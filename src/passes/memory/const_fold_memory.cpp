@@ -14,6 +14,8 @@
 
 #include "xdec/analysis/call_abi.h"
 #include "xdec/analysis/callsite_facts.h"
+#include "xdec/analysis/image_eval.h"
+#include "xdec/analysis/stack_frame.h"
 #include "xdec/il/ceval.h"
 #include "xdec/il/function.h"
 
@@ -402,6 +404,15 @@ class ConstFoldMemory final : public pass::FunctionPass {
       }
     }
 
+    std::optional<analysis::StackFrame> stackFrame;
+    std::optional<analysis::ImageEval> stackEval;
+    if (image != nullptr) {
+      stackFrame.emplace(analysis::StackFrame::compute(function));
+      if (stackFrame->stackPointer().valid()) {
+        stackEval.emplace(function, *image, context.entryRegFacts(), facts.immutable, callSite);
+      }
+    }
+
     for (const il::BlockId blockId : function.blockHandles()) {
       std::vector<bool> factClobbered;
       std::vector<bool> factEscaped;
@@ -424,6 +435,24 @@ class ConstFoldMemory final : public pass::FunctionPass {
           subst.set(op.result, function.constant(op.type, value));
           folded.emplace_back(blockId, opId);
           continue;
+        }
+        // Fold unescaped single-constant local stack loads (e.g. constants
+        // written before a shared inlined subroutine whose merged return hub
+        // breaks strict static dominance for StackProp).
+        if (stackEval.has_value() && op.code == il::OpCode::Load && op.result.valid() &&
+            op.type.isScalarInteger() && op.type.bits() > 0 && op.type.bits() <= 64) {
+          const auto ops = function.operands(op);
+          if (!ops.empty()) {
+            const analysis::AddressInfo sInfo = stackFrame->classify(ops[0]);
+            if (sInfo.kind == analysis::AddressKind::StackSlot && sInfo.delta < 0) {
+              const analysis::ValueSet vs = stackEval->eval(function.valueRef(op.result));
+              if (!vs.isTop() && vs.values().size() == 1) {
+                subst.set(op.result, function.constant(op.type, vs.values()[0]));
+                folded.emplace_back(blockId, opId);
+                continue;
+              }
+            }
+          }
         }
 
         if (callSite != nullptr && !callSite->memFacts().empty()) {

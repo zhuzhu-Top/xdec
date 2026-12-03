@@ -1215,6 +1215,18 @@ TEST_CASE("cmn signed flag lowering, SExt range bounds, and reassociated BoolVal
       ExprOp::And, f.function.binary(ExprOp::Mul, masked, f.function.constant(u32, 0x3fu)),
       f.function.constant(u32, 0xb0u));
   CHECK(xdec::passes::simplifyAlgebra(f.function, opaque) == f.function.constant(u32, 0x90u));
+
+  // 6. Rotated unsigned comparison idiom:
+  //    select(xor(a <u C, b <u C), a <u C, b <u a) -> (b - C) <u (a - C)
+  const ExprId cRot = f.function.constant(u32, 0x34a3d901u);
+  const ExprId aLtC = f.function.binary(ExprOp::CmpLtU, x32, cRot);
+  const ExprId bLtC = f.function.binary(ExprOp::CmpLtU, y32, cRot);
+  const ExprId bLtA = f.function.binary(ExprOp::CmpLtU, y32, x32);
+  const ExprId rotSel = f.function.select(f.function.binary(ExprOp::Xor, aLtC, bLtC), aLtC, bLtA);
+  const ExprId rotExpected = f.function.binary(
+      ExprOp::CmpLtU, f.function.binary(ExprOp::Sub, y32, cRot),
+      f.function.binary(ExprOp::Sub, x32, cRot));
+  CHECK(xdec::passes::simplifyAlgebra(f.function, rotSel) == rotExpected);
 }
 
 }  // namespace
