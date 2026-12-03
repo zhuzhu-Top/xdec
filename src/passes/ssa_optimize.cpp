@@ -1785,13 +1785,7 @@ bool propagateDominatingConditions(il::Function& function) {
     il::BlockId guardedRoot;
     std::unordered_map<uint32_t, il::ExprId> replacements;
   };
-  struct PhiEdgeFacts {
-    il::BlockId fromBlock;
-    il::BlockId toBlock;
-    std::unordered_map<uint32_t, il::ExprId> replacements;
-  };
   std::vector<EdgeFacts> edges;
-  std::vector<PhiEdgeFacts> phiEdges;
 
   const il::ExprId trueConst = function.constant(il::Type::integer(1), 1);
   const il::ExprId falseConst = function.constant(il::Type::integer(1), 0);
@@ -1813,9 +1807,6 @@ bool propagateDominatingConditions(il::Function& function) {
       const bool impliesEqual = (cond.op == il::ExprOp::CmpEq) == isTrue;
       const il::ExprOp dualOp =
           cond.op == il::ExprOp::CmpEq ? il::ExprOp::CmpNe : il::ExprOp::CmpEq;
-      // Record dual comparison `CmpNe(lhs, rhs)` (and swapped operand order)
-      // when it already exists in the expression pool — wait: interning a
-      // lookup is cheap, and rewriting by `ExprId` catches every identical node.
       const il::ExprId dual = function.binary(dualOp, lhs, rhs);
       map[dual.index()] = isTrue ? falseConst : trueConst;
       if (impliesEqual) {
@@ -1832,6 +1823,9 @@ bool propagateDominatingConditions(il::Function& function) {
     }
   };
 
+  // Collect dominating facts for every unique-predecessor CondBranch arm.
+  // Also remember CondBranch terminators so multi-predecessor Phi operands can
+  // combine ALL facts dominating `pred` WITH the `pred -> join` branch edge.
   for (const il::BlockId bid : function.blockHandles()) {
     const il::Block& block = function.block(bid);
     if (block.ops.empty() || block.successors.size() != 2) {
@@ -1850,32 +1844,20 @@ bool propagateDominatingConditions(il::Function& function) {
     if (tBlock == fBlock) {
       continue;
     }
-    if (dom.reachable(tBlock)) {
+    if (dom.reachable(tBlock) && function.block(tBlock).predecessors.size() == 1) {
       std::unordered_map<uint32_t, il::ExprId> reps;
       addImpliedFacts(ops[0], true, reps);
       if (!reps.empty()) {
-        if (function.block(tBlock).predecessors.size() == 1) {
-          edges.push_back(EdgeFacts{tBlock, std::move(reps)});
-        } else {
-          phiEdges.push_back(PhiEdgeFacts{bid, tBlock, std::move(reps)});
-        }
+        edges.push_back(EdgeFacts{tBlock, std::move(reps)});
       }
     }
-    if (dom.reachable(fBlock)) {
+    if (dom.reachable(fBlock) && function.block(fBlock).predecessors.size() == 1) {
       std::unordered_map<uint32_t, il::ExprId> reps;
       addImpliedFacts(ops[0], false, reps);
       if (!reps.empty()) {
-        if (function.block(fBlock).predecessors.size() == 1) {
-          edges.push_back(EdgeFacts{fBlock, std::move(reps)});
-        } else {
-          phiEdges.push_back(PhiEdgeFacts{bid, fBlock, std::move(reps)});
-        }
+        edges.push_back(EdgeFacts{fBlock, std::move(reps)});
       }
     }
-  }
-
-  if (edges.empty() && phiEdges.empty()) {
-    return false;
   }
 
   const auto applySubstMap = [&](const std::unordered_map<uint32_t, il::ExprId>& active,
@@ -1913,12 +1895,47 @@ bool propagateDominatingConditions(il::Function& function) {
 
   bool changed = false;
   // 1. Edge-sensitive Phi operand substitution on multi-predecessor join blocks:
-  //    the operand corresponding to predecessor `fromBlock` is only evaluated
-  //    along the `fromBlock -> toBlock` branch edge.
-  for (const PhiEdgeFacts& pe : phiEdges) {
-    const auto& preds = function.block(pe.toBlock).predecessors;
-    std::unordered_map<uint32_t, il::ExprId> memo;
-    for (const il::OpId opId : function.block(pe.toBlock).ops) {
+  //    each incoming slot `pred -> join` inherits BOTH all dominating branch
+  //    facts holding at `pred` AND the branch condition of `pred -> join` itself.
+  for (const il::BlockId joinBid : function.blockHandles()) {
+    const il::Block& joinBlk = function.block(joinBid);
+    if (!dom.reachable(joinBid) || joinBlk.predecessors.size() < 2 || joinBlk.ops.empty() ||
+        function.op(joinBlk.ops.front()).code != il::OpCode::Phi) {
+      continue;
+    }
+    const auto& preds = joinBlk.predecessors;
+    std::vector<std::unordered_map<uint32_t, il::ExprId>> slotFacts(preds.size());
+    bool anySlotFact = false;
+    for (std::size_t slot = 0; slot < preds.size(); ++slot) {
+      const il::BlockId pred = preds[slot];
+      if (!dom.reachable(pred)) {
+        continue;
+      }
+      for (const EdgeFacts& ef : edges) {
+        if (dom.dominates(ef.guardedRoot, pred)) {
+          for (const auto& [k, v] : ef.replacements) {
+            slotFacts[slot].try_emplace(k, v);
+          }
+        }
+      }
+      const il::Block& predBlk = function.block(pred);
+      if (!predBlk.ops.empty() && predBlk.successors.size() == 2 &&
+          predBlk.successors[0] != predBlk.successors[1]) {
+        const il::Op& term = function.op(predBlk.ops.back());
+        if (term.code == il::OpCode::CondBranch && !function.operands(term).empty()) {
+          const bool isTrueEdge = predBlk.successors[0] == joinBid;
+          if (isTrueEdge || predBlk.successors[1] == joinBid) {
+            addImpliedFacts(function.operands(term)[0], isTrueEdge, slotFacts[slot]);
+          }
+        }
+      }
+      anySlotFact |= !slotFacts[slot].empty();
+    }
+    if (!anySlotFact) {
+      continue;
+    }
+    std::vector<std::unordered_map<uint32_t, il::ExprId>> slotMemo(preds.size());
+    for (const il::OpId opId : joinBlk.ops) {
       const il::Op& op = function.op(opId);
       if (op.code != il::OpCode::Phi) {
         break;
@@ -1930,8 +1947,8 @@ bool propagateDominatingConditions(il::Function& function) {
       std::vector<il::ExprId> rewritten(operands.begin(), operands.end());
       bool opChanged = false;
       for (std::size_t slot = 0; slot < preds.size(); ++slot) {
-        if (preds[slot] == pe.fromBlock) {
-          const il::ExprId next = applySubstMap(pe.replacements, rewritten[slot], memo);
+        if (!slotFacts[slot].empty()) {
+          const il::ExprId next = applySubstMap(slotFacts[slot], rewritten[slot], slotMemo[slot]);
           opChanged |= next != rewritten[slot];
           rewritten[slot] = next;
         }

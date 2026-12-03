@@ -176,6 +176,9 @@ struct Probe {
   /// The edges those addresses belong to, so the next round can put them back
   /// before it builds SSA over the blocks it is about to lift.
   Resolutions pending;
+  /// Strictly tighter target sets produced when fold-resolved-branch prunes
+  /// stale carried targets on an already-resolved branch.
+  Resolutions tightened;
   /// Branches whose candidate set was too wide to believe (see
   /// DriverOptions::maxDiscoveryPerBranch), counted so the round can say so.
   std::size_t declined = 0;
@@ -224,38 +227,51 @@ struct Probe {
       discoveries.insert(filteredMissing.begin(), filteredMissing.end());
       pending[found.branch] = std::move(filteredTargets);
     });
-    XDEC_TRY(const bool firstMutated, pass->run(context));
-    // Record every branch that resolve-indirect just resolved before foldPass
-    // rewrites 1-target / 2-way IndirectBranches into Branch / CondBranch, so
-    // the driver still carries those edges across the next round's fresh lift.
-    for (const auto& [branchVa, targetVas] : harvest(function)) {
-      if (!pending.contains(branchVa)) {
-        pending[branchVa] = targetVas;
-      }
-    }
-    // Fold resolved 1-target and 2-way boolean jump tables into native
-    // Branch/CondBranch during discovery so dominating branch conditions and
-    // edge-sensitive Phi constants propagate into downstream jump tables on
-    // the very next probe without waiting for the final round.
+    // 1. Fold already-carried 1-target and 2-way boolean jump tables into
+    //    native Branch/CondBranch BEFORE probing unresolved branches, so
+    //    dominating branch conditions and edge-sensitive Phi constants clean up
+    //    downstream jump-table indices before resolve-indirect ever enumerates
+    //    them (preventing dead combinations from polluting `discoveries`).
+    const Resolutions preFold = harvest(function);
     std::unique_ptr<pass::Pass> foldPass = passes::makeFoldResolvedBranchPass();
     bool foldedAny = false;
-    for (unsigned iter = 0; iter < 3; ++iter) {
+    for (unsigned iter = 0; iter < 32; ++iter) {
       XDEC_TRY(const bool step, foldPass->run(context));
       if (!step) {
         break;
       }
       foldedAny = true;
     }
-    if (!foldedAny) {
-      return firstMutated;
+    if (foldedAny) {
+      for (const il::BlockId bid : function.blockHandles()) {
+        const il::Block& blk = function.block(bid);
+        if (blk.ops.empty()) {
+          continue;
+        }
+        const il::Op& term = function.op(blk.ops.back());
+        const auto preIt = preFold.find(term.va);
+        if (preIt == preFold.end()) {
+          continue;
+        }
+        if (term.code == il::OpCode::Branch || term.code == il::OpCode::CondBranch ||
+            term.code == il::OpCode::IndirectBranch) {
+          std::vector<uint64_t> kept;
+          for (const il::BlockId t : function.targets(term)) {
+            const uint64_t va = function.block(t).va;
+            if (std::find(kept.begin(), kept.end(), va) == kept.end()) {
+              kept.push_back(va);
+            }
+          }
+          if (!kept.empty() && kept.size() < preIt->second.size()) {
+            tightened[term.va] = kept;
+            pending[term.va] = std::move(kept);
+          }
+        }
+      }
     }
-    // Second probe after branch folding uses fast table/value-set resolution
-    // only (path exploration already ran on the first probe).
-    analysis::PathExploreOptions noPathExplore = options.pathExplore;
-    noPathExplore.enabled = false;
-    context.setPathExploreOptions(&noPathExplore);
-    XDEC_TRY(const bool secondMutated, pass->run(context));
-    return firstMutated || foldedAny || secondMutated;
+    // 2. Now probe unresolved indirect branches once on the cleaned IL.
+    XDEC_TRY(const bool resolvedAny, pass->run(context));
+    return foldedAny || resolvedAny;
   }
 };
 
@@ -264,7 +280,7 @@ struct Probe {
 /// only ever gets this many extra lift-and-probe passes before it yields to
 /// the outer round accounting, the same "structural argument deserves a hard
 /// backstop anyway" reasoning kRoundCeiling exists for.
-constexpr unsigned kSettleCeiling = 16;
+constexpr unsigned kSettleCeiling = 32;
 
 Result<DriverResult> decompileImpl(const spec::SpecEngine& engine, const ByteReader& reader,
                                    uint64_t entry, pass::Registry& registry,
@@ -657,12 +673,10 @@ Result<DriverResult> decompileImpl(const spec::SpecEngine& engine, const ByteRea
       // one stands still.
       const Resolutions found = harvest(*lifted->function);
       std::size_t passEdges = absorb(resolved, found);
-      // Edges of branches that could not resolve only because their targets
-      // had no blocks yet. Carrying them is what makes a chain of them cost
-      // one pass per level instead of two: the pass that lifts the block
-      // also gets its incoming edge, so SSA sees a reachable block and the
-      // branch *it* ends with resolves in that same pass (see the header).
       passEdges += absorb(resolved, probe.pending);
+      for (const auto& [branchVa, tightVas] : probe.tightened) {
+        resolved[branchVa] = tightVas;
+      }
       resolvedEdges += passEdges;
       foundEdges += passEdges;
       XDEC_LOG_INFO(driverLog(),

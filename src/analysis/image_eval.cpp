@@ -369,16 +369,19 @@ bool ImageEval::isRawEntryReg(il::ExprId id) const {
 }
 
 ValueSet ImageEval::unionEntryRegAware(std::span<const il::ExprId> arms) {
+  const auto isIgnorable = [this](il::ExprId arm) {
+    return isRawEntryReg(arm) || function_.expr(arm).op == il::ExprOp::Undef;
+  };
   bool anyComputed = false;
   for (const il::ExprId arm : arms) {
-    if (!isRawEntryReg(arm)) {
+    if (!isIgnorable(arm)) {
       anyComputed = true;
       break;
     }
   }
   ValueSet result = ValueSet::empty();
   for (const il::ExprId arm : arms) {
-    if (anyComputed && isRawEntryReg(arm)) {
+    if (anyComputed && isIgnorable(arm)) {
       continue;
     }
     result.unite(eval(arm));
