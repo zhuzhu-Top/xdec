@@ -121,6 +121,11 @@ class MachOMetadata final : public FormatMetadata {
   [[nodiscard]] const std::unordered_map<uint64_t, ObjcMethodInfo>& allObjcMethods(
       const BinaryImage& image) const;
 
+  /// Discovers top-level program entry roots for whole-program analysis:
+  /// `LC_MAIN` entry point, `__mod_init_func` initializers, and Darwin
+  /// `mig_subsystem` handler tables in `__const`.
+  [[nodiscard]] std::vector<uint64_t> discoverEntryRoots(const BinaryImage& image) const;
+
  private:
   void ensureObjcIndexed(const BinaryImage& image) const;
   void ensureObjcClassesIndexed(const BinaryImage& image) const;

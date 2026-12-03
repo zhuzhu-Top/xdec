@@ -239,6 +239,22 @@ struct ByteRange {
   // Walk strictly backwards from `callPos` in `callBlock`, continuing across
   // unique single-predecessor links (cycle-safe), stopping at any `Call` or
   // `Intrinsic` that might mutate the stack buffer.
+  // First collect all surviving dominating stack stores in reverse order,
+  // tracking nested caller-stack pointers `*(arg + ptrOff) = &subStruct`.
+  struct SurvivingStore {
+    int64_t storeDelta = 0;
+    unsigned widthBits = 0;
+    il::ExprId valExpr;
+  };
+  struct NestedPtrLink {
+    std::string regName;
+    int64_t ptrOff = 0;
+    int64_t targetSubDelta = 0;
+    bool isUnescaped = false;
+  };
+  std::vector<SurvivingStore> survivingStores;
+  std::vector<NestedPtrLink> nestedPtrs;
+
   std::vector<ByteRange> covered;
   std::unordered_set<uint32_t> visitedBlocks;
   il::BlockId curBlock = callBlock;
@@ -267,8 +283,6 @@ struct ByteRange {
       }
       int64_t storeDelta = 0;
       if (!matchEntryRegOffset(caller, storeOps[0], spReg, storeDelta)) {
-        // Non-stack store (e.g. global or caller-provided output pointer).
-        // Cannot alias an unescaped local stack struct prior to the first call.
         continue;
       }
       const int64_t widthBytes = static_cast<int64_t>(valType.bits() / 8);
@@ -281,83 +295,18 @@ struct ByteRange {
       if (alreadyCovered) {
         continue;
       }
+      survivingStores.push_back(SurvivingStore{storeDelta, valType.bits(), storeOps[1]});
 
-      // Abstract the stored expression by substituting exact matches of any
-      // stack-pointer argument `entry(sp) + ptrArg.spDelta` (including narrowed
-      // forms like `trunc32(entry(sp)) + ptrArg.spDelta` produced by trunc
-      // pushdown) with `arena.entryReg(ptrArg.arenaReg)` (narrowed to match).
-      std::unordered_map<uint32_t, il::ExprId> memo;
-      const il::ExprId abstracted = cloneExprRec(
-          caller, storeOps[1], facts.arena(),
-          [&](il::ExprId subId) -> il::ExprId {
-            int64_t subDelta = 0;
-            unsigned subWidth = 0;
-            if (matchEntryRegOffset(caller, subId, spReg, subDelta, /*allowTrunc=*/true,
-                                    &subWidth) &&
-                subWidth > 0 && subWidth <= 64) {
-              const uint64_t mask = subWidth >= 64 ? ~uint64_t{0} : lowMask(subWidth);
-              const il::Type dstTy = caller.expr(subId).type;
-              for (const PtrArg& pa : ptrArgs) {
-                const il::ExprId regLeaf = facts.arena().entryReg(pa.arenaReg);
-                const uint64_t diff =
-                    (static_cast<uint64_t>(subDelta) - static_cast<uint64_t>(pa.spDelta)) & mask;
-                if (diff == 0) {
-                  if (dstTy == facts.arena().expr(regLeaf).type) {
-                    return regLeaf;
-                  }
-                  if (dstTy.isScalarInteger() &&
-                      dstTy.bits() < facts.arena().expr(regLeaf).type.bits()) {
-                    return facts.arena().cast(il::ExprOp::Trunc, dstTy, regLeaf);
-                  }
-                } else if (dstTy.isScalarInteger() &&
-                           dstTy.bits() < facts.arena().expr(regLeaf).type.bits()) {
-                  // Narrowed stack-pointer arithmetic whose constant stack
-                  // offset was folded into an outer add/sub:
-                  //   trunc_N(sp) + subDelta == trunc_N(arg) + (subDelta - spDelta).
-                  const il::ExprId narrowArg =
-                      facts.arena().cast(il::ExprOp::Trunc, dstTy, regLeaf);
-                  return facts.arena().binary(il::ExprOp::Add, narrowArg,
-                                              facts.arena().constant(dstTy, diff));
-                }
-              }
-            }
-            return {};
-          },
-          memo);
-      if (!abstracted.valid()) {
-        continue;
-      }
-      for (const PtrArg& pa : ptrArgs) {
-        const int64_t relOff = storeDelta - pa.spDelta;
-        // Guard against recording completely unrelated distant stack slots:
-        // caller-allocated structs passed by pointer live at non-negative
-        // offsets from the passed base pointer within a sane struct bound.
-        if (relOff >= 0 && relOff < 0x10000) {
-          // Verify whether `pa.spDelta` escaped via any prior store in the
-          // caller (specifically, a store writing `entry(sp) + d` with
-          // `d >= pa.spDelta` into memory). If not, the caller's struct lives
-          // strictly in unescaped caller stack storage.
-          bool escaped = false;
-          for (const il::BlockId bid : caller.blockHandles()) {
-            for (const il::OpId oid : caller.block(bid).ops) {
-              const il::Op& sop = caller.op(oid);
-              if (sop.code == il::OpCode::Store) {
-                const auto sops = caller.operands(sop);
-                int64_t valDelta = 0;
-                if (sops.size() >= 2 &&
-                    matchEntryRegOffset(caller, sops[1], spReg, valDelta, false) &&
-                    valDelta >= pa.spDelta && valDelta < pa.spDelta + 0x10000) {
-                  escaped = true;
-                  break;
-                }
-              }
-            }
-            if (escaped) {
-              break;
-            }
+      // Detect 2-level caller-stack struct pointers:
+      //   *(arg + ptrOff) = entry(sp) + targetSubDelta
+      int64_t targetSubDelta = 0;
+      if (valType.bits() == 64 &&
+          matchEntryRegOffset(caller, storeOps[1], spReg, targetSubDelta, false)) {
+        for (const PtrArg& pa : ptrArgs) {
+          const int64_t ptrOff = storeDelta - pa.spDelta;
+          if (ptrOff >= 0 && ptrOff < 0x10000 && targetSubDelta != pa.spDelta) {
+            nestedPtrs.push_back(NestedPtrLink{pa.regName, ptrOff, targetSubDelta, true});
           }
-          facts.addMemFact(
-              ArgMemFact{pa.regName, relOff, valType.bits(), abstracted, !escaped});
         }
       }
     }
@@ -372,6 +321,87 @@ struct ByteRange {
     limitPos = caller.block(curBlock).ops.size();
   }
 
+  const auto isStackRangeEscaped = [&](int64_t baseDelta) -> bool {
+    for (const il::BlockId bid : caller.blockHandles()) {
+      for (const il::OpId oid : caller.block(bid).ops) {
+        const il::Op& sop = caller.op(oid);
+        if (sop.code == il::OpCode::Store) {
+          const auto sops = caller.operands(sop);
+          int64_t valDelta = 0;
+          if (sops.size() >= 2 &&
+              matchEntryRegOffset(caller, sops[1], spReg, valDelta, false) &&
+              valDelta >= baseDelta && valDelta < baseDelta + 0x10000) {
+            return true;
+          }
+        }
+      }
+    }
+    return false;
+  };
+
+  for (const SurvivingStore& st : survivingStores) {
+    // Abstract the stored expression by substituting exact matches of any
+    // stack-pointer argument `entry(sp) + ptrArg.spDelta` (including narrowed
+    // forms like `trunc32(entry(sp)) + delta`) with `arena.entryReg(ptrArg.arenaReg)`.
+    std::unordered_map<uint32_t, il::ExprId> memo;
+    const il::ExprId abstracted = cloneExprRec(
+        caller, st.valExpr, facts.arena(),
+        [&](il::ExprId subId) -> il::ExprId {
+          int64_t subDelta = 0;
+          unsigned subWidth = 0;
+          if (matchEntryRegOffset(caller, subId, spReg, subDelta, /*allowTrunc=*/true,
+                                  &subWidth) &&
+              subWidth > 0 && subWidth <= 64) {
+            const uint64_t mask = subWidth >= 64 ? ~uint64_t{0} : lowMask(subWidth);
+            const il::Type dstTy = caller.expr(subId).type;
+            for (const PtrArg& pa : ptrArgs) {
+              const il::ExprId regLeaf = facts.arena().entryReg(pa.arenaReg);
+              const uint64_t diff =
+                  (static_cast<uint64_t>(subDelta) - static_cast<uint64_t>(pa.spDelta)) & mask;
+              if (diff == 0) {
+                if (dstTy == facts.arena().expr(regLeaf).type) {
+                  return regLeaf;
+                }
+                if (dstTy.isScalarInteger() &&
+                    dstTy.bits() < facts.arena().expr(regLeaf).type.bits()) {
+                  return facts.arena().cast(il::ExprOp::Trunc, dstTy, regLeaf);
+                }
+              } else if (dstTy.isScalarInteger() &&
+                         dstTy.bits() < facts.arena().expr(regLeaf).type.bits()) {
+                const il::ExprId narrowArg =
+                    facts.arena().cast(il::ExprOp::Trunc, dstTy, regLeaf);
+                return facts.arena().binary(il::ExprOp::Add, narrowArg,
+                                            facts.arena().constant(dstTy, diff));
+              }
+            }
+          }
+          return {};
+        },
+        memo);
+    if (!abstracted.valid()) {
+      continue;
+    }
+
+    // 1-level direct struct fields `*(arg + relOff)`.
+    for (const PtrArg& pa : ptrArgs) {
+      const int64_t relOff = st.storeDelta - pa.spDelta;
+      if (relOff >= 0 && relOff < 0x10000) {
+        facts.addMemFact(ArgMemFact{pa.regName, std::nullopt, relOff, st.widthBits, abstracted,
+                                    !isStackRangeEscaped(pa.spDelta)});
+      }
+    }
+
+    // 2-level nested struct fields `*(*(arg + ptrOff) + fieldOff)` (only for
+    // constant or arg-derived values stored into the nested caller stack buffer).
+    for (const NestedPtrLink& nl : nestedPtrs) {
+      const int64_t fieldOff = st.storeDelta - nl.targetSubDelta;
+      if (fieldOff >= 0 && fieldOff < 0x10000) {
+        facts.addMemFact(ArgMemFact{nl.regName, nl.ptrOff, fieldOff, st.widthBits, abstracted,
+                                    nl.isUnescaped});
+      }
+    }
+  }
+
   return facts;
 }
 
@@ -381,9 +411,11 @@ CallSiteFacts::CallSiteFacts(Arch arch, const il::RegisterFile& registers)
     : arena_(std::make_unique<il::Function>(arch, registers, 0)) {}
 
 const ArgMemFact* CallSiteFacts::findMemFact(std::string_view argRegName, int64_t offset,
-                                             unsigned widthBits) const noexcept {
+                                             unsigned widthBits,
+                                             std::optional<int64_t> derefOffset) const noexcept {
   for (const ArgMemFact& fact : memFacts_) {
-    if (fact.argRegName == argRegName && fact.offset == offset && fact.widthBits == widthBits) {
+    if (fact.argRegName == argRegName && fact.derefOffset == derefOffset &&
+        fact.offset == offset && fact.widthBits == widthBits) {
       return &fact;
     }
   }
@@ -503,7 +535,7 @@ CallSiteFacts extractCallSiteFactsForCallee(const il::Function& caller, uint64_t
 CallSiteFacts intersectCallSiteFacts(const CallSiteFacts& a, const CallSiteFacts& b) {
   CallSiteFacts out(a.arena().arch(), a.arena().registers());
   for (const ArgMemFact& mf : a.memFacts()) {
-    const ArgMemFact* other = b.findMemFact(mf.argRegName, mf.offset, mf.widthBits);
+    const ArgMemFact* other = b.findMemFact(mf.argRegName, mf.offset, mf.widthBits, mf.derefOffset);
     if (other == nullptr) {
       continue;
     }
@@ -511,7 +543,7 @@ CallSiteFacts intersectCallSiteFacts(const CallSiteFacts& a, const CallSiteFacts
       continue;
     }
     if (const il::ExprId cloned = a.cloneInto(mf.expr, out.arena()); cloned.valid()) {
-      out.addMemFact(ArgMemFact{mf.argRegName, mf.offset, mf.widthBits, cloned,
+      out.addMemFact(ArgMemFact{mf.argRegName, mf.derefOffset, mf.offset, mf.widthBits, cloned,
                                 mf.isUnescapedCallerStack && other->isUnescapedCallerStack});
     }
   }
@@ -537,7 +569,9 @@ std::string callSiteFactsFingerprint(const CallSiteFacts& facts) {
     parts.push_back("R:" + rf.argRegName + "=" + il::printExpr(facts.arena(), rf.expr));
   }
   for (const ArgMemFact& mf : facts.memFacts()) {
-    parts.push_back("M:" + mf.argRegName + "+" + std::to_string(mf.offset) + ":" +
+    const std::string derefTag =
+        mf.derefOffset.has_value() ? ("*+" + std::to_string(*mf.derefOffset) + "->") : "";
+    parts.push_back("M:" + mf.argRegName + derefTag + "+" + std::to_string(mf.offset) + ":" +
                     std::to_string(mf.widthBits) + ":" +
                     (mf.isUnescapedCallerStack ? "1" : "0") + "=" +
                     il::printExpr(facts.arena(), mf.expr));

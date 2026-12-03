@@ -13,7 +13,12 @@
 #include "xdec/binary/cache_pointer.h"
 #include "xdec/il/expr_roots.h"
 #include "xdec/il/function.h"
+#include "xdec/passes/const_fold_memory.h"
+#include "xdec/passes/resolve_call.h"
 #include "xdec/support/bits.h"
+
+#include "algebra.h"
+#include "transform.h"
 
 namespace xdec::passes {
 
@@ -37,10 +42,12 @@ constexpr uint64_t kNoTarget = ~uint64_t{0};
   for (std::size_t at = 0; at < width; ++at) {
     entry |= static_cast<uint64_t>(bytes[at]) << (at * 8);
   }
+  const uint64_t decoded = (entry ^ table.entryXor) + table.entryBias;
   const uint64_t offset =
-      (table.signedOffsets ? static_cast<uint64_t>(signExtend(entry, table.entryBits)) : entry)
+      (table.signedOffsets ? static_cast<uint64_t>(signExtend(decoded, table.entryBits))
+                           : zeroExtend(decoded, table.entryBits))
       << table.offsetShift;
-  return table.relative ? (table.anchor + offset) : (entry + table.entryBias);
+  return table.relative ? (table.anchor + offset) : decoded;
 }
 
 /// Finds a single 1-bit boolean expression governing `id` (either an `i1`
@@ -341,6 +348,7 @@ class FoldResolvedBranch final : public pass::FunctionPass {
     const ByteReader* image = context.image();
     std::optional<analysis::ImageEval> eval;
     bool changed = false;
+    bool foldedCond = false;
     std::vector<il::ExprId> discardedTargets;
     for (const il::BlockId blockId : function.blockHandles()) {
       const il::Block& block = function.block(blockId);
@@ -375,12 +383,38 @@ class FoldResolvedBranch final : public pass::FunctionPass {
           function.setTargets(
               terminatorId, std::vector<il::BlockId>{folded->trueTarget, folded->falseTarget});
           changed = true;
+          foldedCond = true;
         }
       }
     }
     if (changed) {
       function.rebuildEdges();
       removeOrphanedLoads(function, discardedTargets);
+      if (foldedCond && propagateDominatingConditions(function)) {
+        (void)simplifyAlgebra(function);
+        for (const il::BlockId bid : function.blockHandles()) {
+          for (const il::OpId oid : function.block(bid).ops) {
+            const auto ops = function.operands(function.op(oid));
+            if (ops.empty()) {
+              continue;
+            }
+            std::vector<il::ExprId> next(ops.begin(), ops.end());
+            bool touched = false;
+            for (il::ExprId& opnd : next) {
+              const il::ExprId folded = foldConstants(function, opnd);
+              touched |= folded != opnd;
+              opnd = folded;
+            }
+            if (touched) {
+              function.setOperands(oid, next);
+            }
+          }
+        }
+        // Re-fold any immutable loads & indirect calls whose addresses just
+        // became constant under the newly exposed dominating branch condition.
+        (void)makeConstFoldMemoryPass()->run(context);
+        (void)makeResolveCallPass()->run(context);
+      }
     }
     return changed;
   }

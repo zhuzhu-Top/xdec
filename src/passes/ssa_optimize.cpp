@@ -12,6 +12,7 @@
 #include <vector>
 
 #include "xdec/analysis/call_abi.h"
+#include "xdec/analysis/dominators.h"
 #include "xdec/analysis/known_bits.h"
 #include "xdec/il/ceval.h"
 #include "xdec/il/function.h"
@@ -1766,6 +1767,174 @@ bool elidePhiTrampolines(il::Function& function) {
   return changed;
 }
 
+/// Path-sensitive dominating branch-condition propagation:
+/// When a `CondBranch(cond, trueBlock, falseBlock)` guards a unique-predecessor
+/// successor `S` (`S.predecessors.size() == 1`), every block dominated by `S`
+/// is strictly guaranteed to satisfy `cond == true` (for `trueBlock`) or
+/// `cond == false` (for `falseBlock`). Substitutes the implied boolean facts
+/// and constant equalities (`val == C` -> `val -> C`) into dominated blocks.
+}  // namespace
+
+bool propagateDominatingConditions(il::Function& function) {
+  if (function.blockCount() < 2) {
+    return false;
+  }
+  const analysis::Dominators dom = analysis::Dominators::compute(function);
+
+  struct EdgeFacts {
+    il::BlockId guardedRoot;
+    std::unordered_map<uint32_t, il::ExprId> replacements;
+  };
+  std::vector<EdgeFacts> edges;
+
+  const il::ExprId trueConst = function.constant(il::Type::integer(1), 1);
+  const il::ExprId falseConst = function.constant(il::Type::integer(1), 0);
+
+  const auto addImpliedFacts = [&](il::ExprId condId, bool isTrue,
+                                   std::unordered_map<uint32_t, il::ExprId>& map) {
+    map[condId.index()] = isTrue ? trueConst : falseConst;
+    const il::Expr cond = function.expr(condId);
+    if (cond.op == il::ExprOp::Not && cond.operandCount == 1) {
+      map[cond.operands[0].index()] = isTrue ? falseConst : trueConst;
+      return;
+    }
+    if (cond.operandCount != 2) {
+      return;
+    }
+    const il::ExprId lhs = cond.operands[0];
+    const il::ExprId rhs = cond.operands[1];
+    if (cond.op == il::ExprOp::CmpEq || cond.op == il::ExprOp::CmpNe) {
+      const bool impliesEqual = (cond.op == il::ExprOp::CmpEq) == isTrue;
+      const il::ExprOp dualOp =
+          cond.op == il::ExprOp::CmpEq ? il::ExprOp::CmpNe : il::ExprOp::CmpEq;
+      // Record dual comparison `CmpNe(lhs, rhs)` (and swapped operand order)
+      // when it already exists in the expression pool — wait: interning a
+      // lookup is cheap, and rewriting by `ExprId` catches every identical node.
+      const il::ExprId dual = function.binary(dualOp, lhs, rhs);
+      map[dual.index()] = isTrue ? falseConst : trueConst;
+      if (impliesEqual) {
+        const il::Expr lhsE = function.expr(lhs);
+        const il::Expr rhsE = function.expr(rhs);
+        if ((lhsE.op == il::ExprOp::Value || lhsE.op == il::ExprOp::EntryReg) &&
+            rhsE.op == il::ExprOp::Const) {
+          map[lhs.index()] = rhs;
+        } else if ((rhsE.op == il::ExprOp::Value || rhsE.op == il::ExprOp::EntryReg) &&
+                   lhsE.op == il::ExprOp::Const) {
+          map[rhs.index()] = lhs;
+        }
+      }
+    }
+  };
+
+  for (const il::BlockId bid : function.blockHandles()) {
+    const il::Block& block = function.block(bid);
+    if (block.ops.empty() || block.successors.size() != 2) {
+      continue;
+    }
+    const il::Op& term = function.op(block.ops.back());
+    if (term.code != il::OpCode::CondBranch) {
+      continue;
+    }
+    const auto ops = function.operands(term);
+    if (ops.empty()) {
+      continue;
+    }
+    const il::BlockId tBlock = block.successors[0];
+    const il::BlockId fBlock = block.successors[1];
+    if (tBlock == fBlock) {
+      continue;
+    }
+    if (dom.reachable(tBlock) && function.block(tBlock).predecessors.size() == 1) {
+      EdgeFacts ef;
+      ef.guardedRoot = tBlock;
+      addImpliedFacts(ops[0], true, ef.replacements);
+      if (!ef.replacements.empty()) {
+        edges.push_back(std::move(ef));
+      }
+    }
+    if (dom.reachable(fBlock) && function.block(fBlock).predecessors.size() == 1) {
+      EdgeFacts ef;
+      ef.guardedRoot = fBlock;
+      addImpliedFacts(ops[0], false, ef.replacements);
+      if (!ef.replacements.empty()) {
+        edges.push_back(std::move(ef));
+      }
+    }
+  }
+
+  if (edges.empty()) {
+    return false;
+  }
+
+  bool changed = false;
+  for (const il::BlockId bid : function.blockHandles()) {
+    if (!dom.reachable(bid)) {
+      continue;
+    }
+    std::unordered_map<uint32_t, il::ExprId> active;
+    for (const EdgeFacts& ef : edges) {
+      if (dom.dominates(ef.guardedRoot, bid)) {
+        for (const auto& [k, v] : ef.replacements) {
+          active.try_emplace(k, v);
+        }
+      }
+    }
+    if (active.empty()) {
+      continue;
+    }
+
+    std::unordered_map<uint32_t, il::ExprId> memo;
+    auto substExpr = [&](auto& self, il::ExprId id) -> il::ExprId {
+      if (!id.valid()) {
+        return id;
+      }
+      if (const auto it = memo.find(id.index()); it != memo.end()) {
+        return it->second;
+      }
+      if (const auto it = active.find(id.index()); it != active.end()) {
+        memo[id.index()] = it->second;
+        return it->second;
+      }
+      const il::Expr e = function.expr(id);
+      if (e.operandCount == 0) {
+        memo[id.index()] = id;
+        return id;
+      }
+      il::Expr rebuilt = e;
+      bool any = false;
+      for (unsigned i = 0; i < e.operandCount; ++i) {
+        const il::ExprId next = self(self, e.operands[i]);
+        any |= next != e.operands[i];
+        rebuilt.operands[i] = next;
+      }
+      const il::ExprId out = any ? function.intern(rebuilt) : id;
+      memo[id.index()] = out;
+      return out;
+    };
+
+    for (const il::OpId opId : function.block(bid).ops) {
+      const auto operands = function.operands(function.op(opId));
+      if (operands.empty()) {
+        continue;
+      }
+      std::vector<il::ExprId> rewritten(operands.begin(), operands.end());
+      bool opChanged = false;
+      for (il::ExprId& operand : rewritten) {
+        const il::ExprId next = substExpr(substExpr, operand);
+        opChanged |= next != operand;
+        operand = next;
+      }
+      if (opChanged) {
+        function.setOperands(opId, rewritten);
+        changed = true;
+      }
+    }
+  }
+  return changed;
+}
+
+namespace {
+
 class SsaOptimize final : public pass::FunctionPass {
  public:
   explicit SsaOptimize(std::string name)
@@ -1805,6 +1974,10 @@ class SsaOptimize final : public pass::FunctionPass {
         subPhase("small-domain", [&] { return foldSmallDomainConstants(function); });
     const int64_t smallDomMs = clock.lap();
     XDEC_LOG_DEBUG(optimizeLog(), "  small-domain {}ms{}", smallDomMs, smallDom ? " changed" : "");
+    const bool domCond =
+        subPhase("dom-cond", [&] { return propagateDominatingConditions(function); });
+    const int64_t domCondMs = clock.lap();
+    XDEC_LOG_DEBUG(optimizeLog(), "  dom-cond {}ms{}", domCondMs, domCond ? " changed" : "");
     const bool merged = subPhase("phis", [&] { return simplifyPhis(function); });
     const int64_t phis = clock.lap();
     XDEC_LOG_DEBUG(optimizeLog(), "  phis {}ms{}", phis, merged ? " changed" : "");
@@ -1833,7 +2006,7 @@ class SsaOptimize final : public pass::FunctionPass {
         simplified ? " changed" : "", phis, merged ? " changed" : "", narrowMs,
         narrowed ? " changed" : "", trampMs, elidedTrampolines ? " changed" : "",
         clock.lap(), collected ? " changed" : "", function.exprCount());
-    return unflagged || propagated || simplified || smallDom || merged || narrowed ||
+    return unflagged || propagated || simplified || smallDom || domCond || merged || narrowed ||
            elidedTrampolines || collected;
   }
 };

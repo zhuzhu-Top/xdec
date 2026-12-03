@@ -147,6 +147,7 @@ class PyImage {
   [[nodiscard]] std::shared_ptr<xdec::decompile::ProgramAnalysisResult> analyzeProgram(
       const std::vector<uint64_t>& roots, std::size_t maxFunctions = 128, unsigned maxDepth = 6,
       unsigned perFunctionRounds = 4);
+  [[nodiscard]] std::vector<uint64_t> discoverRoots() const;
 
  private:
   std::shared_ptr<xdec::binary::BinaryImage> image_;

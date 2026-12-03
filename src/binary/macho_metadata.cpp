@@ -5,6 +5,7 @@
 #include <cstddef>
 #include <cstring>
 #include <format>
+#include <unordered_set>
 #include <vector>
 
 namespace xdec::binary {
@@ -784,6 +785,94 @@ void MachOMetadata::ensureObjcIndexed(const BinaryImage& image) const {
     }
     std::sort(sortedObjcMethodVas_.begin(), sortedObjcMethodVas_.end());
   });
+}
+
+std::vector<uint64_t> MachOMetadata::discoverEntryRoots(const BinaryImage& image) const {
+  std::vector<uint64_t> roots;
+  std::unordered_set<uint64_t> seen;
+  const auto addRoot = [&](uint64_t va) {
+    if (va != 0 && (va & 3ULL) == 0 && sections_.text.contains(va) && seen.insert(va).second) {
+      roots.push_back(va);
+    }
+  };
+
+  // 1. Scan `__const` sections for standard Darwin `mig_subsystem` tables
+  //    (server ptr, start, end, maxsize, reserved=0, followed by `(end-start)`
+  //    40-byte `routine_descriptor` structs on arm64).
+  for (const Section& sec : image.sections()) {
+    if (!sec.allocated || sec.size < 72 || sec.name != "__const") {
+      continue;
+    }
+    const uint64_t secEnd = sec.va + sec.size;
+    for (uint64_t va = sec.va; va + 72 <= secEnd; va += 8) {
+      const auto server = readU64(image, va);
+      if (!server || (*server & 3ULL) != 0 || !sections_.text.contains(*server)) {
+        continue;
+      }
+      const auto start = readU32(image, va + 8);
+      const auto end = readU32(image, va + 12);
+      const auto maxsize = readU32(image, va + 16);
+      const auto pad = readU32(image, va + 20);
+      const auto reserved = readU64(image, va + 24);
+      if (!start || !end || !maxsize || !pad || !reserved) {
+        continue;
+      }
+      if (*start < 100 || *end <= *start || (*end - *start) > 256 || *maxsize < 0x18 ||
+          *maxsize > 0x100000 || *pad != 0 || *reserved != 0) {
+        continue;
+      }
+      const uint64_t count = *end - *start;
+      const uint64_t tableBytes = 32 + count * 40;
+      if (va + tableBytes > secEnd) {
+        continue;
+      }
+      std::vector<uint64_t> stubs;
+      bool validTable = true;
+      for (uint64_t i = 0; i < count; ++i) {
+        const uint64_t rva = va + 32 + i * 40;
+        const auto impl = readU64(image, rva);
+        const auto stub = readU64(image, rva + 8);
+        const auto argc = readU32(image, rva + 16);
+        if (!impl || !stub || !argc || *argc > 128) {
+          validTable = false;
+          break;
+        }
+        if (*impl != 0 && ((*impl & 3ULL) != 0 || !sections_.text.contains(*impl))) {
+          validTable = false;
+          break;
+        }
+        if (*stub != 0) {
+          if ((*stub & 3ULL) != 0 || !sections_.text.contains(*stub)) {
+            validTable = false;
+            break;
+          }
+          stubs.push_back(*stub);
+        }
+      }
+      if (validTable && !stubs.empty()) {
+        for (const uint64_t s : stubs) {
+          addRoot(s);
+        }
+        va += tableBytes - 8;
+      }
+    }
+  }
+
+  // 2. `__mod_init_func` static initializers.
+  for (const Section& sec : image.sections()) {
+    if (!sec.allocated || sec.name != "__mod_init_func") {
+      continue;
+    }
+    for (uint64_t va = sec.va; va + 8 <= sec.va + sec.size; va += 8) {
+      if (const auto initPtr = readU64(image, va)) {
+        addRoot(*initPtr);
+      }
+    }
+  }
+
+  // 3. `LC_MAIN` entry point.
+  addRoot(image.entryPoint());
+  return roots;
 }
 
 }  // namespace xdec::binary

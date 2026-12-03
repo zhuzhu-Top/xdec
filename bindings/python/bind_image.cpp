@@ -289,6 +289,20 @@ std::shared_ptr<xdec::decompile::ProgramAnalysisResult> PyImage::analyzeProgram(
   return std::make_shared<xdec::decompile::ProgramAnalysisResult>(std::move(res));
 }
 
+std::vector<uint64_t> PyImage::discoverRoots() const {
+  if (const auto* machoMeta =
+          dynamic_cast<const xdec::binary::MachOMetadata*>(image_->formatMetadata())) {
+    auto roots = machoMeta->discoverEntryRoots(*image_);
+    if (!roots.empty()) {
+      return roots;
+    }
+  }
+  if (image_->entryPoint() != 0) {
+    return {image_->entryPoint()};
+  }
+  return {};
+}
+
 void bindImage(py::module_& m) {
   py::class_<xdec::decompile::CallEdge>(m, "CallEdge")
       .def_readonly("caller_va", &xdec::decompile::CallEdge::callerVa)
@@ -361,7 +375,8 @@ void bindImage(py::module_& m) {
            py::arg("callsite_facts") = std::shared_ptr<xdec::analysis::CallSiteFacts>{})
       .def("analyze_program", &PyImage::analyzeProgram, py::arg("roots"),
            py::arg("max_functions") = 128, py::arg("max_depth") = 6,
-           py::arg("per_function_rounds") = 4);
+           py::arg("per_function_rounds") = 4)
+      .def("discover_roots", &PyImage::discoverRoots);
 
   m.def(
       "decompile_from_il",

@@ -58,6 +58,63 @@ namespace {
   return false;
 }
 
+/// Matches `val + offset` (or `val - offset`, or bare `val`) where `val` is a
+/// 64-bit `Load` whose address matches `entry(reg) + ptrOff`.
+[[nodiscard]] bool matchDerefedEntryRegOffset(const il::Function& fn, il::ExprId id,
+                                              il::RegId& outReg, int64_t& outPtrOff,
+                                              int64_t& outFieldOff) noexcept {
+  if (!id.valid()) {
+    return false;
+  }
+  il::ExprId cur = id;
+  int64_t fieldOff = 0;
+  for (unsigned step = 0; step < 4 && cur.valid(); ++step) {
+    const il::Expr& e = fn.expr(cur);
+    uint64_t c = 0;
+    if (e.op == il::ExprOp::Add && e.operandCount == 2) {
+      if (fn.asConstant(e.operands[1], c)) {
+        fieldOff += static_cast<int64_t>(c);
+        cur = e.operands[0];
+        continue;
+      }
+      if (fn.asConstant(e.operands[0], c)) {
+        fieldOff += static_cast<int64_t>(c);
+        cur = e.operands[1];
+        continue;
+      }
+    } else if (e.op == il::ExprOp::Sub && e.operandCount == 2 &&
+               fn.asConstant(e.operands[1], c)) {
+      fieldOff -= static_cast<int64_t>(c);
+      cur = e.operands[0];
+      continue;
+    }
+    break;
+  }
+  const il::Expr& leaf = fn.expr(cur);
+  if (leaf.op != il::ExprOp::Value) {
+    return false;
+  }
+  const il::ValueId vid{static_cast<uint32_t>(leaf.immediate)};
+  if (!fn.hasValue(vid)) {
+    return false;
+  }
+  const il::OpId defId = fn.value(vid).definition;
+  if (!defId.valid() || !fn.hasOp(defId)) {
+    return false;
+  }
+  const il::Op& loadOp = fn.op(defId);
+  if (loadOp.code != il::OpCode::Load || !loadOp.type.isScalarInteger() ||
+      loadOp.type.bits() != 64) {
+    return false;
+  }
+  const auto loadOps = fn.operands(loadOp);
+  if (loadOps.empty() || !matchEntryRegOffset(fn, loadOps[0], outReg, outPtrOff)) {
+    return false;
+  }
+  outFieldOff = fieldOff;
+  return true;
+}
+
 /// True when `root` may compute a pointer derived from `targetReg` (through
 /// pointer-preserving ops: Add/Sub/Bitwise-mask/Casts/Select/Phi).
 [[nodiscard]] bool exprMayDerivePointer(const il::Function& function, il::ExprId root,
@@ -312,7 +369,9 @@ class ConstFoldMemory final : public pass::FunctionPass {
         if (!argReg.valid()) {
           continue;
         }
-        const int64_t factBytes = static_cast<int64_t>(mf.widthBits / 8);
+        const int64_t checkOff = mf.derefOffset.value_or(mf.offset);
+        const int64_t factBytes =
+            mf.derefOffset.has_value() ? 8 : static_cast<int64_t>(mf.widthBits / 8);
         auto& inState = factStateOnEntry[fi];
         bool changed = true;
         while (changed) {
@@ -322,7 +381,7 @@ class ConstFoldMemory final : public pass::FunctionPass {
             bool clob = (entryBits & 1u) != 0;
             bool esc = (entryBits & 2u) != 0;
             for (const il::OpId oid : function.block(bid).ops) {
-              advanceFactState(function.op(oid), argReg, mf.offset, factBytes,
+              advanceFactState(function.op(oid), argReg, checkOff, factBytes,
                                mf.isUnescapedCallerStack, clob, esc);
             }
             const uint8_t outBits =
@@ -373,14 +432,23 @@ class ConstFoldMemory final : public pass::FunctionPass {
             const auto ops = function.operands(op);
             il::RegId baseReg;
             int64_t loadOff = 0;
-            if (!ops.empty() && matchEntryRegOffset(function, ops[0], baseReg, loadOff)) {
+            int64_t ptrOff = 0;
+            const bool isDirect =
+                !ops.empty() && matchEntryRegOffset(function, ops[0], baseReg, loadOff);
+            const bool isDerefed =
+                !isDirect && !ops.empty() &&
+                matchDerefedEntryRegOffset(function, ops[0], baseReg, ptrOff, loadOff);
+            if (isDirect || isDerefed) {
               const auto memFacts = callSite->memFacts();
               for (std::size_t fi = 0; fi < memFacts.size(); ++fi) {
                 if (factClobbered[fi] || factArgRegs[fi] != baseReg) {
                   continue;
                 }
                 const analysis::ArgMemFact& mf = memFacts[fi];
-                if (mf.offset == loadOff && mf.widthBits == op.type.bits()) {
+                const bool derefMatch =
+                    isDirect ? !mf.derefOffset.has_value()
+                             : (mf.derefOffset.has_value() && *mf.derefOffset == ptrOff);
+                if (derefMatch && mf.offset == loadOff && mf.widthBits == op.type.bits()) {
                   if (const il::ExprId cloned = callSite->cloneInto(mf.expr, function);
                       cloned.valid()) {
                     subst.set(op.result, cloned);
@@ -398,8 +466,11 @@ class ConstFoldMemory final : public pass::FunctionPass {
             if (!factClobbered[fi] && factArgRegs[fi].valid()) {
               bool clob = factClobbered[fi];
               bool esc = factEscaped[fi];
-              advanceFactState(op, factArgRegs[fi], memFacts[fi].offset,
-                               static_cast<int64_t>(memFacts[fi].widthBits / 8),
+              advanceFactState(op, factArgRegs[fi],
+                               memFacts[fi].derefOffset.value_or(memFacts[fi].offset),
+                               memFacts[fi].derefOffset.has_value()
+                                   ? 8
+                                   : static_cast<int64_t>(memFacts[fi].widthBits / 8),
                                memFacts[fi].isUnescapedCallerStack, clob, esc);
               factClobbered[fi] = clob;
               factEscaped[fi] = esc;

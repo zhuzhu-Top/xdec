@@ -131,6 +131,32 @@ TEST_CASE("a biased pointer table: load64(base + index*8) - 4 and + 8",
   CHECK(addTable->entryBias == 8);
 }
 
+TEST_CASE("a biased and XORed 32-bit relative offset table matches entryBias and entryXor",
+          "[analysis][jump-table]") {
+  Fixture f;
+  const ExprId scaled = f.function.binary(ExprOp::Shl, f.anyIndex(), f.i64(2));
+  const ExprId address = f.function.binary(ExprOp::Add, scaled, f.i64(0x100089380));
+  const ExprId loaded32 = f.load32(address);
+
+  const ExprId xored =
+      f.function.binary(ExprOp::Xor, loaded32, f.function.constant(Type::integer(32), 0x55aa));
+  const ExprId biased =
+      f.function.binary(ExprOp::Sub, xored, f.function.constant(Type::integer(32), 0xdc3));
+  const ExprId sext = f.function.cast(ExprOp::SExt, Type::integer(64), biased);
+  const ExprId target = f.function.binary(ExprOp::Add, sext, f.i64(0x1000247f4));
+
+  const auto table = matchJumpTable(f.function, target);
+  REQUIRE(table.has_value());
+  CHECK(table->base == 0x100089380);
+  CHECK(table->stride == 4);
+  CHECK(table->entryBits == 32);
+  CHECK(table->relative);
+  CHECK(table->signedOffsets);
+  CHECK(table->anchor == 0x1000247f4);
+  CHECK(table->entryXor == 0x55aa);
+  CHECK(table->entryBias == static_cast<uint64_t>(-0xdc3LL));
+}
+
 TEST_CASE("a data-dependent address is not a table", "[analysis][jump-table]") {
   Fixture f;
   const ExprId address =

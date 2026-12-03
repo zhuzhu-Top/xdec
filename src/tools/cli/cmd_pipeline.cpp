@@ -827,8 +827,13 @@ int commandDecompile(std::string_view path, std::span<const std::string_view> op
     std::optional<xdec::analysis::ExecutionCoverage> executionCoverage;
     std::optional<xdec::analysis::CallSiteFacts> callSiteFacts;
     std::optional<xdec::decompile::ProgramAnalysisResult> wpaResult;
-    if (ipaFromEntry && ipaRoots.empty() && image.entryPoint() != 0) {
-      ipaRoots.push_back(image.entryPoint());
+    if (ipaFromEntry && ipaRoots.empty()) {
+      if (machoMeta != nullptr) {
+        ipaRoots = machoMeta->discoverEntryRoots(image);
+      }
+      if (ipaRoots.empty() && image.entryPoint() != 0) {
+        ipaRoots.push_back(image.entryPoint());
+      }
     }
     if (!ipaRoots.empty()) {
       xdec::decompile::ProgramAnalysisOptions wpaOpts;

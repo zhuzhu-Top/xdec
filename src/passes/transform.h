@@ -88,6 +88,11 @@ class ValueSubst {
 /// (a flags Const is not representable), but their consumers are.
 [[nodiscard]] il::ExprId foldConstants(il::Function& function, il::ExprId id);
 
+/// Path-sensitive dominating branch-condition propagation: substitutes implied
+/// boolean facts and constant equalities from unique-predecessor CondBranch
+/// edges into dominated blocks.
+[[nodiscard]] bool propagateDominatingConditions(il::Function& function);
+
 /// Rewrites FlagCond-of-FlagDef patterns into plain integer compares, the
 /// transformation that makes lazy flags pay: `subs a, b; b.eq` becomes
 /// `cmp.eq a, b`, the flag bundle ceases to exist for that use, and the

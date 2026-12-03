@@ -110,8 +110,12 @@ void bindAnalysis(py::module_& m) {
           lines.push_back(rf.argRegName + " = " + xdec::il::printExpr(f.arena(), rf.expr));
         }
         for (const auto& mf : f.memFacts()) {
-          lines.push_back("*(" + mf.argRegName + " + " + std::to_string(mf.offset) + ")[" +
-                          std::to_string(mf.widthBits) + "b] = " +
+          const std::string addr =
+              mf.derefOffset.has_value()
+                  ? ("*(*(" + mf.argRegName + " + " + std::to_string(*mf.derefOffset) + ") + " +
+                     std::to_string(mf.offset) + ")")
+                  : ("*(" + mf.argRegName + " + " + std::to_string(mf.offset) + ")");
+          lines.push_back(addr + "[" + std::to_string(mf.widthBits) + "b] = " +
                           xdec::il::printExpr(f.arena(), mf.expr));
         }
         return lines;

@@ -513,6 +513,87 @@ struct BoundedVar {
   std::vector<uint8_t> varyingBitPos;  // bit positions where this var may vary
 };
 
+/// Decomposes a pure bit-slice expression into `(base, shift, mask)` such that
+/// `expr == (base >> shift) & mask` for every runtime value of `base`.
+/// Returns `base.valid() && base != id` iff at least one slice op was peeled.
+struct BitSlice {
+  il::ExprId base;
+  unsigned shift = 0;
+  uint64_t mask = 0;
+};
+
+[[nodiscard]] BitSlice extractBitSlice(const il::Function& fn, il::ExprId id) noexcept {
+  const il::Expr& start = fn.expr(id);
+  if (!start.type.isScalarInteger() || start.type.bits() == 0 || start.type.bits() > 64) {
+    return {};
+  }
+  uint64_t mask = start.type.bits() >= 64 ? ~uint64_t{0} : lowMask(start.type.bits());
+  unsigned shift = 0;
+  il::ExprId cur = id;
+  for (unsigned step = 0; step < 8 && cur.valid(); ++step) {
+    const il::Expr& e = fn.expr(cur);
+    if (!e.type.isScalarInteger() || e.type.bits() == 0 || e.type.bits() > 64) {
+      break;
+    }
+    if (e.op == il::ExprOp::Trunc && e.operandCount == 1) {
+      const uint64_t wm = e.type.bits() >= 64 ? ~uint64_t{0} : lowMask(e.type.bits());
+      mask &= (shift >= 64 ? 0ULL : (wm >> shift));
+      cur = e.operands[0];
+      continue;
+    }
+    if (e.op == il::ExprOp::ZExt && e.operandCount == 1) {
+      const unsigned sw = fn.expr(e.operands[0]).type.bits();
+      const uint64_t wm = sw >= 64 ? ~uint64_t{0} : lowMask(sw);
+      mask &= (shift >= 64 ? 0ULL : (wm >> shift));
+      cur = e.operands[0];
+      continue;
+    }
+    if (e.op == il::ExprOp::And && e.operandCount == 2) {
+      uint64_t c = 0;
+      if (fn.asConstant(e.operands[1], c)) {
+        mask &= (shift >= 64 ? 0ULL : (c >> shift));
+        cur = e.operands[0];
+        continue;
+      }
+      if (fn.asConstant(e.operands[0], c)) {
+        mask &= (shift >= 64 ? 0ULL : (c >> shift));
+        cur = e.operands[1];
+        continue;
+      }
+    }
+    if (e.op == il::ExprOp::ShrU && e.operandCount == 2) {
+      uint64_t k = 0;
+      if (fn.asConstant(e.operands[1], k) && k < 64 && shift + k < 64) {
+        const unsigned sw = fn.expr(e.operands[0]).type.bits();
+        const uint64_t wm = sw >= 64 ? ~uint64_t{0} : lowMask(sw);
+        mask &= (wm >> (shift + k));
+        shift += static_cast<unsigned>(k);
+        cur = e.operands[0];
+        continue;
+      }
+    }
+    if (e.op == il::ExprOp::Extract && e.operandCount == 1) {
+      const unsigned lo = static_cast<unsigned>(e.immediate);
+      if (lo < 64 && shift + lo < 64) {
+        const uint64_t wm = e.type.bits() >= 64 ? ~uint64_t{0} : lowMask(e.type.bits());
+        mask &= (shift >= 64 ? 0ULL : (wm >> shift));
+        shift += lo;
+        cur = e.operands[0];
+        continue;
+      }
+    }
+    break;
+  }
+  if (cur == id || !cur.valid()) {
+    return {};
+  }
+  const il::Type baseTy = fn.expr(cur).type;
+  if (!baseTy.isScalarInteger() || baseTy.bits() == 0 || baseTy.bits() > 64) {
+    return {};
+  }
+  return BitSlice{cur, shift, mask};
+}
+
 }  // namespace
 
 std::optional<uint64_t> tryFoldSmallDomainConstant(const il::Function& function, il::ExprId root,
@@ -640,22 +721,115 @@ std::optional<uint64_t> tryFoldSmallDomainConstant(const il::Function& function,
     return std::nullopt;
   }
 
-  const uint64_t totalStates = uint64_t{1} << totalVaryingBits;
+  // Correlated bit-slice grouping: when multiple cut leaves are pure bit-slices
+  // of the exact same base expression `X` (e.g. `trunc1(X >> 7)` and
+  // `(X >> 4) & 0xf` in a 4-bit sign-extension idiom), enumerate over the union
+  // of read bits of `X` once and derive every slice from that shared concrete
+  // value of `X`. This preserves exact bit correlation and strictly shrinks
+  // the state space without losing soundness.
+  struct SharedBaseGroup {
+    il::ExprId baseId;
+    uint64_t oneMask = 0;
+    std::vector<uint8_t> varyingBitPos;
+  };
+  struct VarBinding {
+    int groupIdx = -1;  // >= 0 iff derived from `groups[groupIdx]`
+    unsigned shift = 0;
+    uint64_t mask = 0;
+  };
+  std::vector<SharedBaseGroup> groups;
+  std::vector<VarBinding> varBindings(vars.size());
+  std::unordered_map<uint32_t, std::vector<std::size_t>> slicesByBase;
+  std::vector<BitSlice> slices(vars.size());
+  for (std::size_t vi = 0; vi < vars.size(); ++vi) {
+    slices[vi] = extractBitSlice(function, vars[vi].exprId);
+    if (slices[vi].base.valid()) {
+      slicesByBase[slices[vi].base.index()].push_back(vi);
+    }
+  }
+  unsigned effectiveVaryingBits = 0;
+  for (const auto& [baseIdx, members] : slicesByBase) {
+    if (members.size() < 2) {
+      continue;
+    }
+    const il::ExprId baseId = slices[members[0]].base;
+    const KnownBits baseKb = computeKnownBits(function, baseId, 6);
+    if (baseKb.width == 0 || baseKb.hasConflict()) {
+      continue;
+    }
+    const uint64_t baseVarying = baseKb.widthMask() & ~(baseKb.zero | baseKb.one);
+    uint64_t neededBits = 0;
+    bool overflow = false;
+    for (const std::size_t vi : members) {
+      if (slices[vi].shift >= 64) {
+        overflow = true;
+        break;
+      }
+      neededBits |= (slices[vi].mask << slices[vi].shift);
+    }
+    if (overflow) {
+      continue;
+    }
+    const uint64_t groupVarying = neededBits & baseVarying;
+    if (static_cast<unsigned>(std::popcount(groupVarying)) > maxVaryingBits) {
+      continue;
+    }
+    SharedBaseGroup g;
+    g.baseId = baseId;
+    g.oneMask = baseKb.one & neededBits;
+    for (unsigned b = 0; b < baseKb.width; ++b) {
+      if (groupVarying & (uint64_t{1} << b)) {
+        g.varyingBitPos.push_back(static_cast<uint8_t>(b));
+      }
+    }
+    const int gIdx = static_cast<int>(groups.size());
+    effectiveVaryingBits += static_cast<unsigned>(g.varyingBitPos.size());
+    groups.push_back(std::move(g));
+    for (const std::size_t vi : members) {
+      varBindings[vi] = VarBinding{gIdx, slices[vi].shift, slices[vi].mask};
+    }
+  }
+  for (std::size_t vi = 0; vi < vars.size(); ++vi) {
+    if (varBindings[vi].groupIdx < 0) {
+      effectiveVaryingBits += static_cast<unsigned>(vars[vi].varyingBitPos.size());
+    }
+  }
+  if (effectiveVaryingBits > maxVaryingBits) {
+    return std::nullopt;
+  }
+
+  const uint64_t totalStates = uint64_t{1} << effectiveVaryingBits;
   std::vector<uint64_t> values(dag.size(), 0);
+  std::vector<uint64_t> groupValues(groups.size(), 0);
   std::vector<uint64_t> varValues(vars.size(), 0);
 
   uint64_t expected = 0;
   for (uint64_t state = 0; state < totalStates; ++state) {
     unsigned bitCursor = 0;
-    for (std::size_t vi = 0; vi < vars.size(); ++vi) {
-      uint64_t v = vars[vi].oneMask;
-      for (const uint8_t pos : vars[vi].varyingBitPos) {
+    for (std::size_t gi = 0; gi < groups.size(); ++gi) {
+      uint64_t v = groups[gi].oneMask;
+      for (const uint8_t pos : groups[gi].varyingBitPos) {
         if ((state >> bitCursor) & 1ULL) {
           v |= (uint64_t{1} << pos);
         }
         ++bitCursor;
       }
-      varValues[vi] = v;
+      groupValues[gi] = v;
+    }
+    for (std::size_t vi = 0; vi < vars.size(); ++vi) {
+      if (varBindings[vi].groupIdx >= 0) {
+        const uint64_t bv = groupValues[static_cast<std::size_t>(varBindings[vi].groupIdx)];
+        varValues[vi] = (bv >> varBindings[vi].shift) & varBindings[vi].mask;
+      } else {
+        uint64_t v = vars[vi].oneMask;
+        for (const uint8_t pos : vars[vi].varyingBitPos) {
+          if ((state >> bitCursor) & 1ULL) {
+            v |= (uint64_t{1} << pos);
+          }
+          ++bitCursor;
+        }
+        varValues[vi] = v;
+      }
     }
 
     for (std::size_t ni = 0; ni < dag.size(); ++ni) {

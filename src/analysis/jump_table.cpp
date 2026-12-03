@@ -117,6 +117,51 @@ struct TableAddress {
   return matchTableAddress(function, operands[0], entryBits / 8, resolve);
 }
 
+/// Strips outer constant additive bias (`+ c`, `- c`) and optional inner
+/// constant XOR (`^ m`) from a loaded table-entry expression, producing
+/// `((entry ^ outXor) + outBias)`.
+[[nodiscard]] il::ExprId unwrapEntryTransform(const il::Function& function, il::ExprId id,
+                                              const ConstantResolver& resolve, uint64_t& outBias,
+                                              uint64_t& outXor) {
+  outBias = 0;
+  outXor = 0;
+  il::ExprId cur = id;
+  for (unsigned step = 0; step < 4 && cur.valid(); ++step) {
+    const il::Expr& e = function.expr(cur);
+    uint64_t c = 0;
+    if (e.op == il::ExprOp::Add && e.operandCount == 2) {
+      if (singleValueOf(function, resolve, e.operands[1], c)) {
+        outBias += c;
+        cur = e.operands[0];
+        continue;
+      }
+      if (singleValueOf(function, resolve, e.operands[0], c)) {
+        outBias += c;
+        cur = e.operands[1];
+        continue;
+      }
+    } else if (e.op == il::ExprOp::Sub && e.operandCount == 2 &&
+               singleValueOf(function, resolve, e.operands[1], c)) {
+      outBias -= c;
+      cur = e.operands[0];
+      continue;
+    } else if (e.op == il::ExprOp::Xor && e.operandCount == 2) {
+      if (singleValueOf(function, resolve, e.operands[1], c)) {
+        outXor ^= c;
+        cur = e.operands[0];
+        break;  // Only allow add/sub outside xor so `(entry ^ xor) + bias` stays exact.
+      }
+      if (singleValueOf(function, resolve, e.operands[0], c)) {
+        outXor ^= c;
+        cur = e.operands[1];
+        break;
+      }
+    }
+    break;
+  }
+  return cur;
+}
+
 }  // namespace
 
 std::optional<JumpTable> matchJumpTable(const il::Function& function, il::ExprId target,
@@ -139,32 +184,46 @@ std::optional<JumpTable> matchJumpTable(const il::Function& function, il::ExprId
       const il::ExprId offset = expr.operands[arm ^ 1];
       const il::Expr& offsetExpr = function.expr(offset);
 
-      // anchor + sext(load32(..)): signed entries, unshifted.
+      // anchor + sext((load32(..) ^ xor) ± bias): signed entries, unshifted.
       if (offsetExpr.op == il::ExprOp::SExt && offsetExpr.operandCount == 1) {
+        uint64_t entryBias = 0;
+        uint64_t entryXor = 0;
+        const il::ExprId innerLoad =
+            unwrapEntryTransform(function, offsetExpr.operands[0], resolve, entryBias, entryXor);
         uint32_t entryBits = 0;
         bool signedEntries = false;
-        if (auto address =
-                loadTable(function, offsetExpr.operands[0], entryBits, signedEntries, resolve)) {
+        if (auto address = loadTable(function, innerLoad, entryBits, signedEntries, resolve)) {
           if (entryBits == 32) {
             return JumpTable{address->base, address->stride, entryBits,
                              /*relative=*/true, anchor, /*signedOffsets=*/true,
-                             /*offsetShift=*/0, address->index};
+                             /*offsetShift=*/0, address->index, entryBias, entryXor};
           }
         }
       }
 
-      // anchor + (extend(loadW(..)) << k): packed small entries.
+      // anchor + (extend((loadW(..) ^ xor) ± bias) << k): packed small entries.
       if (offsetExpr.op == il::ExprOp::Shl && offsetExpr.operandCount == 2) {
         uint64_t shift = 0;
         if (function.asConstant(offsetExpr.operands[1], shift) && shift <= 4) {
+          uint64_t entryBias = 0;
+          uint64_t entryXor = 0;
+          const il::Expr& extExpr = function.expr(offsetExpr.operands[0]);
+          const bool hasExt =
+              (extExpr.op == il::ExprOp::ZExt || extExpr.op == il::ExprOp::SExt) &&
+              extExpr.operandCount == 1;
+          const il::ExprId innerArg = hasExt ? extExpr.operands[0] : offsetExpr.operands[0];
+          const il::ExprId innerLoad =
+              unwrapEntryTransform(function, innerArg, resolve, entryBias, entryXor);
           uint32_t entryBits = 0;
           bool signedEntries = false;
-          if (auto address =
-                  loadTable(function, offsetExpr.operands[0], entryBits, signedEntries, resolve)) {
+          if (auto address = loadTable(function, innerLoad, entryBits, signedEntries, resolve)) {
+            if (hasExt && extExpr.op == il::ExprOp::SExt) {
+              signedEntries = true;
+            }
             if (entryBits == 8 || entryBits == 16 || entryBits == 32) {
               return JumpTable{address->base, address->stride, entryBits,
                                /*relative=*/true, anchor, signedEntries,
-                               static_cast<uint32_t>(shift), address->index};
+                               static_cast<uint32_t>(shift), address->index, entryBias, entryXor};
             }
           }
         }

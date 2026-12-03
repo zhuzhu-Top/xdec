@@ -214,4 +214,50 @@ TEST_CASE("CallSiteFacts survives sub-call that does not receive caller stack po
   CHECK(c == 0x2222ULL);
 }
 
+TEST_CASE("CallSiteFacts extracts and folds 2-level nested caller stack-struct fields",
+          "[analysis][callsite_facts]") {
+  Function caller(Arch::AArch64, xdec::test::arm64Registers(), 0x1000);
+  const BlockId cb0 = caller.createBlock(0x1000);
+  const Type u32 = Type::integer(32);
+  const Type u64 = Type::integer(64);
+  const ExprId sp = caller.entryReg(caller.registers().find("sp"));
+  const ExprId outerPtr = caller.binary(ExprOp::Sub, sp, caller.constant(u64, 0xc0));
+  const ExprId innerPtr = caller.binary(ExprOp::Sub, sp, caller.constant(u64, 0x1a10));
+
+  // *innerPtr = 0x1a33; *outerPtr = innerPtr; call(outerPtr);
+  caller.appendStore(cb0, 0x1004, u32, innerPtr, caller.constant(u32, 0x1a33));
+  caller.appendStore(cb0, 0x1008, u64, outerPtr, innerPtr);
+  const OpId callOp = caller.appendCall(cb0, 0x1010, caller.constant(u64, 0x2000), u64);
+  const std::array<ExprId, 2> callArgs = {caller.constant(u64, 0x2000), outerPtr};
+  caller.setOperands(callOp, callArgs);
+  caller.appendReturn(cb0, 0x1014);
+  caller.setMaturity(Maturity::Ssa);
+
+  const CallSiteFacts facts = extractCallSiteFacts(caller, 0x1010);
+  REQUIRE(facts.findMemFact("x0", 0, 32, /*derefOffset=*/0) != nullptr);
+
+  // Callee loads `p = *(x0 + 0)` then `v = *(p + 0)` -> folds to 0x1a33!
+  Function callee(Arch::AArch64, xdec::test::arm64Registers(), 0x2000);
+  const BlockId b0 = callee.createBlock(0x2000);
+  const ExprId x0 = callee.entryReg(callee.registers().find("x0"));
+  const ValueId p = callee.appendLoad(b0, 0x2000, u64, x0);
+  const ValueId v = callee.appendLoad(b0, 0x2004, u32, callee.valueRef(p));
+  const OpId retOp = callee.appendReturn(b0, 0x2008);
+  const std::array<ExprId, 1> retArgs = {callee.valueRef(v)};
+  callee.setOperands(retOp, retArgs);
+  callee.setMaturity(Maturity::Ssa);
+
+  xdec::pass::Manager manager;
+  manager.setCallSiteFacts(&facts);
+  auto cfm = xdec::passes::makeConstFoldMemoryPass();
+  xdec::pass::Pass* pipeline[] = {cfm.get()};
+  REQUIRE(manager.run(callee, pipeline).hasValue());
+
+  const auto retOps = callee.operands(callee.op(retOp));
+  REQUIRE(retOps.size() == 1);
+  uint64_t val = 0;
+  REQUIRE(callee.asConstant(retOps[0], val));
+  CHECK(val == 0x1a33ULL);
+}
+
 }  // namespace

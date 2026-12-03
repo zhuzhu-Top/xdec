@@ -144,6 +144,26 @@ TEST_CASE("tryFoldSmallDomainConstant collapses opaque constants over bounded-bi
     const ExprId nonConst = f.binary(ExprOp::Add, small, f.constant(u32, 5));
     CHECK_FALSE(xdec::analysis::tryFoldSmallDomainConstant(f, nonConst).has_value());
   }
+
+  SECTION("Correlated bit-slices of same base preserve exact sign-extension range") {
+    // s = (-(bool)(x32 >> 7) & ~0xf) | ((x32 >> 4) & 0xf)  == sext4((x32 >> 4) & 0xf) in [-8..7].
+    // Over exact [-8..7], (s >= -8 && s <= 7) is ALWAYS 1, whereas treating bit7 and bits4..7
+    // independently would allow s == -16 and fail!
+    const ExprId bit7 =
+        f.cast(ExprOp::Trunc, Type::integer(1), f.binary(ExprOp::ShrU, x32, f.constant(u32, 7)));
+    const ExprId hiMask =
+        f.binary(ExprOp::And, f.unary(ExprOp::Neg, f.cast(ExprOp::ZExt, u32, bit7)),
+                 f.constant(u32, 0xfffffff0u));
+    const ExprId lo4 = f.binary(ExprOp::And, f.binary(ExprOp::ShrU, x32, f.constant(u32, 4)),
+                                f.constant(u32, 0xf));
+    const ExprId s = f.binary(ExprOp::Or, hiMask, lo4);
+    const ExprId inRange = f.binary(
+        ExprOp::And, f.binary(ExprOp::CmpLeS, f.constant(u32, static_cast<uint32_t>(-8)), s),
+        f.binary(ExprOp::CmpLeS, s, f.constant(u32, 7)));
+    const auto folded = xdec::analysis::tryFoldSmallDomainConstant(f, inRange);
+    REQUIRE(folded.has_value());
+    CHECK(*folded == 1ULL);
+  }
 }
 
 }  // namespace

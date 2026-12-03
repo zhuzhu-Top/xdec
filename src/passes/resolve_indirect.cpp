@@ -1003,11 +1003,12 @@ class ResolveIndirect final : public pass::FunctionPass {
     for (std::size_t at = 0; at < width; ++at) {
       entry |= static_cast<uint64_t>(bytes[at]) << (at * 8);
     }
+    const uint64_t decoded = (entry ^ table.entryXor) + table.entryBias;
     const uint64_t offset =
-        (table.signedOffsets ? static_cast<uint64_t>(signExtend(entry, table.entryBits))
-                             : entry)
+        (table.signedOffsets ? static_cast<uint64_t>(signExtend(decoded, table.entryBits))
+                             : zeroExtend(decoded, table.entryBits))
         << table.offsetShift;
-    const uint64_t va = table.relative ? table.anchor + offset : (entry + table.entryBias);
+    const uint64_t va = table.relative ? table.anchor + offset : decoded;
     if (va % 4 != 0) {
       return kNoTarget;
     }

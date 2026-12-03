@@ -65,9 +65,12 @@ struct JumpTable {
   /// (absent for a bare base constant). Emission uses it as the switch
   /// selector; resolution deliberately never looks at it.
   il::ExprId index{};
-  /// Pointer tables only: constant bias added to each loaded 64-bit entry
-  /// (`load64(base + index*stride) + entryBias`, e.g. `sub x10, x9, #4` -> `-4`).
+  /// Constant XOR mask and additive bias applied to each loaded entry before
+  /// sign/zero extension (`((entry ^ entryXor) + entryBias)`):
+  ///   - Pointer tables: `load64(base + index*stride) + entryBias`
+  ///   - Offset tables:  `anchor + sext(((load32(...) ^ entryXor) + entryBias))`
   uint64_t entryBias = 0;
+  uint64_t entryXor = 0;
 };
 
 /// Matches `target` (an IndirectBranch's operand) against the table families

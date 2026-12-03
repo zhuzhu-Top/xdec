@@ -33,6 +33,10 @@ namespace xdec::analysis {
 /// `EntryReg` leaves naming the callee's ABI argument registers.
 struct ArgMemFact {
   std::string argRegName;
+  /// When set, this fact describes a 2-level dereference
+  /// `*(*(entry(argRegName) + *derefOffset) + offset)`; otherwise it describes
+  /// the direct 1-level field `*(entry(argRegName) + offset)`.
+  std::optional<int64_t> derefOffset;
   int64_t offset = 0;
   unsigned widthBits = 0;
   il::ExprId expr;
@@ -62,8 +66,9 @@ class CallSiteFacts {
   [[nodiscard]] std::span<const ArgRegFact> regFacts() const noexcept { return regFacts_; }
   [[nodiscard]] bool empty() const noexcept { return memFacts_.empty() && regFacts_.empty(); }
 
-  [[nodiscard]] const ArgMemFact* findMemFact(std::string_view argRegName, int64_t offset,
-                                              unsigned widthBits) const noexcept;
+  [[nodiscard]] const ArgMemFact* findMemFact(
+      std::string_view argRegName, int64_t offset, unsigned widthBits,
+      std::optional<int64_t> derefOffset = std::nullopt) const noexcept;
   [[nodiscard]] const ArgRegFact* findRegFact(std::string_view argRegName) const noexcept;
 
   /// Clones `arenaExpr` from `arena()` into `dst`, rebinding each `EntryReg`
