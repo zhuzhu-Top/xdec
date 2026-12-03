@@ -10,6 +10,7 @@
 #pragma once
 
 #include <cstdint>
+#include <optional>
 
 #include "xdec/il/expr.h"
 #include "xdec/il/function.h"
@@ -47,5 +48,18 @@ struct KnownBits {
 /// expression hops; safe on phi cycles).
 [[nodiscard]] KnownBits computeKnownBits(const il::Function& function, il::ExprId id,
                                          unsigned maxDepth = 16);
+
+/// Provably sound small-domain exhaustive constant folder.
+///
+/// Finds a pure scalar-integer cut of `root` whose leaves are constants or
+/// subexpressions with bounded unknown bits (`popcount(varyingBits)` summed
+/// across all leaves `<= maxVaryingBits`, default 8 -> at most 256 states).
+/// Evaluates `root` over the complete Cartesian product of all legal bit
+/// assignments (a strict superset of all possible runtime inputs) with early
+/// exit on the first mismatch. Returns the constant value iff every single
+/// assignment produces the exact same result; otherwise returns `std::nullopt`.
+[[nodiscard]] std::optional<uint64_t> tryFoldSmallDomainConstant(
+    const il::Function& function, il::ExprId root, unsigned maxVaryingBits = 8,
+    unsigned maxNodes = 96);
 
 }  // namespace xdec::analysis

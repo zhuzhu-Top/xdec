@@ -195,3 +195,19 @@ TEST_CASE("arm64e adrp+add+ldr stub decodes to the GOT slot", "[analysis][plt-st
   REQUIRE(got.has_value());
   CHECK(*got == gotVa);
 }
+
+TEST_CASE("iOS Mach-O nop + ldr literal + br stub decodes to the lazy symbol slot",
+          "[analysis][plt-stub]") {
+  Bytes image;
+  // Real absd stub shape at 0x10007efe8:
+  //   0x10007efe8: d503201f  nop
+  //   0x10007efec: 58148470  ldr x16, #0x1000a8078
+  //   0x10007eff0: d61f0200  br x16
+  image.word(0x10007efe8, 0xd503201fu);
+  image.word(0x10007efec, 0x58148470u);
+  image.word(0x10007eff0, 0xd61f0200u);
+
+  const std::optional<uint64_t> got = pltGotSlot(image.reader(), 0x10007efe8);
+  REQUIRE(got.has_value());
+  CHECK(*got == 0x1000a8078ULL);
+}

@@ -12,6 +12,7 @@
 #include <vector>
 
 #include "xdec/analysis/call_abi.h"
+#include "xdec/analysis/known_bits.h"
 #include "xdec/il/ceval.h"
 #include "xdec/il/function.h"
 #include "xdec/obs/log.h"
@@ -1672,6 +1673,99 @@ bool elidePhiTrampolines(il::Function& function) {
   return anyChanged;
 }
 
+/// Top-down exhaustive folding of opaque constants over small-domain variables
+/// (`popcount(varyingBits) <= 8`). Checks maximal subexpressions first and
+/// memoizes per ExprId so every expression node in the function is tested at
+/// most once.
+[[nodiscard]] bool foldSmallDomainConstants(il::Function& function) {
+  std::unordered_map<uint32_t, il::ExprId> memo;
+
+  auto rewrite = [&](auto& self, il::ExprId id) -> il::ExprId {
+    if (!id.valid()) {
+      return id;
+    }
+    if (const auto it = memo.find(id.index()); it != memo.end()) {
+      return it->second;
+    }
+    const il::Expr e = function.expr(id);
+    if (e.operandCount == 0) {
+      memo[id.index()] = id;
+      return id;
+    }
+    if (e.type.isScalarInteger() && e.type.bits() > 0 && e.type.bits() <= 64) {
+      if (const auto cval = analysis::tryFoldSmallDomainConstant(function, id)) {
+        const il::ExprId c = function.constant(e.type, *cval);
+        memo[id.index()] = c;
+        return c;
+      }
+    }
+    il::ExprId kids[3]{};
+    bool anyChildChanged = false;
+    for (unsigned i = 0; i < e.operandCount; ++i) {
+      kids[i] = self(self, e.operands[i]);
+      anyChildChanged |= kids[i] != e.operands[i];
+    }
+    if (!anyChildChanged) {
+      memo[id.index()] = id;
+      return id;
+    }
+    il::ExprId rebuilt = id;
+    if (e.operandCount == 1) {
+      switch (e.op) {
+        case il::ExprOp::ZExt:
+        case il::ExprOp::SExt:
+        case il::ExprOp::Trunc:
+        case il::ExprOp::Bitcast:
+          rebuilt = function.cast(e.op, e.type, kids[0]);
+          break;
+        case il::ExprOp::Extract:
+          rebuilt = function.extract(e.type, kids[0], static_cast<unsigned>(e.immediate));
+          break;
+        case il::ExprOp::FlagCond:
+        case il::ExprOp::FlagBit:
+        case il::ExprOp::FlagDef:
+          rebuilt = id;
+          break;
+        default:
+          rebuilt = function.unary(e.op, kids[0]);
+          break;
+      }
+    } else if (e.operandCount == 2) {
+      if (e.op == il::ExprOp::Concat) {
+        rebuilt = function.concat(e.type, kids[0], kids[1]);
+      } else if (e.op != il::ExprOp::FlagDef) {
+        rebuilt = function.binary(e.op, kids[0], kids[1]);
+      }
+    } else if (e.operandCount == 3 && e.op == il::ExprOp::Select) {
+      rebuilt = function.select(kids[0], kids[1], kids[2]);
+    }
+    memo[id.index()] = rebuilt;
+    return rebuilt;
+  };
+
+  bool changed = false;
+  for (const il::BlockId blockId : function.blockHandles()) {
+    for (const il::OpId opId : function.block(blockId).ops) {
+      const auto operands = function.operands(function.op(opId));
+      if (operands.empty()) {
+        continue;
+      }
+      std::vector<il::ExprId> rewritten(operands.begin(), operands.end());
+      bool opChanged = false;
+      for (il::ExprId& operand : rewritten) {
+        const il::ExprId next = rewrite(rewrite, operand);
+        opChanged |= next != operand;
+        operand = next;
+      }
+      if (opChanged) {
+        function.setOperands(opId, rewritten);
+        changed = true;
+      }
+    }
+  }
+  return changed;
+}
+
 class SsaOptimize final : public pass::FunctionPass {
  public:
   explicit SsaOptimize(std::string name)
@@ -1707,6 +1801,10 @@ class SsaOptimize final : public pass::FunctionPass {
     const bool simplified = subPhase("algebra", [&] { return simplifyAlgebra(function); });
     const int64_t algebra = clock.lap();
     XDEC_LOG_DEBUG(optimizeLog(), "  algebra {}ms{}", algebra, simplified ? " changed" : "");
+    const bool smallDom =
+        subPhase("small-domain", [&] { return foldSmallDomainConstants(function); });
+    const int64_t smallDomMs = clock.lap();
+    XDEC_LOG_DEBUG(optimizeLog(), "  small-domain {}ms{}", smallDomMs, smallDom ? " changed" : "");
     const bool merged = subPhase("phis", [&] { return simplifyPhis(function); });
     const int64_t phis = clock.lap();
     XDEC_LOG_DEBUG(optimizeLog(), "  phis {}ms{}", phis, merged ? " changed" : "");
@@ -1735,7 +1833,7 @@ class SsaOptimize final : public pass::FunctionPass {
         simplified ? " changed" : "", phis, merged ? " changed" : "", narrowMs,
         narrowed ? " changed" : "", trampMs, elidedTrampolines ? " changed" : "",
         clock.lap(), collected ? " changed" : "", function.exprCount());
-    return unflagged || propagated || simplified || merged || narrowed ||
+    return unflagged || propagated || simplified || smallDom || merged || narrowed ||
            elidedTrampolines || collected;
   }
 };

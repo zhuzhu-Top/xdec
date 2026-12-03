@@ -74,4 +74,76 @@ TEST_CASE("KnownBits tracks bitwise, shift, add/sub, and cast invariants", "[ana
   }
 }
 
+TEST_CASE("tryFoldSmallDomainConstant collapses opaque constants over bounded-bit cuts",
+          "[analysis][known_bits]") {
+  Function f(xdec::Arch::AArch64, xdec::test::arm64Registers(), 0x1000);
+  const Type u32 = Type::integer(32);
+  const Type u64 = Type::integer(64);
+  const ExprId x = f.entryReg(f.registers().find("x0"));
+  const ExprId x32 = f.cast(ExprOp::Trunc, u32, x);
+
+  SECTION("6-bit varying magic-division opaque constant (absd shape) folds to 0x93") {
+    // v = (x32 ^ 0xb4b40992) | 0xffffff81 -> 6 varying bits (64 states)
+    const ExprId v = f.binary(
+        ExprOp::Or, f.binary(ExprOp::Xor, x32, f.constant(u32, 0xb4b40992u)),
+        f.constant(u32, 0xffffff81u));
+    const ExprId prod = f.binary(ExprOp::Mul, f.cast(ExprOp::SExt, u64, v),
+                                 f.constant(u64, 0xffffffffb425ed09ULL));
+    const ExprId c3 = f.binary(
+        ExprOp::Add,
+        f.binary(ExprOp::Add,
+                 f.cast(ExprOp::Trunc, u32, f.binary(ExprOp::ShrU, prod, f.constant(u64, 63))),
+                 f.binary(ExprOp::ShrS,
+                          f.cast(ExprOp::Trunc, u32,
+                                 f.binary(ExprOp::ShrU, prod, f.constant(u64, 32))),
+                          f.constant(u32, 3))),
+        f.constant(u32, 0x59));
+    const ExprId c6 = f.cast(ExprOp::Trunc, Type::integer(8), c3);
+    const ExprId c5 = f.binary(
+        ExprOp::Add,
+        f.cast(ExprOp::Trunc, u32,
+               f.binary(ExprOp::ShrU,
+                        f.binary(ExprOp::Mul, f.cast(ExprOp::SExt, u64, c6),
+                                 f.constant(u64, 0xffffffff82082083ULL)),
+                        f.constant(u64, 32))),
+        f.cast(ExprOp::SExt, u32, c6));
+    const ExprId rem = f.binary(
+        ExprOp::And,
+        f.binary(ExprOp::Add, c3,
+                 f.binary(ExprOp::Add,
+                          f.binary(ExprOp::Mul, f.binary(ExprOp::ShrU, c5, f.constant(u32, 5)),
+                                   f.constant(u32, 0xffffffc1u)),
+                          f.binary(ExprOp::Mul, f.binary(ExprOp::ShrU, c5, f.constant(u32, 31)),
+                                   f.constant(u32, 0xffffffc1u)))),
+        f.constant(u32, 0xff));
+    const ExprId q = f.cast(
+        ExprOp::Trunc, u32,
+        f.binary(ExprOp::ShrU,
+                 f.binary(ExprOp::Mul, f.cast(ExprOp::ZExt, u64, rem),
+                          f.constant(u64, 0x38e38e39ULL)),
+                 f.constant(u64, 36)));
+    const ExprId idx = f.binary(
+        ExprOp::Sub,
+        f.binary(ExprOp::And,
+                 f.binary(ExprOp::Or,
+                          f.binary(ExprOp::Add,
+                                   f.binary(ExprOp::Mul, f.binary(ExprOp::Mul, v, q),
+                                            f.constant(u32, 0xffffffb0u)),
+                                   f.constant(u32, 0x20)),
+                          f.constant(u32, 0xffffff8fu)),
+                 f.constant(u32, 0xfe)),
+        f.constant(u32, 0x1b));
+
+    const auto folded = xdec::analysis::tryFoldSmallDomainConstant(f, idx);
+    REQUIRE(folded.has_value());
+    CHECK(*folded == 0x93ULL);
+  }
+
+  SECTION("Non-constant expression over small domain returns nullopt") {
+    const ExprId small = f.binary(ExprOp::And, x32, f.constant(u32, 0x0f));
+    const ExprId nonConst = f.binary(ExprOp::Add, small, f.constant(u32, 5));
+    CHECK_FALSE(xdec::analysis::tryFoldSmallDomainConstant(f, nonConst).has_value());
+  }
+}
+
 }  // namespace

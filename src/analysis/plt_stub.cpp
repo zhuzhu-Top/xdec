@@ -91,6 +91,36 @@ constexpr unsigned kMaxBranchIslandHops = 16;
   return uint64_t{field(word, 21, 10)} * 8;
 }
 
+// LDR Xt, #imm19 (64-bit PC-relative literal): opc=01, 011, V=0, 00, imm19, Rt.
+[[nodiscard]] bool isLdrLiteral64(uint32_t word) noexcept {
+  return (word & 0xff000000u) == 0x58000000u;
+}
+
+[[nodiscard]] int64_t ldrLiteralOffset(uint32_t word) noexcept {
+  const uint32_t imm19 = field(word, 23, 5);
+  const int32_t signExtended = static_cast<int32_t>(imm19 << 13) >> 13;
+  return static_cast<int64_t>(signExtended) << 2;
+}
+
+[[nodiscard]] uint32_t ldrLiteralDestReg(uint32_t word) noexcept { return field(word, 4, 0); }
+
+// BR Xn / BRAAZ Xn / BRABZ Xn / BRAA Xn, Xm / BRAB Xn, Xm.
+[[nodiscard]] bool isIndirectBranchToReg(uint32_t word, uint32_t reg) noexcept {
+  if ((word & 0xfffffc1fu) == 0xd61f0000u && field(word, 9, 5) == reg) {
+    return true;  // BR Xn
+  }
+  if ((word & 0xfffff81fu) == 0xd61f081fu && field(word, 9, 5) == reg) {
+    return true;  // BRAAZ / BRABZ Xn
+  }
+  if ((word & 0xfffff800u) == 0xd71f0800u && field(word, 9, 5) == reg) {
+    return true;  // BRAA / BRAB Xn, Xm
+  }
+  return false;
+}
+
+// NOP: 0xd503201f.
+[[nodiscard]] bool isNop(uint32_t word) noexcept { return word == 0xd503201fu; }
+
 struct StubDecode {
   std::optional<uint64_t> gotSlot;
   std::optional<uint64_t> objcSelectorSlot;
@@ -108,9 +138,18 @@ struct StubDecode {
     }
     visited.push_back(stubVa);
 
-    const std::optional<uint32_t> w0 = readInsn(reader, stubVa);
+    std::optional<uint32_t> w0 = readInsn(reader, stubVa);
     if (!w0.has_value()) {
       return {};
+    }
+    // iOS arm64 Mach-O `__stubs` entries commonly pad with a leading `nop`
+    // (`nop; ldr x16, #literal; br x16`).
+    if (isNop(*w0)) {
+      stubVa += 4;
+      w0 = readInsn(reader, stubVa);
+      if (!w0.has_value()) {
+        return {};
+      }
     }
     if (isUncondBranch(*w0)) {
       stubVa = branchTarget(stubVa, *w0);
@@ -118,7 +157,17 @@ struct StubDecode {
     }
 
     const std::optional<uint32_t> w1 = readInsn(reader, stubVa + 4);
-    if (!w1.has_value() || !isAdrp(*w0)) {
+    if (!w1.has_value()) {
+      return {};
+    }
+
+    // Classic iOS arm64 Mach-O stub: `ldr x16, #literal; br x16`.
+    if (isLdrLiteral64(*w0) && isIndirectBranchToReg(*w1, ldrLiteralDestReg(*w0))) {
+      const uint64_t slot = stubVa + static_cast<uint64_t>(ldrLiteralOffset(*w0));
+      return StubDecode{slot, selectorSlot};
+    }
+
+    if (!isAdrp(*w0)) {
       return {};
     }
 

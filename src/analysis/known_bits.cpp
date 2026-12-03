@@ -1,6 +1,9 @@
 #include "xdec/analysis/known_bits.h"
 
+#include <bit>
+#include <unordered_map>
 #include <unordered_set>
+#include <vector>
 
 #include "xdec/support/bits.h"
 
@@ -254,6 +257,432 @@ namespace {
 KnownBits computeKnownBits(const il::Function& function, il::ExprId id, unsigned maxDepth) {
   std::unordered_set<uint32_t> active;
   return computeRec(function, id, 0, maxDepth, active);
+}
+
+namespace {
+
+[[nodiscard]] bool isPureSmallDomainOp(il::ExprOp op) noexcept {
+  switch (op) {
+    case il::ExprOp::Const:
+    case il::ExprOp::Add:
+    case il::ExprOp::Sub:
+    case il::ExprOp::Mul:
+    case il::ExprOp::MulHiU:
+    case il::ExprOp::MulHiS:
+    case il::ExprOp::DivU:
+    case il::ExprOp::DivS:
+    case il::ExprOp::RemU:
+    case il::ExprOp::RemS:
+    case il::ExprOp::Neg:
+    case il::ExprOp::And:
+    case il::ExprOp::Or:
+    case il::ExprOp::Xor:
+    case il::ExprOp::Not:
+    case il::ExprOp::Shl:
+    case il::ExprOp::ShrU:
+    case il::ExprOp::ShrS:
+    case il::ExprOp::RotR:
+    case il::ExprOp::RotL:
+    case il::ExprOp::CmpEq:
+    case il::ExprOp::CmpNe:
+    case il::ExprOp::CmpLtU:
+    case il::ExprOp::CmpLeU:
+    case il::ExprOp::CmpLtS:
+    case il::ExprOp::CmpLeS:
+    case il::ExprOp::ZExt:
+    case il::ExprOp::SExt:
+    case il::ExprOp::Trunc:
+    case il::ExprOp::Extract:
+    case il::ExprOp::Concat:
+    case il::ExprOp::Bitcast:
+    case il::ExprOp::Clz:
+    case il::ExprOp::Ctz:
+    case il::ExprOp::PopCount:
+    case il::ExprOp::ByteSwap:
+    case il::ExprOp::BitReverse:
+    case il::ExprOp::Select:
+      return true;
+    default:
+      return false;
+  }
+}
+
+[[nodiscard]] bool evalPureNode(const il::Expr& e, unsigned srcWidth0, uint64_t a, uint64_t b,
+                                uint64_t c, uint64_t& out) noexcept {
+  const unsigned w = e.type.bits();
+  const uint64_t mask = w >= 64 ? ~uint64_t{0} : lowMask(w);
+  switch (e.op) {
+    case il::ExprOp::Const:
+      out = e.immediate & mask;
+      return true;
+    case il::ExprOp::Add:
+      out = (a + b) & mask;
+      return true;
+    case il::ExprOp::Sub:
+      out = (a - b) & mask;
+      return true;
+    case il::ExprOp::Mul:
+      out = (a * b) & mask;
+      return true;
+    case il::ExprOp::MulHiU: {
+      __extension__ using u128 = unsigned __int128;
+      const u128 prod = static_cast<u128>(a & mask) * static_cast<u128>(b & mask);
+      out = static_cast<uint64_t>(prod >> w) & mask;
+      return true;
+    }
+    case il::ExprOp::MulHiS: {
+      __extension__ using i128 = __int128;
+      const i128 sa = static_cast<i128>(signExtend(a, w));
+      const i128 sb = static_cast<i128>(signExtend(b, w));
+      out = static_cast<uint64_t>((sa * sb) >> w) & mask;
+      return true;
+    }
+    case il::ExprOp::DivU: {
+      const uint64_t d = b & mask;
+      if (d == 0) {
+        return false;
+      }
+      out = ((a & mask) / d) & mask;
+      return true;
+    }
+    case il::ExprOp::RemU: {
+      const uint64_t d = b & mask;
+      if (d == 0) {
+        return false;
+      }
+      out = ((a & mask) % d) & mask;
+      return true;
+    }
+    case il::ExprOp::DivS: {
+      const int64_t sa = signExtend(a, w);
+      const int64_t sb = signExtend(b, w);
+      const int64_t minSigned = static_cast<int64_t>(uint64_t{1} << (w - 1));
+      if (sb == 0 || (sa == signExtend(static_cast<uint64_t>(minSigned), w) && sb == -1)) {
+        return false;
+      }
+      out = static_cast<uint64_t>(sa / sb) & mask;
+      return true;
+    }
+    case il::ExprOp::RemS: {
+      const int64_t sa = signExtend(a, w);
+      const int64_t sb = signExtend(b, w);
+      const int64_t minSigned = static_cast<int64_t>(uint64_t{1} << (w - 1));
+      if (sb == 0 || (sa == signExtend(static_cast<uint64_t>(minSigned), w) && sb == -1)) {
+        return false;
+      }
+      out = static_cast<uint64_t>(sa % sb) & mask;
+      return true;
+    }
+    case il::ExprOp::Neg:
+      out = (~a + 1ULL) & mask;
+      return true;
+    case il::ExprOp::And:
+      out = (a & b) & mask;
+      return true;
+    case il::ExprOp::Or:
+      out = (a | b) & mask;
+      return true;
+    case il::ExprOp::Xor:
+      out = (a ^ b) & mask;
+      return true;
+    case il::ExprOp::Not:
+      out = (~a) & mask;
+      return true;
+    case il::ExprOp::Shl:
+      out = b >= w ? 0ULL : ((a << b) & mask);
+      return true;
+    case il::ExprOp::ShrU:
+      out = b >= w ? 0ULL : ((a & mask) >> b);
+      return true;
+    case il::ExprOp::ShrS: {
+      const int64_t sa = signExtend(a, w);
+      const unsigned amt = b >= w ? (w - 1) : static_cast<unsigned>(b);
+      out = static_cast<uint64_t>(sa >> amt) & mask;
+      return true;
+    }
+    case il::ExprOp::RotR:
+      out = rotateRight(a, w, static_cast<unsigned>(b % w)) & mask;
+      return true;
+    case il::ExprOp::RotL:
+      out = rotateLeft(a, w, static_cast<unsigned>(b % w)) & mask;
+      return true;
+    case il::ExprOp::CmpEq: {
+      const uint64_t sm = srcWidth0 >= 64 ? ~uint64_t{0} : lowMask(srcWidth0);
+      out = ((a & sm) == (b & sm)) ? 1ULL : 0ULL;
+      return true;
+    }
+    case il::ExprOp::CmpNe: {
+      const uint64_t sm = srcWidth0 >= 64 ? ~uint64_t{0} : lowMask(srcWidth0);
+      out = ((a & sm) != (b & sm)) ? 1ULL : 0ULL;
+      return true;
+    }
+    case il::ExprOp::CmpLtU: {
+      const uint64_t sm = srcWidth0 >= 64 ? ~uint64_t{0} : lowMask(srcWidth0);
+      out = ((a & sm) < (b & sm)) ? 1ULL : 0ULL;
+      return true;
+    }
+    case il::ExprOp::CmpLeU: {
+      const uint64_t sm = srcWidth0 >= 64 ? ~uint64_t{0} : lowMask(srcWidth0);
+      out = ((a & sm) <= (b & sm)) ? 1ULL : 0ULL;
+      return true;
+    }
+    case il::ExprOp::CmpLtS:
+      out = (signExtend(a, srcWidth0) < signExtend(b, srcWidth0)) ? 1ULL : 0ULL;
+      return true;
+    case il::ExprOp::CmpLeS:
+      out = (signExtend(a, srcWidth0) <= signExtend(b, srcWidth0)) ? 1ULL : 0ULL;
+      return true;
+    case il::ExprOp::ZExt: {
+      const uint64_t sm = srcWidth0 >= 64 ? ~uint64_t{0} : lowMask(srcWidth0);
+      out = (a & sm) & mask;
+      return true;
+    }
+    case il::ExprOp::SExt:
+      out = static_cast<uint64_t>(signExtend(a, srcWidth0)) & mask;
+      return true;
+    case il::ExprOp::Trunc:
+    case il::ExprOp::Bitcast:
+      out = a & mask;
+      return true;
+    case il::ExprOp::Extract: {
+      const unsigned lo = static_cast<unsigned>(e.immediate);
+      out = (lo >= 64 ? 0ULL : (a >> lo)) & mask;
+      return true;
+    }
+    case il::ExprOp::Concat: {
+      // operands[0] = hi, operands[1] = lo (width = w - srcWidth0)
+      const unsigned loBits = w - srcWidth0;
+      const uint64_t loMask = loBits >= 64 ? ~uint64_t{0} : lowMask(loBits);
+      out = (((a << loBits) | (b & loMask)) & mask);
+      return true;
+    }
+    case il::ExprOp::PopCount:
+      out = static_cast<uint64_t>(std::popcount(a & mask));
+      return true;
+    case il::ExprOp::Clz: {
+      const uint64_t v = a & mask;
+      out = v == 0 ? w : static_cast<uint64_t>(static_cast<unsigned>(std::countl_zero(v)) - (64u - w));
+      return true;
+    }
+    case il::ExprOp::Ctz: {
+      const uint64_t v = a & mask;
+      out = v == 0 ? w : static_cast<uint64_t>(std::countr_zero(v));
+      return true;
+    }
+    case il::ExprOp::ByteSwap:
+      if (w == 16) {
+        out = ((a & 0xffULL) << 8) | ((a >> 8) & 0xffULL);
+        return true;
+      }
+      if (w == 32) {
+        out = __builtin_bswap32(static_cast<uint32_t>(a));
+        return true;
+      }
+      if (w == 64) {
+        out = __builtin_bswap64(a);
+        return true;
+      }
+      return false;
+    case il::ExprOp::BitReverse: {
+      uint64_t r = 0;
+      const uint64_t v = a & mask;
+      for (unsigned i = 0; i < w; ++i) {
+        r = (r << 1) | ((v >> i) & 1ULL);
+      }
+      out = r & mask;
+      return true;
+    }
+    case il::ExprOp::Select:
+      out = ((a & 1ULL) != 0 ? b : c) & mask;
+      return true;
+    default:
+      return false;
+  }
+}
+
+struct CutNode {
+  il::ExprId exprId;
+  int varIndex = -1;  // >= 0 if this node is a BoundedVar cut leaf
+  int child[3] = {-1, -1, -1};
+  unsigned srcWidth0 = 0;
+};
+
+struct BoundedVar {
+  il::ExprId exprId;
+  uint64_t oneMask = 0;
+  std::vector<uint8_t> varyingBitPos;  // bit positions where this var may vary
+};
+
+}  // namespace
+
+std::optional<uint64_t> tryFoldSmallDomainConstant(const il::Function& function, il::ExprId root,
+                                                   unsigned maxVaryingBits, unsigned maxNodes) {
+  if (!root.valid() || maxVaryingBits == 0 || maxVaryingBits > 12) {
+    return std::nullopt;
+  }
+  const il::Expr& rootExpr = function.expr(root);
+  if (!rootExpr.type.isScalarInteger() || rootExpr.type.bits() == 0 || rootExpr.type.bits() > 64 ||
+      rootExpr.op == il::ExprOp::Const || rootExpr.operandCount == 0) {
+    return std::nullopt;
+  }
+
+  std::vector<CutNode> dag;
+  std::vector<BoundedVar> vars;
+  std::unordered_map<uint32_t, int> idToNode;
+  std::unordered_map<uint32_t, int> idToVar;
+  unsigned totalVaryingBits = 0;
+
+  // Post-order cut builder: tries to descend into pure integer ops first so
+  // shared subexpressions (like `_cse2` used multiple times) map to a single
+  // variable; if any child fails (hits an unbounded leaf or exceeds budget),
+  // falls back to cutting at the current node iff its KnownBits varying count
+  // fits within `maxVaryingBits`.
+  auto buildCut = [&](auto& self, il::ExprId id, bool isRoot) -> int {
+    if (const auto it = idToNode.find(id.index()); it != idToNode.end()) {
+      return it->second;
+    }
+    if (dag.size() >= maxNodes) {
+      return -1;
+    }
+    const il::Expr& e = function.expr(id);
+    if (!e.type.isScalarInteger() || e.type.bits() == 0 || e.type.bits() > 64) {
+      return -1;
+    }
+    if (e.op == il::ExprOp::Const) {
+      const int idx = static_cast<int>(dag.size());
+      dag.push_back(CutNode{id, -1, {-1, -1, -1}, 0});
+      idToNode[id.index()] = idx;
+      return idx;
+    }
+
+    auto makeVarLeaf = [&]() -> int {
+      if (isRoot) {
+        return -1;
+      }
+      if (const auto vit = idToVar.find(id.index()); vit != idToVar.end()) {
+        const int idx = static_cast<int>(dag.size());
+        dag.push_back(CutNode{id, vit->second, {-1, -1, -1}, 0});
+        idToNode[id.index()] = idx;
+        return idx;
+      }
+      const KnownBits kb = computeKnownBits(function, id, 6);
+      if (kb.width != e.type.bits() || kb.hasConflict()) {
+        return -1;
+      }
+      const uint64_t varying = kb.widthMask() & ~(kb.zero | kb.one);
+      const unsigned pop = static_cast<unsigned>(std::popcount(varying));
+      if (totalVaryingBits + pop > maxVaryingBits) {
+        return -1;
+      }
+      BoundedVar bv;
+      bv.exprId = id;
+      bv.oneMask = kb.one;
+      for (unsigned b = 0; b < kb.width; ++b) {
+        if (varying & (uint64_t{1} << b)) {
+          bv.varyingBitPos.push_back(static_cast<uint8_t>(b));
+        }
+      }
+      const int vIdx = static_cast<int>(vars.size());
+      vars.push_back(std::move(bv));
+      idToVar[id.index()] = vIdx;
+      totalVaryingBits += pop;
+      const int idx = static_cast<int>(dag.size());
+      dag.push_back(CutNode{id, vIdx, {-1, -1, -1}, 0});
+      idToNode[id.index()] = idx;
+      return idx;
+    };
+
+    if (!isPureSmallDomainOp(e.op)) {
+      return makeVarLeaf();
+    }
+
+    // Save state in case descending fails and we fall back to cutting at `id`.
+    const std::size_t savedDag = dag.size();
+    const std::size_t savedVars = vars.size();
+    const unsigned savedBits = totalVaryingBits;
+    std::vector<uint32_t> addedNodeKeys;
+    std::vector<uint32_t> addedVarKeys;
+
+    CutNode node;
+    node.exprId = id;
+    node.srcWidth0 = e.operandCount > 0 ? function.expr(e.operands[0]).type.bits() : 0;
+    bool ok = true;
+    for (unsigned i = 0; i < e.operandCount; ++i) {
+      const int cIdx = self(self, e.operands[i], false);
+      if (cIdx < 0) {
+        ok = false;
+        break;
+      }
+      node.child[i] = cIdx;
+    }
+    if (ok && dag.size() < maxNodes) {
+      const int idx = static_cast<int>(dag.size());
+      dag.push_back(node);
+      idToNode[id.index()] = idx;
+      return idx;
+    }
+
+    // Roll back failed subtree attempt before trying to cut at `id` itself.
+    for (std::size_t k = savedDag; k < dag.size(); ++k) {
+      idToNode.erase(dag[k].exprId.index());
+    }
+    for (std::size_t k = savedVars; k < vars.size(); ++k) {
+      idToVar.erase(vars[k].exprId.index());
+    }
+    dag.resize(savedDag);
+    vars.resize(savedVars);
+    totalVaryingBits = savedBits;
+    return makeVarLeaf();
+  };
+
+  const int rootNode = buildCut(buildCut, root, /*isRoot=*/true);
+  if (rootNode < 0 || vars.empty() || totalVaryingBits > maxVaryingBits) {
+    return std::nullopt;
+  }
+
+  const uint64_t totalStates = uint64_t{1} << totalVaryingBits;
+  std::vector<uint64_t> values(dag.size(), 0);
+  std::vector<uint64_t> varValues(vars.size(), 0);
+
+  uint64_t expected = 0;
+  for (uint64_t state = 0; state < totalStates; ++state) {
+    unsigned bitCursor = 0;
+    for (std::size_t vi = 0; vi < vars.size(); ++vi) {
+      uint64_t v = vars[vi].oneMask;
+      for (const uint8_t pos : vars[vi].varyingBitPos) {
+        if ((state >> bitCursor) & 1ULL) {
+          v |= (uint64_t{1} << pos);
+        }
+        ++bitCursor;
+      }
+      varValues[vi] = v;
+    }
+
+    for (std::size_t ni = 0; ni < dag.size(); ++ni) {
+      const CutNode& cn = dag[ni];
+      if (cn.varIndex >= 0) {
+        values[ni] = varValues[static_cast<std::size_t>(cn.varIndex)];
+        continue;
+      }
+      const il::Expr& e = function.expr(cn.exprId);
+      const uint64_t a = cn.child[0] >= 0 ? values[static_cast<std::size_t>(cn.child[0])] : 0;
+      const uint64_t b = cn.child[1] >= 0 ? values[static_cast<std::size_t>(cn.child[1])] : 0;
+      const uint64_t c = cn.child[2] >= 0 ? values[static_cast<std::size_t>(cn.child[2])] : 0;
+      uint64_t res = 0;
+      if (!evalPureNode(e, cn.srcWidth0, a, b, c, res)) {
+        return std::nullopt;
+      }
+      values[ni] = res;
+    }
+
+    const uint64_t cur = values[static_cast<std::size_t>(rootNode)];
+    if (state == 0) {
+      expected = cur;
+    } else if (cur != expected) {
+      return std::nullopt;  // Early exit on first mismatch!
+    }
+  }
+  return expected;
 }
 
 }  // namespace xdec::analysis

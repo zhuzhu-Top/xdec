@@ -145,7 +145,21 @@ void BinaryImage::buildIndices() {
   }
   std::sort(relocationsByAddress_.begin(), relocationsByAddress_.end(),
             [this](uint32_t a, uint32_t b) {
-              return contents_.relocations[a].va < contents_.relocations[b].va;
+              const Relocation& left = contents_.relocations[a];
+              const Relocation& right = contents_.relocations[b];
+              if (left.va != right.va) {
+                return left.va < right.va;
+              }
+              // Mach-O __la_symbol_ptr slots carry both a Relative stub-helper
+              // rebase and a symbolic JumpSlot bind at the exact same VA. Keep
+              // symbolic binds first so relocationAt/importNameAt resolve the
+              // imported symbol rather than the stub helper pointer.
+              const bool leftSym = left.symbolIndex != kNoSymbol;
+              const bool rightSym = right.symbolIndex != kNoSymbol;
+              if (leftSym != rightSym) {
+                return leftSym;
+              }
+              return a < b;
             });
 
   lowestRelocationVa_ = 0;
