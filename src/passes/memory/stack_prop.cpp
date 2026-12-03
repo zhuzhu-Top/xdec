@@ -253,6 +253,10 @@ class StackProp {
       std::optional<int64_t> callSpDelta;
       std::optional<int64_t> lowerBoundDelta;
       std::vector<int64_t> phiStoreDeltas;
+      /// When set, this op escapes a stack address at delta `escapeDelta` (e.g.
+      /// passing `&var_X` to a call or storing it into memory); any spill slot
+      /// at or above `*escapeDelta` ceases to be strictly below all escapes.
+      std::optional<int64_t> escapeDelta;
     };
     struct StackStoreInfo {
       il::BlockId blockId;
@@ -272,11 +276,13 @@ class StackProp {
     };
 
     std::vector<std::vector<MemEvent>> blockEvents(numBlockSlots);
+    const analysis::StackEscapeMap escapes =
+        analysis::StackEscapeMap::compute(function_, frame_);
+
     std::vector<StackStoreInfo> stores;
     std::unordered_map<il::ExprId, std::vector<StackLoadInfo>> loadsByAddr;
     std::vector<uint8_t> blockHasDynEscape(numBlockSlots, 0);
-    bool hasDynamicBound = false;
-    int64_t minDynamicDelta = 0;
+    std::vector<int64_t> blockMinEscape(numBlockSlots, 0);
 
     for (const il::BlockId blockId : rpo) {
       const auto& ops = function_.block(blockId).ops;
@@ -286,40 +292,90 @@ class StackProp {
         const il::Op& op = function_.op(opId);
         const auto operands = function_.operands(op);
 
-        bool opCreatesDynSpEscape = false;
-        for (std::size_t i = 0; i < operands.size(); ++i) {
-          if ((op.code == il::OpCode::Load || op.code == il::OpCode::Store) && i == 0 &&
-              frame_.classify(operands[i]).kind == analysis::AddressKind::StackSlot) {
-            continue;
+        // Only ops that can pass an address to external code or store it into
+        // memory reachable by external code can escape a stack pointer:
+        //   - Call / Intrinsic / Unimplemented operands
+        //   - Store data (`operands[1]`) into an `Other` address or an escaped StackSlot
+        //   - Store address (`operands[0]`) when `Other` (for lower-bound tracking)
+        //   - Phi arms feeding later uses
+        // Pure comparisons (CondBranch), IndirectBranch, Return, and Load never
+        // escape a pointer to a callee or write to memory.
+        const bool opCanEscapeOperand =
+            op.code == il::OpCode::Call || op.code == il::OpCode::Intrinsic ||
+            op.code == il::OpCode::Unimplemented || op.code == il::OpCode::Store ||
+            op.code == il::OpCode::Phi;
+        bool storeDestIsUnescapedStack = false;
+        if (op.code == il::OpCode::Store && !operands.empty()) {
+          const analysis::AddressInfo dstInfo = frame_.classify(operands[0]);
+          if (dstInfo.kind == analysis::AddressKind::StackSlot &&
+              !escapes.isEscaped(dstInfo.delta)) {
+            storeDestIsUnescapedStack = true;
           }
-          if (op.code == il::OpCode::Phi ||
-              frame_.classify(operands[i]).kind == analysis::AddressKind::Other) {
-            const auto phiDeltas = frame_.exactStackPhiDeltas(operands[i]);
-            if (!phiDeltas.empty()) {
-              for (const int64_t d : phiDeltas) {
-                minDynamicDelta = hasDynamicBound ? std::min(minDynamicDelta, d) : d;
-                hasDynamicBound = true;
+        }
+
+        bool opCreatesDynSpEscape = false;
+        std::optional<int64_t> opEscapeDelta;
+        auto recordEscape = [&](int64_t d) {
+          if (d < 0) {
+            opEscapeDelta = opEscapeDelta.has_value() ? std::min(*opEscapeDelta, d) : d;
+          }
+        };
+        if (opCanEscapeOperand) {
+          for (std::size_t i = 0; i < operands.size(); ++i) {
+            const analysis::AddressInfo opInfo = frame_.classify(operands[i]);
+            if (op.code == il::OpCode::Store && i == 0 &&
+                opInfo.kind == analysis::AddressKind::StackSlot) {
+              continue;
+            }
+            if (op.code == il::OpCode::Store && i == 1 && storeDestIsUnescapedStack) {
+              // Storing a pointer into a non-escaped local stack slot does not
+              // expose it to any callee; any later load that feeds a Store or
+              // Call is checked at that sink.
+              continue;
+            }
+            if (opInfo.kind == analysis::AddressKind::StackSlot) {
+              recordEscape(opInfo.delta);
+            } else if (op.code == il::OpCode::Phi ||
+                       opInfo.kind == analysis::AddressKind::Other) {
+              const auto phiDeltas = frame_.exactStackPhiDeltas(operands[i]);
+              if (!phiDeltas.empty()) {
+                for (const int64_t d : phiDeltas) {
+                  recordEscape(d);
+                }
+              } else if (const auto lb = frame_.lowerBoundedStackDelta(operands[i]);
+                         lb.has_value()) {
+                recordEscape(*lb);
+              } else if (frame_.mayDeriveSpPointer(operands[i])) {
+                opCreatesDynSpEscape = true;
               }
-            } else if (const auto lb = frame_.lowerBoundedStackDelta(operands[i]); lb.has_value()) {
-              minDynamicDelta = hasDynamicBound ? std::min(minDynamicDelta, *lb) : *lb;
-              hasDynamicBound = true;
-            } else if (frame_.mayDeriveSpPointer(operands[i])) {
-              opCreatesDynSpEscape = true;
             }
           }
+        }
+        if (opEscapeDelta.has_value()) {
+          blockMinEscape[blockId.index()] =
+              std::min(blockMinEscape[blockId.index()], *opEscapeDelta);
+          events.push_back({opIdx, false, false, false, false, il::ExprId{}, 0,
+                            std::nullopt, std::nullopt, {}, opEscapeDelta});
         }
         if (opCreatesDynSpEscape) {
           blockHasDynEscape[blockId.index()] = 1;
           events.push_back({opIdx, false, false, false, /*isDynEscape=*/true, il::ExprId{}, 0,
-                            std::nullopt, std::nullopt, {}});
+                            std::nullopt, std::nullopt, {}, std::nullopt});
         }
 
         if (op.code == il::OpCode::Call) {
-          events.push_back({opIdx, /*isCall=*/true, /*isOpaque=*/false, false, false, il::ExprId{},
-                            0, function_.callSpDelta(opId), std::nullopt, {}});
+          bool isAllocator = false;
+          if (!operands.empty()) {
+            const auto calleeName = analysis::callTargetName(function_, operands[0], nameSources_);
+            isAllocator = calleeName.has_value() && isHeapAllocatorName(*calleeName);
+          }
+          if (!isAllocator) {
+            events.push_back({opIdx, /*isCall=*/true, /*isOpaque=*/false, false, false, il::ExprId{},
+                              0, function_.callSpDelta(opId), std::nullopt, {}, std::nullopt});
+          }
         } else if (op.code == il::OpCode::Intrinsic || op.code == il::OpCode::Unimplemented) {
           events.push_back({opIdx, /*isCall=*/false, /*isOpaque=*/true, false, false, il::ExprId{},
-                            0, std::nullopt, std::nullopt, {}});
+                            0, std::nullopt, std::nullopt, {}, std::nullopt});
         } else if (op.code == il::OpCode::Store && operands.size() >= 2) {
           const analysis::AddressInfo info = frame_.classify(operands[0]);
           const unsigned size = op.type.bits() / 8;
@@ -331,11 +387,11 @@ class StackProp {
             const auto lb =
                 phiDeltas.empty() ? frame_.lowerBoundedStackDelta(operands[0]) : std::nullopt;
             events.push_back({opIdx, false, false, /*isOtherStore=*/true, false, il::ExprId{},
-                              size, std::nullopt, lb, std::move(phiDeltas)});
+                              size, std::nullopt, lb, std::move(phiDeltas), std::nullopt});
           } else if (info.kind == analysis::AddressKind::StackSlot && size > 0) {
             events.push_back(
                 {opIdx, false, false, false, false, operands[0], size, std::nullopt, std::nullopt,
-                 {}});
+                 {}, std::nullopt});
             stores.push_back({blockId, opIdx, operands[0], operands[1], info.delta, size});
           }
         } else if (op.code == il::OpCode::Load && !operands.empty()) {
@@ -353,54 +409,59 @@ class StackProp {
       return false;
     }
 
-    // Flow-sensitive forward reachability of unbounded dynamic sp-derived
-    // pointers: a dynamic stack pointer created later in the function cannot
-    // retroactively alias a stack spill loaded strictly before it.
+    // Flow-sensitive forward reachability of both unbounded dynamic sp-derived
+    // pointers and the minimum escaped stack delta: an escape created later in
+    // the function cannot retroactively alias a stack spill loaded before it.
     std::vector<uint8_t> dynEscapeIn(numBlockSlots, 0);
     std::vector<uint8_t> dynEscapeOut(numBlockSlots, 0);
+    std::vector<int64_t> minEscapeIn(numBlockSlots, 0);
+    std::vector<int64_t> minEscapeOut(numBlockSlots, 0);
     {
-      std::vector<il::BlockId> dynWork;
+      std::vector<il::BlockId> work;
       for (const il::BlockId bid : rpo) {
-        if (blockHasDynEscape[bid.index()] != 0) {
-          dynEscapeOut[bid.index()] = 1;
-          dynWork.push_back(bid);
+        const std::size_t idx = bid.index();
+        if (blockHasDynEscape[idx] != 0 || blockMinEscape[idx] < 0) {
+          dynEscapeOut[idx] = blockHasDynEscape[idx];
+          minEscapeOut[idx] = blockMinEscape[idx];
+          work.push_back(bid);
         }
       }
-      while (!dynWork.empty()) {
-        const il::BlockId u = dynWork.back();
-        dynWork.pop_back();
+      while (!work.empty()) {
+        const il::BlockId u = work.back();
+        work.pop_back();
+        const uint8_t uDyn = dynEscapeOut[u.index()];
+        const int64_t uMin = minEscapeOut[u.index()];
         for (const il::BlockId v : function_.block(u).successors) {
-          if (v.index() < numBlockSlots && dynEscapeIn[v.index()] == 0) {
+          if (v.index() >= numBlockSlots) {
+            continue;
+          }
+          bool changed = false;
+          if (uDyn != 0 && dynEscapeIn[v.index()] == 0) {
             dynEscapeIn[v.index()] = 1;
             if (dynEscapeOut[v.index()] == 0) {
               dynEscapeOut[v.index()] = 1;
-              dynWork.push_back(v);
+              changed = true;
             }
+          }
+          if (uMin < minEscapeIn[v.index()]) {
+            minEscapeIn[v.index()] = uMin;
+            if (uMin < minEscapeOut[v.index()]) {
+              minEscapeOut[v.index()] = uMin;
+              changed = true;
+            }
+          }
+          if (changed) {
+            work.push_back(v);
           }
         }
       }
     }
 
-    const analysis::StackEscapeMap escapes =
-        analysis::StackEscapeMap::compute(function_, frame_);
-    bool hasEscapes = !escapes.regions().empty();
-    int64_t minEscapedDelta = 0;
-    if (hasEscapes) {
-      minEscapedDelta = escapes.regions().front().baseDelta;
-      for (const analysis::StackEscapeRegion& r : escapes.regions()) {
-        minEscapedDelta = std::min(minEscapedDelta, r.baseDelta);
-      }
-    }
-    if (hasDynamicBound) {
-      minEscapedDelta = hasEscapes ? std::min(minEscapedDelta, minDynamicDelta) : minDynamicDelta;
-      hasEscapes = true;
-    }
-
     // A local spill slot strictly inside this function's own frame (`delta < 0`,
     // `delta + size <= 0`) and strictly below every escaped stack address
-    // (`delta + size <= minEscapedDelta`) cannot be aliased by any forward-indexed
-    // pointer passed to a callee or stored to memory prior to any unbounded
-    // dynamic sp-derived pointer.
+    // reachable at `store` (`delta + size <= minEscapeAtStore`, with no prior
+    // unbounded dynamic sp-derived pointer) cannot be aliased by any callee or
+    // unknown pointer until an event along the path escapes a lower address.
     const auto isUnescapedSpillSlot = [&](il::BlockId storeBlock, std::size_t storeOpIdx,
                                           int64_t delta, unsigned size) -> bool {
       if (delta >= 0 || delta + static_cast<int64_t>(size) > 0) {
@@ -409,21 +470,36 @@ class StackProp {
       if (dynEscapeIn[storeBlock.index()] != 0) {
         return false;
       }
+      int64_t minEsc = minEscapeIn[storeBlock.index()];
       for (const MemEvent& ev : blockEvents[storeBlock.index()]) {
-        if (ev.isDynEscape && ev.opIndex <= storeOpIdx) {
-          return false;
+        if (ev.opIndex <= storeOpIdx) {
+          if (ev.isDynEscape) {
+            return false;
+          }
+          if (ev.escapeDelta.has_value()) {
+            minEsc = std::min(minEsc, *ev.escapeDelta);
+          }
         }
       }
-      return !hasEscapes || (delta + static_cast<int64_t>(size) <= minEscapedDelta);
+      return delta + static_cast<int64_t>(size) <= minEsc;
     };
 
     auto eventClobbers = [&](const MemEvent& ev, il::ExprId slotAddr, int64_t slotDelta,
-                             unsigned slotSize, bool unescapedSpill) -> bool {
-      if (ev.isOpaque || ev.isDynEscape) {
+                             unsigned slotSize, bool unescapedSpill,
+                             bool hasDynEscapeAtEv, int64_t minEscAtEv) -> bool {
+      if (ev.isOpaque) {
         return true;
       }
+      if (ev.isDynEscape || ev.escapeDelta.has_value()) {
+        // Computing or recording a pointer does not itself write to memory;
+        // it only restricts whether later Calls / Other stores may alias.
+        return false;
+      }
+      const bool safeUnescaped =
+          unescapedSpill && !hasDynEscapeAtEv &&
+          (slotDelta + static_cast<int64_t>(slotSize) <= minEscAtEv);
       if (ev.isCall) {
-        if (!unescapedSpill) {
+        if (!safeUnescaped) {
           return true;
         }
         // Callee's own stack frame grows below `entry(sp) + *callSpDelta`;
@@ -446,10 +522,38 @@ class StackProp {
             slotDelta + static_cast<int64_t>(slotSize) <= *ev.lowerBoundDelta) {
           return false;
         }
-        return !unescapedSpill;
+        return !safeUnescaped;
       }
       return frame_.mayAlias(ev.stackAddress, ev.size, slotAddr, slotSize) !=
              analysis::AliasResult::No;
+    };
+
+    // Scans `blockEvents[bid]` in program order, tracking dynamic/min escape
+    // state monotonically, and returns true if any event in
+    // `(afterOpIdx, beforeOpIdx)` clobbers `store`.
+    auto blockRangeClobbers = [&](il::BlockId bid, std::optional<std::size_t> afterOpIdx,
+                                  std::optional<std::size_t> beforeOpIdx,
+                                  const StackStoreInfo& st, bool unescapedSpill) -> bool {
+      bool curDyn = dynEscapeIn[bid.index()] != 0;
+      int64_t curMinEsc = minEscapeIn[bid.index()];
+      for (const MemEvent& ev : blockEvents[bid.index()]) {
+        if (beforeOpIdx.has_value() && ev.opIndex >= *beforeOpIdx) {
+          break;
+        }
+        if (ev.isDynEscape) {
+          curDyn = true;
+        }
+        if (ev.escapeDelta.has_value()) {
+          curMinEsc = std::min(curMinEsc, *ev.escapeDelta);
+        }
+        if (afterOpIdx.has_value() && ev.opIndex <= *afterOpIdx) {
+          continue;
+        }
+        if (eventClobbers(ev, st.address, st.delta, st.size, unescapedSpill, curDyn, curMinEsc)) {
+          return true;
+        }
+      }
+      return false;
     };
 
     ValueSubst domSubst;
@@ -504,15 +608,8 @@ class StackProp {
               load.opIndex <= store.opIndex) {
             continue;
           }
-          bool killed = false;
-          for (const MemEvent& ev : blockEvents[store.blockId.index()]) {
-            if (ev.opIndex > store.opIndex && ev.opIndex < load.opIndex &&
-                eventClobbers(ev, store.address, store.delta, store.size, spareOtherStores)) {
-              killed = true;
-              break;
-            }
-          }
-          if (killed) {
+          if (blockRangeClobbers(store.blockId, store.opIndex, load.opIndex, store,
+                                 spareOtherStores)) {
             continue;
           }
           if (sourceType == load.type) {
@@ -534,15 +631,8 @@ class StackProp {
       }
 
       // The store must survive to the end of its own block.
-      bool killedAfterStore = false;
-      for (const MemEvent& ev : blockEvents[store.blockId.index()]) {
-        if (ev.opIndex > store.opIndex &&
-            eventClobbers(ev, store.address, store.delta, store.size, spareOtherStores)) {
-          killedAfterStore = true;
-          break;
-        }
-      }
-      if (killedAfterStore) {
+      if (blockRangeClobbers(store.blockId, store.opIndex, std::nullopt, store,
+                             spareOtherStores)) {
         continue;
       }
 
@@ -563,12 +653,9 @@ class StackProp {
       for (const il::BlockId bid : domBlocks) {
         inKilled[bid.index()] = 0;
         outKilled[bid.index()] = 0;
-        for (const MemEvent& ev : blockEvents[bid.index()]) {
-          if (eventClobbers(ev, store.address, store.delta, store.size, spareOtherStores)) {
-            outKilled[bid.index()] = 1;
-            worklist.push_back(bid);
-            break;
-          }
+        if (blockRangeClobbers(bid, std::nullopt, std::nullopt, store, spareOtherStores)) {
+          outKilled[bid.index()] = 1;
+          worklist.push_back(bid);
         }
       }
       while (!worklist.empty()) {
@@ -596,15 +683,8 @@ class StackProp {
         if (inKilled[load.blockId.index()]) {
           continue;
         }
-        bool killedBeforeLoad = false;
-        for (const MemEvent& ev : blockEvents[load.blockId.index()]) {
-          if (ev.opIndex < load.opIndex &&
-              eventClobbers(ev, store.address, store.delta, store.size, spareOtherStores)) {
-            killedBeforeLoad = true;
-            break;
-          }
-        }
-        if (killedBeforeLoad) {
+        if (blockRangeClobbers(load.blockId, std::nullopt, load.opIndex, store,
+                               spareOtherStores)) {
           continue;
         }
         if (sourceType == load.type) {

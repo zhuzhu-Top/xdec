@@ -190,6 +190,32 @@ void collectImpliedPredicateFacts(il::Function& function, il::ExprId condId, boo
         }
       }
 
+      // Adjacent unsigned constant boundaries:
+      //   c <=u x  <=>  (c - 1) <u x   (for c > 0)
+      //   c <u  x  <=>  (c + 1) <=u x  (for c < allOnes)
+      if (cond.op == il::ExprOp::CmpLeU && function.asConstant(lhs, c)) {
+        c &= allOnes;
+        if (c > 0) {
+          const il::ExprId adjLt =
+              function.binary(il::ExprOp::CmpLtU, function.constant(ty, c - 1), rhs);
+          out[adjLt.index()] = isTrue ? trueConst : falseConst;
+          const il::ExprId adjLe =
+              function.binary(il::ExprOp::CmpLeU, rhs, function.constant(ty, c - 1));
+          out[adjLe.index()] = isTrue ? falseConst : trueConst;
+        }
+      }
+      if (cond.op == il::ExprOp::CmpLtU && function.asConstant(lhs, c)) {
+        c &= allOnes;
+        if (c < allOnes) {
+          const il::ExprId adjGe =
+              function.binary(il::ExprOp::CmpLeU, function.constant(ty, c + 1), rhs);
+          out[adjGe.index()] = isTrue ? trueConst : falseConst;
+          const il::ExprId adjLt =
+              function.binary(il::ExprOp::CmpLtU, rhs, function.constant(ty, c + 1));
+          out[adjLt.index()] = isTrue ? falseConst : trueConst;
+        }
+      }
+
       // Sign-bit facts implied by signed/unsigned zero/sign-boundary compares:
       //   x <s 0  |  x <=s -1  |  2^(w-1) <=u x   <=>   msb(x) == 1
       //   0 <=s x | -1 <s x    |  x <u 2^(w-1)    <=>   msb(x) == 0

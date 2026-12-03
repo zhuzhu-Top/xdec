@@ -257,9 +257,12 @@ std::optional<int64_t> StackFrame::lowerBoundedStackDelta(il::ExprId address) co
     return std::nullopt;
   }
 
-  // `base + off >= base` when `off` is provably in [0, 2^36) (cannot wrap
+  // `base + off >= base` when `off` is provably in [0, 2^44) (cannot wrap
   // 64-bit user-space stack addresses below `base`).
-  auto isBoundedNonNegativeOffset = [&](il::ExprId offId) -> bool {
+  auto isBoundedNonNegativeOffset = [&](auto& self, il::ExprId offId, unsigned depth) -> bool {
+    if (!offId.valid() || depth > 6) {
+      return false;
+    }
     const il::Expr& off = function_->expr(offId);
     uint64_t c = 0;
     if (function_->asConstant(offId, c)) {
@@ -270,11 +273,31 @@ std::optional<int64_t> StackFrame::lowerBoundedStackDelta(il::ExprId address) co
       return srcTy.isScalarInteger() && srcTy.bits() <= 32;
     }
     if (off.op == il::ExprOp::Shl && off.operandCount == 2 &&
-        function_->asConstant(off.operands[1], c) && c <= 4) {
+        function_->asConstant(off.operands[1], c) && c <= 12) {
       const il::Expr& inner = function_->expr(off.operands[0]);
       if (inner.op == il::ExprOp::ZExt && inner.operandCount == 1) {
         const il::Type srcTy = function_->expr(inner.operands[0]).type;
         return srcTy.isScalarInteger() && srcTy.bits() <= 32;
+      }
+    }
+    if (off.op == il::ExprOp::Mul && off.operandCount == 2) {
+      // `zext:i64(u32) * smallStride` (stride <= 4096) lies in [0, 2^44).
+      for (const int k : {0, 1}) {
+        const il::Expr& a = function_->expr(off.operands[k]);
+        if (a.op == il::ExprOp::ZExt && a.operandCount == 1) {
+          const il::Type srcTy = function_->expr(a.operands[0]).type;
+          if (srcTy.isScalarInteger() && srcTy.bits() <= 32) {
+            const KnownBits skb = computeKnownBits(*function_, off.operands[k ^ 1], 16);
+            if (skb.width == 64 && skb.possibleOnes() <= 4096ULL) {
+              return true;
+            }
+          }
+        }
+      }
+    }
+    if (off.op == il::ExprOp::Add && off.operandCount == 2) {
+      if (self(self, off.operands[0], depth + 1) && self(self, off.operands[1], depth + 1)) {
+        return true;
       }
     }
     if (off.op == il::ExprOp::And && off.operandCount == 2) {
@@ -301,7 +324,7 @@ std::optional<int64_t> StackFrame::lowerBoundedStackDelta(il::ExprId address) co
       if (const auto base = lowerBoundedStackDelta(expr.operands[arm]);
           base.has_value() && *base <= 0) {
         if (!mayDeriveSpPointer(expr.operands[arm ^ 1]) &&
-            isBoundedNonNegativeOffset(expr.operands[arm ^ 1])) {
+            isBoundedNonNegativeOffset(isBoundedNonNegativeOffset, expr.operands[arm ^ 1], 0)) {
           return base;
         }
       }

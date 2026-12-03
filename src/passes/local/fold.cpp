@@ -195,6 +195,39 @@ class FlagConditionRewrite {
         return function_.binary(il::ExprOp::CmpLtS, sum(), zero());
       case il::ConditionCode::NonNegative:
         return function_.binary(il::ExprOp::CmpLeS, zero(), sum());
+      case il::ConditionCode::SignedLess:
+      case il::ConditionCode::SignedLessEqual:
+      case il::ConditionCode::SignedGreater:
+      case il::ConditionCode::SignedGreaterEqual: {
+        // For `adds(x, C)` with constant `C != INT_MIN`, `-C` does not overflow
+        // so `N != V` is bit-exact with `x <s -C` and `Z` with `x == -C`.
+        const unsigned w = type.bits();
+        if (w > 1 && w <= 64) {
+          const uint64_t mask = w == 64 ? ~0ULL : ((1ULL << w) - 1ULL);
+          const uint64_t signBit = 1ULL << (w - 1);
+          uint64_t c = 0;
+          il::ExprId x;
+          if (function_.asConstant(b, c) && (c & mask) != signBit) {
+            x = a;
+          } else if (function_.asConstant(a, c) && (c & mask) != signBit) {
+            x = b;
+          }
+          if (x.valid()) {
+            const il::ExprId negC = function_.constant(type, (0ULL - c) & mask);
+            if (code == il::ConditionCode::SignedLess) {
+              return function_.binary(il::ExprOp::CmpLtS, x, negC);
+            }
+            if (code == il::ConditionCode::SignedLessEqual) {
+              return function_.binary(il::ExprOp::CmpLeS, x, negC);
+            }
+            if (code == il::ConditionCode::SignedGreater) {
+              return function_.binary(il::ExprOp::CmpLtS, negC, x);
+            }
+            return function_.binary(il::ExprOp::CmpLeS, negC, x);
+          }
+        }
+        return il::ExprId{};
+      }
       case il::ConditionCode::Always: return function_.boolean(true);
       case il::ConditionCode::Never: return function_.boolean(false);
       default: return il::ExprId{};

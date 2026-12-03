@@ -90,8 +90,22 @@ class Sccp {
     if (!cond.valid()) {
       return out;
     }
+    // Sign-bit extraction `shr.u(x:iW, W - 1)` is a 1-bit boolean predicate
+    // equivalent to `x <s 0`: normalize to `cmp.lts(x, 0)` so all implied
+    // sign-bit and comparison facts are collected uniformly.
+    il::ExprId pred = cond;
+    const il::Expr& condExpr = function_.expr(cond);
+    if (condExpr.op == il::ExprOp::ShrU && condExpr.operandCount == 2 &&
+        condExpr.type.isScalarInteger() && condExpr.type.bits() > 1 &&
+        condExpr.type.bits() <= 64) {
+      uint64_t sh = 0;
+      if (function_.asConstant(condExpr.operands[1], sh) && sh == condExpr.type.bits() - 1) {
+        pred = function_.binary(il::ExprOp::CmpLtS, condExpr.operands[0],
+                                function_.constant(condExpr.type, 0));
+      }
+    }
     std::unordered_map<uint32_t, il::ExprId> implied;
-    analysis::collectImpliedPredicateFacts(function_, cond, truth, implied);
+    analysis::collectImpliedPredicateFacts(function_, pred, truth, implied);
     for (const auto& [fromIdx, toExpr] : implied) {
       if (out.size() >= kMaxFacts) {
         break;
@@ -508,6 +522,20 @@ class Sccp {
           return id;
         }
         continue;
+      }
+      // Sign-bit extraction `shr.u(x:iW, W - 1)` is a 1-bit {0, 1} boolean
+      // predicate (`x <s 0`) commonly used directly as a 2-way jump-table index.
+      if (expr.op == il::ExprOp::ShrU && expr.operandCount == 2 &&
+          expr.type.isScalarInteger() && expr.type.bits() > 1 && expr.type.bits() <= 64) {
+        uint64_t sh = 0;
+        if (function_.asConstant(expr.operands[1], sh) && sh == expr.type.bits() - 1) {
+          const Cell c = evaluate(id, activeFacts);
+          if (c.kind == Cell::Kind::Overdefined ||
+              (allowConstPred && c.kind == Cell::Kind::Const)) {
+            return id;
+          }
+          continue;
+        }
       }
       if (expr.op == il::ExprOp::Value && loadDepth < 2) {
         const il::ValueId val{static_cast<uint32_t>(expr.immediate)};

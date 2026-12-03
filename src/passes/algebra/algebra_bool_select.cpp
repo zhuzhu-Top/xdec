@@ -259,27 +259,72 @@ il::ExprId simplifyBoolValAlgebra(il::Function& function, il::ExprId exprId) {
     }
   }
 
-  // 2. Reassociated `(base + BoolVal(p1)) + BoolVal(p2)` and
-  //    `(base + BoolVal(p1)) - BoolVal(p2)` when `p1 == p2` or `p1 == !p2`.
-  if (e.op == il::ExprOp::Add && e.operandCount == 2) {
-    for (const int arm : {0, 1}) {
-      const il::Expr outer = function.expr(e.operands[arm]);
-      const il::ExprId term2 = e.operands[arm ^ 1];
-      if (outer.op != il::ExprOp::Add || outer.operandCount != 2) {
-        continue;
+  // 2. Reassociated `(base +/- BoolVal(p1)) +/- BoolVal(p2)` (and through one
+  //    constant additive layer `(base +/- BoolVal(p1) + C) +/- BoolVal(p2)`)
+  //    when `p1 == p2` or `p1 == !p2`.
+  if ((e.op == il::ExprOp::Add || e.op == il::ExprOp::Sub) && e.operandCount == 2) {
+    auto tryMergeInto = [&](il::ExprId lhsId, const BoolVal& bv2, bool neg2) -> il::ExprId {
+      // Unwrap up to one constant add/sub layer on `lhsId` so
+      // `((base + bv1) + C) - bv2` merges `bv1` and `bv2` too.
+      uint64_t extraC = 0;
+      bool hasExtraC = false;
+      il::ExprId innerId = lhsId;
+      const il::Expr lhsE = function.expr(lhsId);
+      if ((lhsE.op == il::ExprOp::Add || lhsE.op == il::ExprOp::Sub) && lhsE.operandCount == 2) {
+        uint64_t k = 0;
+        if (function.asConstant(lhsE.operands[1], k)) {
+          innerId = lhsE.operands[0];
+          extraC = lhsE.op == il::ExprOp::Add ? k : (0ULL - k);
+          hasExtraC = true;
+        } else if (lhsE.op == il::ExprOp::Add && function.asConstant(lhsE.operands[0], k)) {
+          innerId = lhsE.operands[1];
+          extraC = k;
+          hasExtraC = true;
+        }
       }
-      const auto bv2 = tryExtractBoolVal(function, term2, /*maxDepth=*/3);
-      if (!bv2.has_value()) {
-        continue;
+      const il::Expr outer = function.expr(innerId);
+      if ((outer.op != il::ExprOp::Add && outer.op != il::ExprOp::Sub) ||
+          outer.operandCount != 2) {
+        return {};
       }
+      const il::ExprOp combineOp = neg2 ? il::ExprOp::Sub : il::ExprOp::Add;
       for (const int subArm : {0, 1}) {
-        const auto bv1 = tryExtractBoolVal(function, outer.operands[subArm], /*maxDepth=*/3);
+        if (outer.op == il::ExprOp::Sub && subArm == 0) {
+          continue;  // Only merge `bv1` from the subtracted arm (`base - bv1`).
+        }
+        auto bv1 = tryExtractBoolVal(function, outer.operands[subArm], /*maxDepth=*/3);
         if (!bv1.has_value()) {
           continue;
         }
-        if (const auto merged = combineBoolVals(function, il::ExprOp::Add, *bv1, *bv2)) {
+        if (outer.op == il::ExprOp::Sub) {
+          bv1->trueVal = maskW(0ULL - bv1->trueVal, bv1->width);
+          bv1->falseVal = maskW(0ULL - bv1->falseVal, bv1->width);
+        }
+        if (hasExtraC) {
+          bv1->trueVal = maskW(bv1->trueVal + extraC, bv1->width);
+          bv1->falseVal = maskW(bv1->falseVal + extraC, bv1->width);
+        }
+        if (const auto merged = combineBoolVals(function, combineOp, *bv1, bv2)) {
           const il::ExprId synth = synthesizeBoolVal(function, *merged);
           return function.binary(il::ExprOp::Add, outer.operands[subArm ^ 1], synth);
+        }
+      }
+      return {};
+    };
+
+    if (e.op == il::ExprOp::Add) {
+      for (const int arm : {0, 1}) {
+        if (const auto bv2 = tryExtractBoolVal(function, e.operands[arm ^ 1], /*maxDepth=*/3)) {
+          if (const il::ExprId res = tryMergeInto(e.operands[arm], *bv2, /*neg2=*/false);
+              res.valid()) {
+            return res;
+          }
+        }
+      }
+    } else {
+      if (const auto bv2 = tryExtractBoolVal(function, e.operands[1], /*maxDepth=*/3)) {
+        if (const il::ExprId res = tryMergeInto(e.operands[0], *bv2, /*neg2=*/true); res.valid()) {
+          return res;
         }
       }
     }
@@ -340,15 +385,29 @@ il::ExprId simplifySelectExpr(il::Function& function, const il::Expr& expr, il::
         return function.cast(il::ExprOp::ZExt, expr.type, function.select(cond, ta, fa));
       }
     }
-    // Boolean select collapsing to `cond` or `!cond`.
+    // Boolean select collapsing to `cond`, `!cond`, `And`, or `Or`.
     if (expr.type.bits() == 1 && function.expr(cond).type == expr.type) {
-      if (function.asConstant(tVal, kt) && function.asConstant(fVal, kf)) {
+      const bool hasT = function.asConstant(tVal, kt);
+      const bool hasF = function.asConstant(fVal, kf);
+      if (hasT && hasF) {
         if (kt == 1 && kf == 0) {
           return cond;
         }
         if (kt == 0 && kf == 1) {
           return analysis::negatePredicate(function, cond);
         }
+      } else if (hasT && kt == 0) {
+        // select(c, false, d) -> (!c) & d
+        return function.binary(il::ExprOp::And, analysis::negatePredicate(function, cond), fVal);
+      } else if (hasT && kt == 1) {
+        // select(c, true, d) -> c | d
+        return function.binary(il::ExprOp::Or, cond, fVal);
+      } else if (hasF && kf == 0) {
+        // select(c, d, false) -> c & d
+        return function.binary(il::ExprOp::And, cond, tVal);
+      } else if (hasF && kf == 1) {
+        // select(c, d, true) -> (!c) | d
+        return function.binary(il::ExprOp::Or, analysis::negatePredicate(function, cond), tVal);
       }
     }
   }

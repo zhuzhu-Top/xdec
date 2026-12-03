@@ -122,6 +122,20 @@ TEST_CASE("predicate theory derives sign-bit facts and bitwise algebra simplifie
   REQUIRE(conjFacts.contains(y64.index()));
   REQUIRE(f.asConstant(conjFacts[y64.index()], val));
   CHECK(val == 2);
+
+  // Adjacent unsigned constant boundaries: `4 <=u x` implies `3 <u x == true`
+  // and `x <=u 3 == false`.
+  const ExprId ge4 = f.binary(ExprOp::CmpLeU, f.constant(u32, 4), x);
+  const ExprId gt3 = f.binary(ExprOp::CmpLtU, f.constant(u32, 3), x);
+  const ExprId le3 = f.binary(ExprOp::CmpLeU, x, f.constant(u32, 3));
+  std::unordered_map<uint32_t, ExprId> adjFacts;
+  collectImpliedPredicateFacts(f, ge4, true, adjFacts);
+  REQUIRE(adjFacts.contains(gt3.index()));
+  REQUIRE(f.asConstant(adjFacts[gt3.index()], val));
+  CHECK(val == 1);
+  REQUIRE(adjFacts.contains(le3.index()));
+  REQUIRE(f.asConstant(adjFacts[le3.index()], val));
+  CHECK(val == 0);
 }
 
 }  // namespace

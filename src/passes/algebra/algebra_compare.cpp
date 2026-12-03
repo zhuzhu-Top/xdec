@@ -66,6 +66,67 @@ il::ExprId simplifyCompareExpr(il::Function& function, const il::Expr& expr, il:
   if (const il::ExprId cancelled = matchCancelledSubtrahend(function, expr); cancelled.valid()) {
     return cancelled;
   }
+
+  // Signed/unsigned range tautologies on SExt(x:iN) and ZExt(x:iN) (N < W <= 64):
+  //   sext:iW(x:iN) lies in [-2^(N-1), 2^(N-1) - 1]
+  //   zext:iW(x:iN) lies in [0, 2^N - 1]
+  if ((expr.op == il::ExprOp::CmpLtS || expr.op == il::ExprOp::CmpLeS ||
+       expr.op == il::ExprOp::CmpLtU || expr.op == il::ExprOp::CmpLeU) &&
+      expr.operandCount == 2) {
+    for (const int arm : {0, 1}) {
+      const il::Expr ext = function.expr(expr.operands[arm]);
+      uint64_t rawC = 0;
+      if ((ext.op != il::ExprOp::SExt && ext.op != il::ExprOp::ZExt) || ext.operandCount != 1 ||
+          !ext.type.isScalarInteger() || ext.type.bits() > 64 ||
+          !function.asConstant(expr.operands[arm ^ 1], rawC)) {
+        continue;
+      }
+      const il::Type innerTy = function.expr(ext.operands[0]).type;
+      const unsigned w = ext.type.bits();
+      if (!innerTy.isScalarInteger() || innerTy.bits() == 0 || innerTy.bits() >= w) {
+        continue;
+      }
+      const unsigned n = innerTy.bits();
+      const uint64_t mask = w == 64 ? ~0ULL : lowMask(w);
+      rawC &= mask;
+      if (expr.op == il::ExprOp::CmpLtS || expr.op == il::ExprOp::CmpLeS) {
+        const int64_t sc = signExtend(rawC, w);
+        const int64_t lo = ext.op == il::ExprOp::SExt ? -(int64_t{1} << (n - 1)) : 0;
+        const int64_t hi = ext.op == il::ExprOp::SExt ? ((int64_t{1} << (n - 1)) - 1)
+                                                      : static_cast<int64_t>((1ULL << n) - 1);
+        const bool isLe = (expr.op == il::ExprOp::CmpLeS);
+        if (arm == 0) {
+          // ext <s sc  /  ext <=s sc
+          if (isLe ? (hi <= sc) : (hi < sc)) {
+            return function.constant(expr.type, 1);
+          }
+          if (isLe ? (lo > sc) : (lo >= sc)) {
+            return function.constant(expr.type, 0);
+          }
+        } else {
+          // sc <s ext  /  sc <=s ext
+          if (isLe ? (sc <= lo) : (sc < lo)) {
+            return function.constant(expr.type, 1);
+          }
+          if (isLe ? (sc > hi) : (sc >= hi)) {
+            return function.constant(expr.type, 0);
+          }
+        }
+      } else if (ext.op == il::ExprOp::ZExt) {
+        const uint64_t hiU = (1ULL << n) - 1;
+        const bool isLe = (expr.op == il::ExprOp::CmpLeU);
+        if (arm == 0) {
+          if (isLe ? (hiU <= rawC) : (hiU < rawC)) {
+            return function.constant(expr.type, 1);
+          }
+        } else {
+          if (isLe ? (rawC > hiU) : (rawC >= hiU)) {
+            return function.constant(expr.type, 0);
+          }
+        }
+      }
+    }
+  }
   return id;
 }
 
@@ -114,6 +175,57 @@ il::ExprId simplifyFlagCondExpr(il::Function& function, const il::Expr& expr) {
     }
     if (code == il::ConditionCode::CarryClear || code == il::ConditionCode::NoOverflow) {
       return function.constant(expr.type, 1);
+    }
+  }
+  if (flagOp == il::FlagOp::Sub && def.operandCount >= 2) {
+    const il::ExprId a = def.operands[0];
+    const il::ExprId b = def.operands[1];
+    switch (code) {
+      case il::ConditionCode::Equal: return function.binary(il::ExprOp::CmpEq, a, b);
+      case il::ConditionCode::NotEqual: return function.binary(il::ExprOp::CmpNe, a, b);
+      case il::ConditionCode::CarrySet: return function.binary(il::ExprOp::CmpLeU, b, a);
+      case il::ConditionCode::CarryClear: return function.binary(il::ExprOp::CmpLtU, a, b);
+      case il::ConditionCode::UnsignedGreater: return function.binary(il::ExprOp::CmpLtU, b, a);
+      case il::ConditionCode::UnsignedLessEqual: return function.binary(il::ExprOp::CmpLeU, a, b);
+      case il::ConditionCode::SignedGreaterEqual: return function.binary(il::ExprOp::CmpLeS, b, a);
+      case il::ConditionCode::SignedLess: return function.binary(il::ExprOp::CmpLtS, a, b);
+      case il::ConditionCode::SignedGreater: return function.binary(il::ExprOp::CmpLtS, b, a);
+      case il::ConditionCode::SignedLessEqual: return function.binary(il::ExprOp::CmpLeS, a, b);
+      case il::ConditionCode::Always: return function.constant(expr.type, 1);
+      case il::ConditionCode::Never: return function.constant(expr.type, 0);
+      default: break;
+    }
+  }
+  if (flagOp == il::FlagOp::Add && def.operandCount >= 2) {
+    const il::ExprId a = def.operands[0];
+    const il::ExprId b = def.operands[1];
+    const unsigned w = il::flagDefWidth(def.immediate);
+    if (w > 1 && w <= 64 &&
+        (code == il::ConditionCode::SignedLess || code == il::ConditionCode::SignedLessEqual ||
+         code == il::ConditionCode::SignedGreater ||
+         code == il::ConditionCode::SignedGreaterEqual)) {
+      const uint64_t mask = w == 64 ? ~0ULL : lowMask(w);
+      const uint64_t signBit = 1ULL << (w - 1);
+      uint64_t c = 0;
+      il::ExprId x;
+      if (function.asConstant(b, c) && (c & mask) != signBit) {
+        x = a;
+      } else if (function.asConstant(a, c) && (c & mask) != signBit) {
+        x = b;
+      }
+      if (x.valid()) {
+        const il::ExprId negC = function.constant(il::Type::integer(w), (0ULL - c) & mask);
+        if (code == il::ConditionCode::SignedLess) {
+          return function.binary(il::ExprOp::CmpLtS, x, negC);
+        }
+        if (code == il::ConditionCode::SignedLessEqual) {
+          return function.binary(il::ExprOp::CmpLeS, x, negC);
+        }
+        if (code == il::ConditionCode::SignedGreater) {
+          return function.binary(il::ExprOp::CmpLtS, negC, x);
+        }
+        return function.binary(il::ExprOp::CmpLeS, negC, x);
+      }
     }
   }
   return {};

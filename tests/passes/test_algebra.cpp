@@ -1154,4 +1154,49 @@ TEST_CASE("reassociated and truncated 2*(x&C) MBA forms collapse to XOR", "[pass
         f.function.binary(ExprOp::Xor, basePlusD, f.function.constant(u64, C)));
 }
 
+TEST_CASE("cmn signed flag lowering, SExt range bounds, and reassociated BoolVal sub",
+          "[passes][algebra]") {
+  Fixture f;
+  const Type u8 = Type::integer(8);
+  const Type u32 = Type::integer(32);
+  const ExprId x64 = f.function.entryReg(f.function.registers().find("x0"));
+  const ExprId x32 = f.function.cast(ExprOp::Trunc, u32, x64);
+  const ExprId x8 = f.function.cast(ExprOp::Trunc, u8, x64);
+  const ExprId y32 = f.function.cast(ExprOp::Trunc, u32,
+                                     f.function.entryReg(f.function.registers().find("x1")));
+
+  // 1. FlagOp::Add (`cmn x32, #0x7f`) SignedLessEqual -> `x32 <=s -0x7f`
+  const std::array<ExprId, 2> addOps = {x32, f.function.constant(u32, 0x7fu)};
+  const ExprId addFlags = f.function.flagDef(xdec::il::FlagOp::Add, 32, addOps);
+  const ExprId cmnLe = f.function.flagCondition(addFlags, xdec::il::ConditionCode::SignedLessEqual);
+  CHECK(xdec::passes::simplifyAlgebra(f.function, cmnLe) ==
+        f.function.binary(ExprOp::CmpLeS, x32, f.function.constant(u32, 0xffffff81u)));
+
+  // 2. SExt(x:i8) <=s 0x7f is always true; ZExt(x:i8) <=u 0xff is always true.
+  const ExprId sext8 = f.function.cast(ExprOp::SExt, u32, x8);
+  const ExprId zext8 = f.function.cast(ExprOp::ZExt, u32, x8);
+  CHECK(xdec::passes::simplifyAlgebra(
+            f.function, f.function.binary(ExprOp::CmpLeS, sext8, f.function.constant(u32, 0x7fu))) ==
+        f.function.boolean(true));
+  CHECK(xdec::passes::simplifyAlgebra(
+            f.function, f.function.binary(ExprOp::CmpLeU, zext8, f.function.constant(u32, 0xffu))) ==
+        f.function.boolean(true));
+
+  // 3. Reassociated `(y + (!p * 0x24)) - (p << 3) -> y + select(p, -8, 0x24)`
+  const ExprId p = f.function.binary(ExprOp::CmpEq, x32, f.function.constant(u32, 1));
+  const ExprId np = f.function.binary(ExprOp::CmpNe, x32, f.function.constant(u32, 1));
+  const ExprId lhs = f.function.binary(
+      ExprOp::Add, y32,
+      f.function.binary(ExprOp::Mul, f.function.cast(ExprOp::ZExt, u32, np),
+                        f.function.constant(u32, 0x24u)));
+  const ExprId rhs = f.function.binary(ExprOp::Shl, f.function.cast(ExprOp::ZExt, u32, p),
+                                       f.function.constant(u32, 3u));
+  const ExprId sub = f.function.binary(ExprOp::Sub, lhs, rhs);
+  const ExprId simplified = xdec::passes::simplifyAlgebra(f.function, sub);
+  const ExprId expected = f.function.binary(
+      ExprOp::Add, y32,
+      f.function.select(np, f.function.constant(u32, 0x24u), f.function.constant(u32, 0xfffffff8u)));
+  CHECK(simplified == expected);
+}
+
 }  // namespace
