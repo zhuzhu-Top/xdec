@@ -19,7 +19,11 @@ namespace xdec::passes {
 
 namespace {
 
-[[nodiscard]] bool exprReferencesEntryReg(const il::Function& function, il::ExprId root,
+/// True when `root` may compute a pointer derived from `targetReg` through
+/// pointer-preserving ops (Add/Sub/And/Or/ZExt/SExt/Bitcast/Select). Pure
+/// integer hashes such as `Mul`/`Xor`/`Trunc`/`ShrU` (e.g. MixAddress) cannot
+/// manufacture a valid stack pointer into the current frame.
+[[nodiscard]] bool exprMayDeriveSpPointer(const il::Function& function, il::ExprId root,
                                           il::RegId targetReg) {
   if (!root.valid() || !targetReg.valid()) {
     return false;
@@ -37,8 +41,21 @@ namespace {
         il::RegId{static_cast<uint32_t>(expr.immediate)} == targetReg) {
       return true;
     }
-    for (unsigned i = 0; i < expr.operandCount; ++i) {
-      work.push_back(expr.operands[i]);
+    switch (expr.op) {
+      case il::ExprOp::Add:
+      case il::ExprOp::Sub:
+      case il::ExprOp::And:
+      case il::ExprOp::Or:
+      case il::ExprOp::ZExt:
+      case il::ExprOp::SExt:
+      case il::ExprOp::Bitcast:
+      case il::ExprOp::Select:
+        for (unsigned i = 0; i < expr.operandCount; ++i) {
+          work.push_back(expr.operands[i]);
+        }
+        break;
+      default:
+        break;
     }
   }
   return false;
@@ -244,10 +261,12 @@ class StackProp {
 
     struct MemEvent {
       std::size_t opIndex = 0;
-      bool isCallOrOpaque = false;
+      bool isCall = false;
+      bool isOpaque = false;
       bool isOtherStore = false;
       il::ExprId stackAddress;
       unsigned size = 0;
+      std::optional<int64_t> callSpDelta;
     };
     struct StackStoreInfo {
       il::BlockId blockId;
@@ -288,7 +307,7 @@ class StackProp {
             }
             if (op.code == il::OpCode::Phi ||
                 frame_.classify(operands[i]).kind == analysis::AddressKind::Other) {
-              if (exprReferencesEntryReg(function_, operands[i], spRoot)) {
+              if (exprMayDeriveSpPointer(function_, operands[i], spRoot)) {
                 hasDynamicSpEscape = true;
                 break;
               }
@@ -296,16 +315,20 @@ class StackProp {
           }
         }
 
-        if (op.code == il::OpCode::Call || op.code == il::OpCode::Intrinsic ||
-            op.code == il::OpCode::Unimplemented) {
-          events.push_back({opIdx, /*isCallOrOpaque=*/true, false, il::ExprId{}, 0});
+        if (op.code == il::OpCode::Call) {
+          events.push_back({opIdx, /*isCall=*/true, /*isOpaque=*/false, false, il::ExprId{}, 0,
+                            function_.callSpDelta(opId)});
+        } else if (op.code == il::OpCode::Intrinsic || op.code == il::OpCode::Unimplemented) {
+          events.push_back(
+              {opIdx, /*isCall=*/false, /*isOpaque=*/true, false, il::ExprId{}, 0, std::nullopt});
         } else if (op.code == il::OpCode::Store && operands.size() >= 2) {
           const analysis::AddressInfo info = frame_.classify(operands[0]);
           const unsigned size = op.type.bits() / 8;
           if (info.kind == analysis::AddressKind::Other) {
-            events.push_back({opIdx, false, /*isOtherStore=*/true, il::ExprId{}, size});
+            events.push_back(
+                {opIdx, false, false, /*isOtherStore=*/true, il::ExprId{}, size, std::nullopt});
           } else if (info.kind == analysis::AddressKind::StackSlot && size > 0) {
-            events.push_back({opIdx, false, false, operands[0], size});
+            events.push_back({opIdx, false, false, false, operands[0], size, std::nullopt});
             stores.push_back({blockId, opIdx, operands[0], operands[1], info.delta, size});
           }
         } else if (op.code == il::OpCode::Load && !operands.empty()) {
@@ -325,15 +348,43 @@ class StackProp {
 
     const analysis::StackEscapeMap escapes =
         analysis::StackEscapeMap::compute(function_, frame_);
-    const bool frameFullyUnescaped = !hasDynamicSpEscape && escapes.regions().empty();
+    const bool hasEscapes = !escapes.regions().empty();
+    int64_t minEscapedDelta = 0;
+    if (hasEscapes) {
+      minEscapedDelta = escapes.regions().front().baseDelta;
+      for (const analysis::StackEscapeRegion& r : escapes.regions()) {
+        minEscapedDelta = std::min(minEscapedDelta, r.baseDelta);
+      }
+    }
 
-    auto eventClobbers = [&](const MemEvent& ev, il::ExprId slotAddr, unsigned slotSize,
-                             bool spareOtherStores) -> bool {
-      if (ev.isCallOrOpaque) {
+    // A local spill slot strictly inside this function's own frame (`delta < 0`,
+    // `delta + size <= 0`) and strictly below every escaped stack address
+    // (`delta + size <= minEscapedDelta`) cannot be aliased by any forward-indexed
+    // pointer passed to a callee or stored to memory when no dynamic sp-derived
+    // pointer exists.
+    const auto isUnescapedSpillSlot = [&](int64_t delta, unsigned size) -> bool {
+      if (hasDynamicSpEscape || delta >= 0 || delta + static_cast<int64_t>(size) > 0) {
+        return false;
+      }
+      return !hasEscapes || (delta + static_cast<int64_t>(size) <= minEscapedDelta);
+    };
+
+    auto eventClobbers = [&](const MemEvent& ev, il::ExprId slotAddr, int64_t slotDelta,
+                             unsigned slotSize, bool unescapedSpill) -> bool {
+      if (ev.isOpaque) {
         return true;
       }
+      if (ev.isCall) {
+        if (!unescapedSpill) {
+          return true;
+        }
+        // Callee's own stack frame grows below `entry(sp) + *callSpDelta`;
+        // a slot strictly at or above `callSpDelta` lies inside our allocated
+        // frame and cannot be overwritten by the callee's frame.
+        return !ev.callSpDelta.has_value() || slotDelta < *ev.callSpDelta;
+      }
       if (ev.isOtherStore) {
-        return !spareOtherStores;
+        return !unescapedSpill;
       }
       return frame_.mayAlias(ev.stackAddress, ev.size, slotAddr, slotSize) !=
              analysis::AliasResult::No;
@@ -373,18 +424,13 @@ class StackProp {
         continue;
       }
 
-      // An unknown-pointer store can never alias a local slot strictly inside
-      // this function's own newly-allocated frame when zero stack addresses
-      // escape and no dynamic `sp`-derived address exists anywhere.
-      const bool spareOtherStores =
-          frameFullyUnescaped && store.delta < 0 &&
-          store.delta <= -static_cast<int64_t>(store.size);
+      const bool spareOtherStores = isUnescapedSpillSlot(store.delta, store.size);
 
       // The store must survive to the end of its own block.
       bool killedAfterStore = false;
       for (const MemEvent& ev : blockEvents[store.blockId.index()]) {
         if (ev.opIndex > store.opIndex &&
-            eventClobbers(ev, store.address, store.size, spareOtherStores)) {
+            eventClobbers(ev, store.address, store.delta, store.size, spareOtherStores)) {
           killedAfterStore = true;
           break;
         }
@@ -411,7 +457,7 @@ class StackProp {
         inKilled[bid.index()] = 0;
         outKilled[bid.index()] = 0;
         for (const MemEvent& ev : blockEvents[bid.index()]) {
-          if (eventClobbers(ev, store.address, store.size, spareOtherStores)) {
+          if (eventClobbers(ev, store.address, store.delta, store.size, spareOtherStores)) {
             outKilled[bid.index()] = 1;
             worklist.push_back(bid);
             break;
@@ -447,7 +493,7 @@ class StackProp {
         bool killedBeforeLoad = false;
         for (const MemEvent& ev : blockEvents[load.blockId.index()]) {
           if (ev.opIndex < load.opIndex &&
-              eventClobbers(ev, store.address, store.size, spareOtherStores)) {
+              eventClobbers(ev, store.address, store.delta, store.size, spareOtherStores)) {
             killedBeforeLoad = true;
             break;
           }
