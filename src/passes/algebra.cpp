@@ -228,15 +228,158 @@ class Algebra {
         return function_.binary(il::ExprOp::Add, inner.operands[0],
                                 function_.constant(expr.type, folded));
       }
-      // (k1 - x) + k2 → (k1+k2) - x: the constant-on-the-left subtraction,
-      // which commutative normalisation cannot reach because subtraction does
-      // not commute. Chains of these are how a single `seed - x` ends up spread
-      // across four nested nodes.
+    // (k1 - x) + k2 → (k1+k2) - x: the constant-on-the-left subtraction,
+    // which commutative normalisation cannot reach because subtraction does
+    // not commute. Chains of these are how a single `seed - x` ends up spread
+    // across four nested nodes.
       if (inner.op == il::ExprOp::Sub && pred_.constant(inner.operands[0], k1)) {
         return function_.binary(
             il::ExprOp::Sub,
             function_.constant(expr.type, zeroExtend(k1 + k, expr.type.bits())),
             inner.operands[1]);
+      }
+    }
+    // Push additive constant into constant-armed Select:
+    //   select(c, k1, k2) + k -> select(c, k1 + k, k2 + k)
+    if (pred_.constant(y, k) && function_.expr(x).op == il::ExprOp::Select &&
+        expr.type.isScalarInteger() && expr.type.bits() <= 64) {
+      const il::Expr sel = function_.expr(x);
+      uint64_t k1 = 0;
+      uint64_t k2 = 0;
+      if (pred_.constant(sel.operands[1], k1) && pred_.constant(sel.operands[2], k2)) {
+        return simplify(function_.select(
+            sel.operands[0],
+            function_.constant(expr.type, zeroExtend(k1 + k, expr.type.bits())),
+            function_.constant(expr.type, zeroExtend(k2 + k, expr.type.bits()))));
+      }
+    }
+    // Complementary boolean weighted sums (classic branchless state-update
+    // idiom):
+    //   zext(b) * K1 + zext(!b) * K2            -> select(b, K1, K2)
+    //   (base + zext(b) * K1) + zext(!b) * K2   -> base + select(b, K1, K2)
+    if (expr.type.isScalarInteger() && expr.type.bits() <= 64) {
+      const auto matchScaledBool = [&](il::ExprId termId, il::ExprId& outBool,
+                                       uint64_t& outWeight) -> bool {
+        const il::Expr t = function_.expr(termId);
+        if (t.op == il::ExprOp::ZExt && t.operandCount == 1 &&
+            function_.expr(t.operands[0]).type.isScalarInteger() &&
+            function_.expr(t.operands[0]).type.bits() == 1) {
+          outBool = t.operands[0];
+          outWeight = 1;
+          return true;
+        }
+        uint64_t w = 0;
+        if (t.op == il::ExprOp::Mul && pred_.constant(t.operands[1], w)) {
+          const il::Expr z = function_.expr(t.operands[0]);
+          if (z.op == il::ExprOp::ZExt && z.operandCount == 1 &&
+              function_.expr(z.operands[0]).type.isScalarInteger() &&
+              function_.expr(z.operands[0]).type.bits() == 1) {
+            outBool = z.operands[0];
+            outWeight = w;
+            return true;
+          }
+        }
+        if (t.op == il::ExprOp::Shl && pred_.constant(t.operands[1], w) && w < expr.type.bits()) {
+          const il::Expr z = function_.expr(t.operands[0]);
+          if (z.op == il::ExprOp::ZExt && z.operandCount == 1 &&
+              function_.expr(z.operands[0]).type.isScalarInteger() &&
+              function_.expr(z.operands[0]).type.bits() == 1) {
+            outBool = z.operands[0];
+            outWeight = uint64_t{1} << w;
+            return true;
+          }
+        }
+        return false;
+      };
+      const auto areComplementary = [&](il::ExprId b1, il::ExprId b2) -> bool {
+        const il::Expr e1 = function_.expr(b1);
+        const il::Expr e2 = function_.expr(b2);
+        if (e1.op == il::ExprOp::Not && e1.operands[0] == b2) {
+          return true;
+        }
+        if (e2.op == il::ExprOp::Not && e2.operands[0] == b1) {
+          return true;
+        }
+        if (e1.operandCount == 2 && e2.operandCount == 2) {
+          const bool sameOrder = e1.operands[0] == e2.operands[0] && e1.operands[1] == e2.operands[1];
+          const bool swapOrder = e1.operands[0] == e2.operands[1] && e1.operands[1] == e2.operands[0];
+          if ((e1.op == il::ExprOp::CmpEq && e2.op == il::ExprOp::CmpNe) ||
+              (e1.op == il::ExprOp::CmpNe && e2.op == il::ExprOp::CmpEq)) {
+            return sameOrder || swapOrder;
+          }
+          if ((e1.op == il::ExprOp::CmpLtU && e2.op == il::ExprOp::CmpLeU) ||
+              (e1.op == il::ExprOp::CmpLeU && e2.op == il::ExprOp::CmpLtU) ||
+              (e1.op == il::ExprOp::CmpLtS && e2.op == il::ExprOp::CmpLeS) ||
+              (e1.op == il::ExprOp::CmpLeS && e2.op == il::ExprOp::CmpLtS)) {
+            return swapOrder;
+          }
+        }
+        return false;
+      };
+
+      // Same-or-complementary boolean Select + Select or Select + scaled-bool:
+      //   select(b, k1, k2) + select(b, k3, k4)         -> select(b, k1+k3, k2+k4)
+      //   select(b, k1, k2) + zext(b)*k3                -> select(b, k1+k3, k2)
+      //   select(b, k1, k2) + zext(!b)*k3               -> select(b, k1, k2+k3)
+      // plus the reassociated `(base + term1) + term2` form.
+      const auto matchConstSelectOrBool = [&](il::ExprId termId, il::ExprId& outBool,
+                                              uint64_t& outTrueVal,
+                                              uint64_t& outFalseVal) -> bool {
+        const il::Expr t = function_.expr(termId);
+        uint64_t kt = 0;
+        uint64_t kf = 0;
+        if (t.op == il::ExprOp::Select && pred_.constant(t.operands[1], kt) &&
+            pred_.constant(t.operands[2], kf)) {
+          outBool = t.operands[0];
+          outTrueVal = kt;
+          outFalseVal = kf;
+          return true;
+        }
+        uint64_t w = 0;
+        if (matchScaledBool(termId, outBool, w)) {
+          outTrueVal = w;
+          outFalseVal = 0;
+          return true;
+        }
+        return false;
+      };
+      const auto combineBoolTerms = [&](il::ExprId id1, il::ExprId id2) -> il::ExprId {
+        il::ExprId cb1;
+        il::ExprId cb2;
+        uint64_t t1 = 0, f1 = 0, t2 = 0, f2 = 0;
+        if (!matchConstSelectOrBool(id1, cb1, t1, f1) ||
+            !matchConstSelectOrBool(id2, cb2, t2, f2)) {
+          return {};
+        }
+        if (cb1 == cb2) {
+          return simplify(function_.select(
+              cb1, function_.constant(expr.type, zeroExtend(t1 + t2, expr.type.bits())),
+              function_.constant(expr.type, zeroExtend(f1 + f2, expr.type.bits()))));
+        }
+        if (areComplementary(cb1, cb2)) {
+          return simplify(function_.select(
+              cb1, function_.constant(expr.type, zeroExtend(t1 + f2, expr.type.bits())),
+              function_.constant(expr.type, zeroExtend(f1 + t2, expr.type.bits()))));
+        }
+        return {};
+      };
+
+      if (const il::ExprId merged = combineBoolTerms(x, y); merged.valid()) {
+        return merged;
+      }
+      // Reassociated `(base + term1) + term2` (either arm).
+      for (const int arm : {0, 1}) {
+        const il::Expr outer = function_.expr(expr.operands[arm]);
+        const il::ExprId term2 = expr.operands[arm ^ 1];
+        if (outer.op == il::ExprOp::Add) {
+          for (const int subArm : {0, 1}) {
+            if (const il::ExprId merged = combineBoolTerms(outer.operands[subArm], term2);
+                merged.valid()) {
+              return simplify(
+                  function_.binary(il::ExprOp::Add, outer.operands[subArm ^ 1], merged));
+            }
+          }
+        }
       }
     }
     return unchanged(expr);
@@ -567,6 +710,27 @@ class Algebra {
       return function_.binary(il::ExprOp::Sub, inner.operands[0],
                               function_.constant(expr.type, 1));
     }
+    // Canonicalize negated integer comparisons (`!(a == b)` -> `a != b`,
+    // `!(a < b)` -> `b <= a`, etc.) so complementary predicates share identical
+    // ExprIds and collapse in Select / boolean weighted-sum rules.
+    if (expr.type.isScalarInteger() && expr.type.bits() == 1 && inner.operandCount == 2) {
+      switch (inner.op) {
+        case il::ExprOp::CmpEq:
+          return function_.binary(il::ExprOp::CmpNe, inner.operands[0], inner.operands[1]);
+        case il::ExprOp::CmpNe:
+          return function_.binary(il::ExprOp::CmpEq, inner.operands[0], inner.operands[1]);
+        case il::ExprOp::CmpLtU:
+          return function_.binary(il::ExprOp::CmpLeU, inner.operands[1], inner.operands[0]);
+        case il::ExprOp::CmpLeU:
+          return function_.binary(il::ExprOp::CmpLtU, inner.operands[1], inner.operands[0]);
+        case il::ExprOp::CmpLtS:
+          return function_.binary(il::ExprOp::CmpLeS, inner.operands[1], inner.operands[0]);
+        case il::ExprOp::CmpLeS:
+          return function_.binary(il::ExprOp::CmpLtS, inner.operands[1], inner.operands[0]);
+        default:
+          break;
+      }
+    }
     return unchanged(expr);
   }
 
@@ -688,16 +852,46 @@ class Algebra {
     if (pred_.constant(expr.operands[0], condition)) {
       return expr.operands[condition != 0 ? 1 : 2];
     }
-    if (expr.operands[1] == expr.operands[2]) {
-      return expr.operands[1];
+    const il::ExprId cond = expr.operands[0];
+    il::ExprId tVal = expr.operands[1];
+    il::ExprId fVal = expr.operands[2];
+    if (tVal == fVal) {
+      return tVal;
+    }
+    if (function_.expr(cond).op == il::ExprOp::Not && function_.expr(cond).operandCount == 1) {
+      return simplify(function_.select(function_.expr(cond).operands[0], fVal, tVal));
+    }
+    // Nested redundant select on the same condition:
+    //   select(c, select(c, a, b), d) -> select(c, a, d)
+    //   select(c, a, select(c, b, d)) -> select(c, a, d)
+    if (function_.expr(tVal).op == il::ExprOp::Select &&
+        function_.expr(tVal).operands[0] == cond) {
+      return simplify(function_.select(cond, function_.expr(tVal).operands[1], fVal));
+    }
+    if (function_.expr(fVal).op == il::ExprOp::Select &&
+        function_.expr(fVal).operands[0] == cond) {
+      return simplify(function_.select(cond, tVal, function_.expr(fVal).operands[2]));
+    }
+    // Known value of `zext(c)` inside its own true/false arms:
+    //   select(c, zext(c), f) -> select(c, 1, f)
+    //   select(c, t, zext(c)) -> select(c, t, 0)
+    if (expr.type.isScalarInteger() && expr.type.bits() <= 64) {
+      if (function_.expr(tVal).op == il::ExprOp::ZExt &&
+          function_.expr(tVal).operands[0] == cond) {
+        return simplify(function_.select(cond, function_.constant(expr.type, 1), fVal));
+      }
+      if (function_.expr(fVal).op == il::ExprOp::ZExt &&
+          function_.expr(fVal).operands[0] == cond) {
+        return simplify(function_.select(cond, tVal, function_.constant(expr.type, 0)));
+      }
     }
     if (expr.type.isScalarInteger() && expr.type.bits() == 1 &&
-        function_.expr(expr.operands[0]).type == expr.type) {
-      if (pred_.isConst(expr.operands[1], 1) && pred_.isConst(expr.operands[2], 0)) {
-        return expr.operands[0];
+        function_.expr(cond).type == expr.type) {
+      if (pred_.isConst(tVal, 1) && pred_.isConst(fVal, 0)) {
+        return cond;
       }
-      if (pred_.isConst(expr.operands[1], 0) && pred_.isConst(expr.operands[2], 1)) {
-        return function_.unary(il::ExprOp::Not, expr.operands[0]);
+      if (pred_.isConst(tVal, 0) && pred_.isConst(fVal, 1)) {
+        return simplify(function_.unary(il::ExprOp::Not, cond));
       }
     }
     return unchanged(expr);

@@ -17,6 +17,7 @@
 #include "xdec/obs/log.h"
 #include "xdec/obs/metrics.h"
 #include "xdec/obs/span.h"
+#include "xdec/passes/fold_resolved_branch.h"
 #include "xdec/passes/resolve_indirect.h"
 #include "xdec/spec/lift.h"
 #include "xdec/support/stop.h"
@@ -223,7 +224,38 @@ struct Probe {
       discoveries.insert(filteredMissing.begin(), filteredMissing.end());
       pending[found.branch] = std::move(filteredTargets);
     });
-    return pass->run(context);
+    XDEC_TRY(const bool firstMutated, pass->run(context));
+    // Record every branch that resolve-indirect just resolved before foldPass
+    // rewrites 1-target / 2-way IndirectBranches into Branch / CondBranch, so
+    // the driver still carries those edges across the next round's fresh lift.
+    for (const auto& [branchVa, targetVas] : harvest(function)) {
+      if (!pending.contains(branchVa)) {
+        pending[branchVa] = targetVas;
+      }
+    }
+    // Fold resolved 1-target and 2-way boolean jump tables into native
+    // Branch/CondBranch during discovery so dominating branch conditions and
+    // edge-sensitive Phi constants propagate into downstream jump tables on
+    // the very next probe without waiting for the final round.
+    std::unique_ptr<pass::Pass> foldPass = passes::makeFoldResolvedBranchPass();
+    bool foldedAny = false;
+    for (unsigned iter = 0; iter < 3; ++iter) {
+      XDEC_TRY(const bool step, foldPass->run(context));
+      if (!step) {
+        break;
+      }
+      foldedAny = true;
+    }
+    if (!foldedAny) {
+      return firstMutated;
+    }
+    // Second probe after branch folding uses fast table/value-set resolution
+    // only (path exploration already ran on the first probe).
+    analysis::PathExploreOptions noPathExplore = options.pathExplore;
+    noPathExplore.enabled = false;
+    context.setPathExploreOptions(&noPathExplore);
+    XDEC_TRY(const bool secondMutated, pass->run(context));
+    return firstMutated || foldedAny || secondMutated;
   }
 };
 

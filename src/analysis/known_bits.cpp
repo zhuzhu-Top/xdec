@@ -1,5 +1,6 @@
 #include "xdec/analysis/known_bits.h"
 
+#include <algorithm>
 #include <bit>
 #include <unordered_map>
 #include <unordered_set>
@@ -596,9 +597,10 @@ struct BitSlice {
 
 }  // namespace
 
-std::optional<uint64_t> tryFoldSmallDomainConstant(const il::Function& function, il::ExprId root,
-                                                   unsigned maxVaryingBits, unsigned maxNodes) {
-  if (!root.valid() || maxVaryingBits == 0 || maxVaryingBits > 12) {
+std::optional<std::vector<uint64_t>> enumerateSmallDomainValues(
+    const il::Function& function, il::ExprId root, unsigned maxVaryingBits, unsigned maxNodes,
+    std::size_t maxUnique) {
+  if (!root.valid() || maxVaryingBits == 0 || maxVaryingBits > 12 || maxUnique == 0) {
     return std::nullopt;
   }
   const il::Expr& rootExpr = function.expr(root);
@@ -802,8 +804,9 @@ std::optional<uint64_t> tryFoldSmallDomainConstant(const il::Function& function,
   std::vector<uint64_t> values(dag.size(), 0);
   std::vector<uint64_t> groupValues(groups.size(), 0);
   std::vector<uint64_t> varValues(vars.size(), 0);
+  std::vector<uint64_t> uniqueOut;
+  uniqueOut.reserve(std::min<std::size_t>(maxUnique, 16));
 
-  uint64_t expected = 0;
   for (uint64_t state = 0; state < totalStates; ++state) {
     unsigned bitCursor = 0;
     for (std::size_t gi = 0; gi < groups.size(); ++gi) {
@@ -850,13 +853,25 @@ std::optional<uint64_t> tryFoldSmallDomainConstant(const il::Function& function,
     }
 
     const uint64_t cur = values[static_cast<std::size_t>(rootNode)];
-    if (state == 0) {
-      expected = cur;
-    } else if (cur != expected) {
-      return std::nullopt;  // Early exit on first mismatch!
+    if (std::find(uniqueOut.begin(), uniqueOut.end(), cur) == uniqueOut.end()) {
+      if (uniqueOut.size() >= maxUnique) {
+        return std::nullopt;  // Early exit once distinct outputs exceed cap!
+      }
+      uniqueOut.push_back(cur);
     }
   }
-  return expected;
+  std::sort(uniqueOut.begin(), uniqueOut.end());
+  return uniqueOut;
+}
+
+std::optional<uint64_t> tryFoldSmallDomainConstant(const il::Function& function, il::ExprId root,
+                                                   unsigned maxVaryingBits, unsigned maxNodes) {
+  const auto vals =
+      enumerateSmallDomainValues(function, root, maxVaryingBits, maxNodes, /*maxUnique=*/1);
+  if (!vals.has_value() || vals->size() != 1) {
+    return std::nullopt;
+  }
+  return (*vals)[0];
 }
 
 }  // namespace xdec::analysis

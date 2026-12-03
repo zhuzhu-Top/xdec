@@ -9,6 +9,7 @@
 #include <vector>
 
 #include "xdec/analysis/image_eval.h"
+#include "xdec/analysis/index_bound.h"
 #include "xdec/analysis/jump_table.h"
 #include "xdec/binary/cache_pointer.h"
 #include "xdec/il/expr_roots.h"
@@ -331,6 +332,193 @@ void removeOrphanedLoads(il::Function& function,
   }
 }
 
+/// Removes one incoming edge `fromBlock -> targetBlock` from every Phi op in
+/// `targetBlock`, keeping `targetBlock.predecessors` aligned before
+/// `rebuildEdges()`.
+void dropPhiIncoming(il::Function& function, il::BlockId fromBlock, il::BlockId targetBlock) {
+  auto& preds = function.block(targetBlock).predecessors;
+  const auto it = std::find(preds.begin(), preds.end(), fromBlock);
+  if (it == preds.end()) {
+    return;
+  }
+  const std::size_t slot = static_cast<std::size_t>(it - preds.begin());
+  preds.erase(it);
+  for (const il::OpId opId : function.block(targetBlock).ops) {
+    const il::Op& op = function.op(opId);
+    if (op.code != il::OpCode::Phi) {
+      break;
+    }
+    const auto ops = function.operands(op);
+    if (slot < ops.size()) {
+      std::vector<il::ExprId> next;
+      next.reserve(ops.size() - 1);
+      for (std::size_t i = 0; i < ops.size(); ++i) {
+        if (i != slot) {
+          next.push_back(ops[i]);
+        }
+      }
+      function.setOperands(opId, next);
+    }
+  }
+}
+
+/// Simplifies trivial 1-operand (or identical-operand) Phis exposed after
+/// pruning stale carried branch edges.
+bool simplifyTrivialPhis(il::Function& function) {
+  std::unordered_map<uint32_t, il::ExprId> replacements;
+  std::vector<std::pair<il::BlockId, il::OpId>> dead;
+  for (const il::BlockId bid : function.blockHandles()) {
+    for (const il::OpId oid : function.block(bid).ops) {
+      const il::Op& op = function.op(oid);
+      if (op.code != il::OpCode::Phi) {
+        break;
+      }
+      if (!op.result.valid()) {
+        continue;
+      }
+      const auto ops = function.operands(op);
+      if (ops.empty()) {
+        continue;
+      }
+      const il::ExprId selfRef = function.valueRef(op.result);
+      il::ExprId unique;
+      bool multi = false;
+      for (const il::ExprId arm : ops) {
+        if (arm == selfRef) {
+          continue;
+        }
+        if (!unique.valid()) {
+          unique = arm;
+        } else if (arm != unique) {
+          multi = true;
+          break;
+        }
+      }
+      if (!multi && unique.valid()) {
+        replacements[op.result.index()] = unique;
+        dead.emplace_back(bid, oid);
+      }
+    }
+  }
+  if (dead.empty()) {
+    return false;
+  }
+
+  // Transitive cycle-safe substitution over `replacements` so deleting chained
+  // Phis in one batch never leaves a dangling reference to a deleted ValueId.
+  std::unordered_map<uint32_t, il::ExprId> memo;
+  std::set<uint32_t> active;
+  auto substExpr = [&](auto& self, il::ExprId id) -> il::ExprId {
+    if (!id.valid()) {
+      return id;
+    }
+    if (const auto it = memo.find(id.index()); it != memo.end()) {
+      return it->second;
+    }
+    const il::Expr e = function.expr(id);
+    if (e.op == il::ExprOp::Value) {
+      const uint32_t vid = static_cast<uint32_t>(e.immediate);
+      if (const auto rit = replacements.find(vid); rit != replacements.end()) {
+        if (active.insert(vid).second) {
+          const il::ExprId resolved = self(self, rit->second);
+          active.erase(vid);
+          memo[id.index()] = resolved;
+          return resolved;
+        }
+      }
+      memo[id.index()] = id;
+      return id;
+    }
+    if (e.operandCount == 0) {
+      memo[id.index()] = id;
+      return id;
+    }
+    il::Expr rebuilt = e;
+    bool touched = false;
+    for (unsigned i = 0; i < e.operandCount; ++i) {
+      const il::ExprId next = self(self, e.operands[i]);
+      touched |= next != e.operands[i];
+      rebuilt.operands[i] = next;
+    }
+    const il::ExprId out = touched ? function.intern(rebuilt) : id;
+    memo[id.index()] = out;
+    return out;
+  };
+
+  for (const il::BlockId bid : function.blockHandles()) {
+    for (const il::OpId oid : function.block(bid).ops) {
+      const auto ops = function.operands(function.op(oid));
+      if (ops.empty()) {
+        continue;
+      }
+      std::vector<il::ExprId> next(ops.begin(), ops.end());
+      bool touched = false;
+      for (il::ExprId& opnd : next) {
+        const il::ExprId rep = substExpr(substExpr, opnd);
+        touched |= rep != opnd;
+        opnd = rep;
+      }
+      if (touched) {
+        function.setOperands(oid, next);
+      }
+    }
+  }
+  for (const auto& [bid, oid] : dead) {
+    function.removeOp(bid, oid);
+  }
+  return true;
+}
+
+/// Computes a strictly tighter target subset for an already-resolved
+/// `IndirectBranch` when algebraic simplification or dominating branch
+/// conditions have narrowed its jump-table index set below the stale target
+/// set carried from earlier discovery rounds.
+[[nodiscard]] std::optional<std::vector<il::BlockId>> tightenJumpTableTargets(
+    const il::Function& function, const ByteReader& image, analysis::ImageEval& eval,
+    il::ExprId targetExpr, std::span<const il::BlockId> existingTargets) {
+  if (existingTargets.size() <= 1) {
+    return std::nullopt;
+  }
+  const auto resolveConst = [&eval](il::ExprId id) -> std::optional<uint64_t> {
+    const analysis::ValueSet vs = eval.eval(id);
+    if (!vs.isTop() && vs.values().size() == 1) {
+      return vs.values()[0];
+    }
+    return std::nullopt;
+  };
+  const auto table = analysis::matchJumpTable(function, targetExpr, resolveConst);
+  if (!table.has_value() || !table->index.valid()) {
+    return std::nullopt;
+  }
+  const auto indices = analysis::preciseIndexSet(function, table->index, resolveConst);
+  if (!indices.has_value() || indices->empty()) {
+    return std::nullopt;
+  }
+
+  std::vector<il::BlockId> tight;
+  for (const uint64_t idx : *indices) {
+    const uint64_t va = tableEntryTarget(image, *table, idx);
+    if (va == kNoTarget) {
+      return std::nullopt;
+    }
+    const il::BlockId blk = function.blockAt(va);
+    if (!blk.valid()) {
+      return std::nullopt;
+    }
+    // Only prune to a strict subset of the existing carried targets.
+    if (std::find(existingTargets.begin(), existingTargets.end(), blk) == existingTargets.end()) {
+      return std::nullopt;
+    }
+    if (std::find(tight.begin(), tight.end(), blk) == tight.end()) {
+      tight.push_back(blk);
+    }
+  }
+  if (tight.empty() || tight.size() >= existingTargets.size()) {
+    return std::nullopt;
+  }
+  return tight;
+}
+
 class FoldResolvedBranch final : public pass::FunctionPass {
  public:
   FoldResolvedBranch()
@@ -340,6 +528,7 @@ class FoldResolvedBranch final : public pass::FunctionPass {
           info.level = il::Maturity::Resolved;
           info.produces = il::Maturity::Resolved;
           info.requirements = {"resolve-indirect"};
+          info.fixpoint = true;
           return info;
         }()) {}
 
@@ -349,6 +538,7 @@ class FoldResolvedBranch final : public pass::FunctionPass {
     std::optional<analysis::ImageEval> eval;
     bool changed = false;
     bool foldedCond = false;
+    bool prunedEdges = false;
     std::vector<il::ExprId> discardedTargets;
     for (const il::BlockId blockId : function.blockHandles()) {
       const il::Block& block = function.block(blockId);
@@ -357,9 +547,55 @@ class FoldResolvedBranch final : public pass::FunctionPass {
       }
       const il::OpId terminatorId = block.ops.back();
       il::Op& terminator = function.op(terminatorId);
+
+      // Fold constant CondBranch(Const(0/1), bT, bF) exposed by dom-cond.
+      if (terminator.code == il::OpCode::CondBranch && !function.operands(terminator).empty()) {
+        const auto targets = function.targets(terminator);
+        uint64_t cval = 0;
+        if (targets.size() == 2 && function.asConstant(function.operands(terminator)[0], cval)) {
+          const il::BlockId kept = targets[cval != 0 ? 0 : 1];
+          const il::BlockId dropped = targets[cval != 0 ? 1 : 0];
+          if (dropped != kept) {
+            dropPhiIncoming(function, blockId, dropped);
+            prunedEdges = true;
+          }
+          terminator.code = il::OpCode::Branch;
+          function.setOperands(terminatorId, {});
+          function.setTargets(terminatorId, std::vector<il::BlockId>{kept});
+          function.rebuildEdges();
+          eval.reset();
+          changed = true;
+          continue;
+        }
+      }
+
       if (terminator.code != il::OpCode::IndirectBranch) {
         continue;
       }
+      // First prune stale carried jump-table targets if the index set has
+      // strictly narrowed (e.g. from 4 round-1 targets down to 2).
+      if (image != nullptr && !function.operands(terminator).empty() &&
+          function.targets(terminator).size() > 1) {
+        if (!eval.has_value()) {
+          eval.emplace(function, *image, context.entryRegFacts());
+        }
+        const auto curTargets = function.targets(terminator);
+        const std::vector<il::BlockId> oldTargets(curTargets.begin(), curTargets.end());
+        if (const auto tight = tightenJumpTableTargets(
+                function, *image, *eval, function.operands(terminator)[0], oldTargets)) {
+          for (const il::BlockId oldT : oldTargets) {
+            if (std::find(tight->begin(), tight->end(), oldT) == tight->end()) {
+              dropPhiIncoming(function, blockId, oldT);
+              prunedEdges = true;
+            }
+          }
+          function.setTargets(terminatorId, *tight);
+          function.rebuildEdges();
+          eval.reset();
+          changed = true;
+        }
+      }
+
       const auto targets = function.targets(terminator);
       if (targets.size() == 1) {
         const il::BlockId target = targets[0];
@@ -389,31 +625,45 @@ class FoldResolvedBranch final : public pass::FunctionPass {
     }
     if (changed) {
       function.rebuildEdges();
+      if (prunedEdges) {
+        while (simplifyTrivialPhis(function)) {
+        }
+      }
       removeOrphanedLoads(function, discardedTargets);
-      if (foldedCond && propagateDominatingConditions(function)) {
-        (void)simplifyAlgebra(function);
-        for (const il::BlockId bid : function.blockHandles()) {
-          for (const il::OpId oid : function.block(bid).ops) {
-            const auto ops = function.operands(function.op(oid));
-            if (ops.empty()) {
-              continue;
-            }
-            std::vector<il::ExprId> next(ops.begin(), ops.end());
-            bool touched = false;
-            for (il::ExprId& opnd : next) {
-              const il::ExprId folded = foldConstants(function, opnd);
-              touched |= folded != opnd;
-              opnd = folded;
-            }
-            if (touched) {
-              function.setOperands(oid, next);
+      if (foldedCond || prunedEdges) {
+        const bool condChanged = propagateDominatingConditions(function);
+        const bool algChanged = simplifyAlgebra(function);
+        if (condChanged || algChanged || prunedEdges) {
+          bool callTouched = false;
+          for (const il::BlockId bid : function.blockHandles()) {
+            for (const il::OpId oid : function.block(bid).ops) {
+              const il::Op& op = function.op(oid);
+              const auto ops = function.operands(op);
+              if (ops.empty()) {
+                continue;
+              }
+              std::vector<il::ExprId> next(ops.begin(), ops.end());
+              bool touched = false;
+              for (il::ExprId& opnd : next) {
+                const il::ExprId folded = foldConstants(function, opnd);
+                touched |= folded != opnd;
+                opnd = folded;
+              }
+              if (touched) {
+                function.setOperands(oid, next);
+                if (op.code == il::OpCode::Call) {
+                  callTouched = true;
+                }
+              }
             }
           }
+          while (simplifyTrivialPhis(function)) {
+          }
+          const auto cfmRes = makeConstFoldMemoryPass()->run(context);
+          if (callTouched || (cfmRes.hasValue() && *cfmRes)) {
+            (void)makeResolveCallPass()->run(context);
+          }
         }
-        // Re-fold any immutable loads & indirect calls whose addresses just
-        // became constant under the newly exposed dominating branch condition.
-        (void)makeConstFoldMemoryPass()->run(context);
-        (void)makeResolveCallPass()->run(context);
       }
     }
     return changed;

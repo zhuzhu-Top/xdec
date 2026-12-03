@@ -1,5 +1,6 @@
 // boundOnIndex (see the header for what is being proved and why it has to be).
 #include "xdec/analysis/index_bound.h"
+#include "xdec/analysis/known_bits.h"
 
 #include <algorithm>
 #include <cstdint>
@@ -996,7 +997,13 @@ std::optional<std::vector<uint64_t>> preciseIndexSet(
     const std::function<std::optional<uint64_t>(il::ExprId)>& resolve) {
   std::optional<std::vector<uint64_t>> values = exactValues(function, index, 0, resolve);
   if (!values.has_value() || values->empty() || values->size() > kSetCap) {
-    return std::nullopt;
+    // Fallback to sound small-domain exhaustive enumeration (handles correlated
+    // bit-slices and expressions like `((0x20 - ((-arg2) & 7)) >> 3) -> {3, 4}`).
+    values = enumerateSmallDomainValues(function, index, /*maxVaryingBits=*/8, /*maxNodes=*/96,
+                                        kSetCap);
+    if (!values.has_value() || values->empty() || values->size() > kSetCap) {
+      return std::nullopt;
+    }
   }
   std::sort(values->begin(), values->end());
   return values;

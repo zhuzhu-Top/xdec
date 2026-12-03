@@ -73,9 +73,9 @@ struct TableAddress {
     return TableAddress{constant, static_cast<uint32_t>(amount), scaledExpr.operands[0]};
   }
   if (scaledExpr.op == il::ExprOp::ZExt || scaledExpr.op == il::ExprOp::SExt ||
-      scaledExpr.op == il::ExprOp::And) {
-    // Unscaled, or scaled by an obfuscation no-op the rules kept honest:
-    // entries sit back to back.
+      scaledExpr.op == il::ExprOp::And || defaultStride == 1) {
+    // Unscaled (or byte-stride table where any scalar integer expression
+    // indexes contiguous 1-byte entries directly).
     return TableAddress{constant, defaultStride, scaled};
   }
   return std::nullopt;

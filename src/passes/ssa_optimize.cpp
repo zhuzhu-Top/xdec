@@ -1785,7 +1785,13 @@ bool propagateDominatingConditions(il::Function& function) {
     il::BlockId guardedRoot;
     std::unordered_map<uint32_t, il::ExprId> replacements;
   };
+  struct PhiEdgeFacts {
+    il::BlockId fromBlock;
+    il::BlockId toBlock;
+    std::unordered_map<uint32_t, il::ExprId> replacements;
+  };
   std::vector<EdgeFacts> edges;
+  std::vector<PhiEdgeFacts> phiEdges;
 
   const il::ExprId trueConst = function.constant(il::Type::integer(1), 1);
   const il::ExprId falseConst = function.constant(il::Type::integer(1), 0);
@@ -1844,47 +1850,38 @@ bool propagateDominatingConditions(il::Function& function) {
     if (tBlock == fBlock) {
       continue;
     }
-    if (dom.reachable(tBlock) && function.block(tBlock).predecessors.size() == 1) {
-      EdgeFacts ef;
-      ef.guardedRoot = tBlock;
-      addImpliedFacts(ops[0], true, ef.replacements);
-      if (!ef.replacements.empty()) {
-        edges.push_back(std::move(ef));
-      }
-    }
-    if (dom.reachable(fBlock) && function.block(fBlock).predecessors.size() == 1) {
-      EdgeFacts ef;
-      ef.guardedRoot = fBlock;
-      addImpliedFacts(ops[0], false, ef.replacements);
-      if (!ef.replacements.empty()) {
-        edges.push_back(std::move(ef));
-      }
-    }
-  }
-
-  if (edges.empty()) {
-    return false;
-  }
-
-  bool changed = false;
-  for (const il::BlockId bid : function.blockHandles()) {
-    if (!dom.reachable(bid)) {
-      continue;
-    }
-    std::unordered_map<uint32_t, il::ExprId> active;
-    for (const EdgeFacts& ef : edges) {
-      if (dom.dominates(ef.guardedRoot, bid)) {
-        for (const auto& [k, v] : ef.replacements) {
-          active.try_emplace(k, v);
+    if (dom.reachable(tBlock)) {
+      std::unordered_map<uint32_t, il::ExprId> reps;
+      addImpliedFacts(ops[0], true, reps);
+      if (!reps.empty()) {
+        if (function.block(tBlock).predecessors.size() == 1) {
+          edges.push_back(EdgeFacts{tBlock, std::move(reps)});
+        } else {
+          phiEdges.push_back(PhiEdgeFacts{bid, tBlock, std::move(reps)});
         }
       }
     }
-    if (active.empty()) {
-      continue;
+    if (dom.reachable(fBlock)) {
+      std::unordered_map<uint32_t, il::ExprId> reps;
+      addImpliedFacts(ops[0], false, reps);
+      if (!reps.empty()) {
+        if (function.block(fBlock).predecessors.size() == 1) {
+          edges.push_back(EdgeFacts{fBlock, std::move(reps)});
+        } else {
+          phiEdges.push_back(PhiEdgeFacts{bid, fBlock, std::move(reps)});
+        }
+      }
     }
+  }
 
-    std::unordered_map<uint32_t, il::ExprId> memo;
-    auto substExpr = [&](auto& self, il::ExprId id) -> il::ExprId {
+  if (edges.empty() && phiEdges.empty()) {
+    return false;
+  }
+
+  const auto applySubstMap = [&](const std::unordered_map<uint32_t, il::ExprId>& active,
+                                 il::ExprId root,
+                                 std::unordered_map<uint32_t, il::ExprId>& memo) -> il::ExprId {
+    auto rec = [&](auto& self, il::ExprId id) -> il::ExprId {
       if (!id.valid()) {
         return id;
       }
@@ -1911,7 +1908,59 @@ bool propagateDominatingConditions(il::Function& function) {
       memo[id.index()] = out;
       return out;
     };
+    return rec(rec, root);
+  };
 
+  bool changed = false;
+  // 1. Edge-sensitive Phi operand substitution on multi-predecessor join blocks:
+  //    the operand corresponding to predecessor `fromBlock` is only evaluated
+  //    along the `fromBlock -> toBlock` branch edge.
+  for (const PhiEdgeFacts& pe : phiEdges) {
+    const auto& preds = function.block(pe.toBlock).predecessors;
+    std::unordered_map<uint32_t, il::ExprId> memo;
+    for (const il::OpId opId : function.block(pe.toBlock).ops) {
+      const il::Op& op = function.op(opId);
+      if (op.code != il::OpCode::Phi) {
+        break;
+      }
+      const auto operands = function.operands(op);
+      if (operands.size() != preds.size()) {
+        continue;
+      }
+      std::vector<il::ExprId> rewritten(operands.begin(), operands.end());
+      bool opChanged = false;
+      for (std::size_t slot = 0; slot < preds.size(); ++slot) {
+        if (preds[slot] == pe.fromBlock) {
+          const il::ExprId next = applySubstMap(pe.replacements, rewritten[slot], memo);
+          opChanged |= next != rewritten[slot];
+          rewritten[slot] = next;
+        }
+      }
+      if (opChanged) {
+        function.setOperands(opId, rewritten);
+        changed = true;
+      }
+    }
+  }
+
+  // 2. Full dominated-subtree substitution for unique-predecessor branch arms.
+  for (const il::BlockId bid : function.blockHandles()) {
+    if (!dom.reachable(bid)) {
+      continue;
+    }
+    std::unordered_map<uint32_t, il::ExprId> active;
+    for (const EdgeFacts& ef : edges) {
+      if (dom.dominates(ef.guardedRoot, bid)) {
+        for (const auto& [k, v] : ef.replacements) {
+          active.try_emplace(k, v);
+        }
+      }
+    }
+    if (active.empty()) {
+      continue;
+    }
+
+    std::unordered_map<uint32_t, il::ExprId> memo;
     for (const il::OpId opId : function.block(bid).ops) {
       const auto operands = function.operands(function.op(opId));
       if (operands.empty()) {
@@ -1920,7 +1969,7 @@ bool propagateDominatingConditions(il::Function& function) {
       std::vector<il::ExprId> rewritten(operands.begin(), operands.end());
       bool opChanged = false;
       for (il::ExprId& operand : rewritten) {
-        const il::ExprId next = substExpr(substExpr, operand);
+        const il::ExprId next = applySubstMap(active, operand, memo);
         opChanged |= next != operand;
         operand = next;
       }

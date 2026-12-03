@@ -11,6 +11,7 @@
 
 #include <cstdint>
 #include <optional>
+#include <vector>
 
 #include "xdec/il/expr.h"
 #include "xdec/il/function.h"
@@ -61,5 +62,14 @@ struct KnownBits {
 [[nodiscard]] std::optional<uint64_t> tryFoldSmallDomainConstant(
     const il::Function& function, il::ExprId root, unsigned maxVaryingBits = 8,
     unsigned maxNodes = 96);
+
+/// Provably sound small-domain value-set enumerator: returns the sorted unique
+/// set of all values `root` can evaluate to across its bounded-bit cut (up to
+/// `maxUnique` distinct outputs). Returns `std::nullopt` when the cut exceeds
+/// `maxVaryingBits` / `maxNodes`, encounters an unsupported op, or yields more
+/// than `maxUnique` distinct values.
+[[nodiscard]] std::optional<std::vector<uint64_t>> enumerateSmallDomainValues(
+    const il::Function& function, il::ExprId root, unsigned maxVaryingBits = 8,
+    unsigned maxNodes = 96, std::size_t maxUnique = 64);
 
 }  // namespace xdec::analysis

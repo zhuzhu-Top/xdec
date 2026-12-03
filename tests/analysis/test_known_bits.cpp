@@ -164,6 +164,19 @@ TEST_CASE("tryFoldSmallDomainConstant collapses opaque constants over bounded-bi
     REQUIRE(folded.has_value());
     CHECK(*folded == 1ULL);
   }
+
+  SECTION("enumerateSmallDomainValues enumerates exact 2-element byte-table index set") {
+    // ((0x20 - ((-x32) & 7)) >> 3) takes exact values {3, 4} (adid 0x100013dec shape).
+    const ExprId rem =
+        f.binary(ExprOp::And, f.unary(ExprOp::Neg, x32), f.constant(u32, 7));
+    const ExprId idx = f.binary(
+        ExprOp::ShrU, f.binary(ExprOp::Sub, f.constant(u32, 0x20), rem), f.constant(u32, 3));
+    const auto vals = xdec::analysis::enumerateSmallDomainValues(f, idx);
+    REQUIRE(vals.has_value());
+    REQUIRE(vals->size() == 2);
+    CHECK((*vals)[0] == 3ULL);
+    CHECK((*vals)[1] == 4ULL);
+  }
 }
 
 }  // namespace

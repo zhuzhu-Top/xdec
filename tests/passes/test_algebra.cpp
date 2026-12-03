@@ -1029,6 +1029,33 @@ TEST_CASE("P1-1 algebraic identities: bit-split sub, rotate-pair, split masked-b
     const ExprId masked = f.function.binary(ExprOp::And, shr, f.function.constant(u32, 0xff));
     CHECK(xdec::passes::simplifyAlgebra(f.function, masked) == shr);
   }
+
+  SECTION("Not(Cmp*) canonicalization + complementary boolean weighted sum -> Select") {
+    const ExprId eq = f.function.binary(ExprOp::CmpEq, x32, f.function.constant(u32, 0));
+    const ExprId ne = f.function.binary(ExprOp::CmpNe, x32, f.function.constant(u32, 0));
+    CHECK(xdec::passes::simplifyAlgebra(f.function, f.function.unary(ExprOp::Not, eq)) == ne);
+    CHECK(xdec::passes::simplifyAlgebra(f.function, f.function.unary(ExprOp::Not, ne)) == eq);
+
+    // (t != 0 ? !(t == 0) : (t != 0 ? 2 : 1)) -> 1
+    const ExprId innerSel =
+        f.function.select(ne, f.function.constant(u32, 2), f.function.constant(u32, 1));
+    const ExprId outerSel = f.function.select(
+        ne, f.function.cast(ExprOp::ZExt, u32, f.function.unary(ExprOp::Not, eq)), innerSel);
+    CHECK(xdec::passes::simplifyAlgebra(f.function, outerSel) == f.function.constant(u32, 1));
+
+    // (y32 + zext(!(x == 0)) * 0x10) + zext(!(x != 0)) * 0x20 -> y32 + select(x != 0, 0x10, 0x20)
+    const ExprId term1 = f.function.binary(
+        ExprOp::Mul, f.function.cast(ExprOp::ZExt, u32, f.function.unary(ExprOp::Not, eq)),
+        f.function.constant(u32, 0x10));
+    const ExprId term2 = f.function.binary(
+        ExprOp::Mul, f.function.cast(ExprOp::ZExt, u32, f.function.unary(ExprOp::Not, ne)),
+        f.function.constant(u32, 0x20));
+    const ExprId sum = f.function.binary(ExprOp::Add, f.function.binary(ExprOp::Add, y32, term1), term2);
+    const ExprId expected = f.function.binary(
+        ExprOp::Add, y32,
+        f.function.select(ne, f.function.constant(u32, 0x10), f.function.constant(u32, 0x20)));
+    CHECK(xdec::passes::simplifyAlgebra(f.function, sum) == expected);
+  }
 }
 
 }  // namespace
