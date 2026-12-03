@@ -4,6 +4,7 @@
 // drives it too.
 #include <catch2/catch_test_macros.hpp>
 
+#include <cstring>
 #include <string>
 #include <vector>
 
@@ -605,6 +606,87 @@ TEST_CASE("narrowPhiWidths preserves 64-bit constant Phis consumed inside anothe
   INFO(printed);
   CHECK(printed.find("0xc20e5b4205f9c0f4") != std::string::npos);
   CHECK(printed.find("0xc1bd4b036b471c0f") != std::string::npos);
+}
+
+TEST_CASE("predicate-aware SCCP proves loop-carried state invariant across a 2-way jump-table branch",
+          "[passes][ssaopt][sccp]") {
+  Builder b;
+  const BlockId entry = b.block(0x1000);
+  const BlockId loop = b.block(0x1010);
+  const BlockId body = b.block(0x1020);
+  const BlockId exit = b.block(0x1030);
+
+  // Jump table at 0x8000 holding 32-bit PC-relative offsets from anchor 0x1010:
+  //   table[0x10] -> body (0x1020, +0x10)
+  //   table[0x11] -> exit (0x1030, +0x20)
+  const auto image = [](uint64_t va, std::span<std::byte> out) -> xdec::Result<void> {
+    if (va == 0x8040 && out.size() == 4) {
+      const int32_t off = 0x10;
+      std::memcpy(out.data(), &off, 4);
+      return {};
+    }
+    if (va == 0x8044 && out.size() == 4) {
+      const int32_t off = 0x20;
+      std::memcpy(out.data(), &off, 4);
+      return {};
+    }
+    return xdec::err(xdec::DiagCode::OutOfRange, "unmapped");
+  };
+
+  // entry: state = 0x10; goto loop
+  b.function.appendWriteReg(entry, 0x1000, b.reg("x1"), b.i64(0x10));
+  b.function.appendBranch(entry, 0x1004, loop);
+
+  // loop: cond = (load(0x9000) != 0);
+  //       idx = select(cond, state, state + 1);
+  //       brind (0x1010 + sext(load32(0x8000 + sext(idx) << 2))), targets={body, exit}
+  const Type u32 = Type::integer(32);
+  const ExprId state = b.function.cast(ExprOp::Trunc, u32, b.read(loop, b.reg("x1"), 0x1010));
+  const il::ValueId flagLoad = b.function.appendLoad(loop, 0x1014, u32, b.i64(0x9000));
+  const ExprId cond = b.function.binary(ExprOp::CmpNe, b.function.valueRef(flagLoad),
+                                        b.function.constant(u32, 0));
+  const ExprId idx = b.function.select(cond, state,
+                                       b.function.binary(ExprOp::Add, state,
+                                                         b.function.constant(u32, 1)));
+  const ExprId addr = b.function.binary(
+      ExprOp::Add, b.i64(0x8000),
+      b.function.binary(ExprOp::Shl, b.function.cast(ExprOp::SExt, Type::integer(64), idx),
+                        b.i64(2)));
+  const il::ValueId offLoad = b.function.appendLoad(loop, 0x1018, u32, addr);
+  const ExprId target = b.function.binary(
+      ExprOp::Add, b.i64(0x1010),
+      b.function.cast(ExprOp::SExt, Type::integer(64), b.function.valueRef(offLoad)));
+  // Also compute nextState = state + (cond ? 0 : 7) — along edge loop->body, cond==true so nextState==state!
+  const ExprId nextState = b.function.binary(
+      ExprOp::Add, state,
+      b.function.select(cond, b.function.constant(u32, 0), b.function.constant(u32, 7)));
+  b.function.appendWriteReg(loop, 0x101c, b.reg("x2"),
+                            b.function.cast(ExprOp::ZExt, Type::integer(64), nextState));
+  const il::OpId brind = b.function.appendIndirectBranch(loop, 0x101e, target);
+  b.function.setTargets(brind, std::vector<BlockId>{body, exit});
+
+  // body: state = x2 (which equals 0x10 on the cond==true edge!); goto loop
+  const ExprId x2Body = b.read(body, b.reg("x2"), 0x1020);
+  b.function.appendWriteReg(body, 0x1024, b.reg("x1"), x2Body);
+  b.function.appendBranch(body, 0x1028, loop);
+
+  // exit: store(0x9008, x2) — along edge loop->exit, cond==false so x2 == 0x17!
+  const ExprId x2Exit = b.read(exit, b.reg("x2"), 0x1030);
+  b.function.appendStore(exit, 0x1034, Type::integer(64), b.i64(0x9008), x2Exit);
+  b.function.appendReturn(exit, 0x1038);
+
+  b.atCfg();
+  xdec::pass::Registry registry;
+  xdec::passes::registerBuiltinPasses(registry);
+  xdec::pass::Manager manager;
+  manager.setImage(image);
+  REQUIRE(manager.runTo(b.function, registry, Maturity::Ssa).hasValue());
+  REQUIRE(verifiesCleanAt(b.function, Maturity::Ssa));
+
+  const std::string printed = il::print(b.function);
+  INFO(printed);
+  // Loop invariant x1 == 0x10 proven -> exit receives exact constant 0x17!
+  CHECK(printed.find("0x17") != std::string::npos);
 }
 
 }  // namespace

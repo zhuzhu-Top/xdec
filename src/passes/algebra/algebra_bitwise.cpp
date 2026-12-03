@@ -166,6 +166,18 @@ il::ExprId simplifyShiftAndRotate(il::Function& function, const il::Expr& expr) 
   const unsigned bits = expr.type.bits();
   const il::Expr inner = function.expr(expr.operands[0]);
 
+  // Sign-bit extraction through bitwise NOT:
+  //   shr.u(~x, w - 1) -> xor(shr.u(x, w - 1), 1)
+  // Exposes the underlying sign bit `shr.u(x, w - 1)` for correlated predicate
+  // folding and BoolVal algebra.
+  uint64_t shiftAmt = 0;
+  if (expr.op == il::ExprOp::ShrU && bits > 1 &&
+      function.asConstant(expr.operands[1], shiftAmt) && shiftAmt == bits - 1 &&
+      inner.op == il::ExprOp::Not && inner.operandCount == 1) {
+    const il::ExprId msb = function.binary(il::ExprOp::ShrU, inner.operands[0], expr.operands[1]);
+    return function.binary(il::ExprOp::Xor, msb, function.constant(expr.type, 1));
+  }
+
   // Nested constant rotates & rotate-pair cancellation across constant bitwise ops:
   //   rotr(rotr(x, k1), k2)     -> rotr(x, (k1 + k2) % w)
   //   rotr(rotr(x, k1) ^ C, k2) -> rotr(x, (k1 + k2) % w) ^ rotr(C, k2)

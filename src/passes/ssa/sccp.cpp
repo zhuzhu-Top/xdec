@@ -1,15 +1,19 @@
 #include "ssa/ssa_internal.h"
 
 #include <algorithm>
+#include <array>
 #include <cstdint>
+#include <span>
 #include <unordered_map>
 #include <unordered_set>
 #include <utility>
 #include <vector>
 
 #include "common/expr_rewrite.h"
+#include "xdec/analysis/predicate.h"
 #include "xdec/il/ceval.h"
 #include "xdec/il/function.h"
+#include "xdec/support/bits.h"
 
 namespace xdec::passes {
 namespace {
@@ -25,37 +29,145 @@ struct Cell {
   [[nodiscard]] static Cell overdefined() { return {Kind::Overdefined, 0}; }
 };
 
-/// Wegman-Zadeck sparse conditional constant propagation over the SSA value
-/// graph, specialised to the tree IR: SSA values carry cells, and whole
-/// expression trees evaluate through the shared constant evaluator once their
-/// leaves are known. Both worklists are explicit — a flattened function runs
-/// to thousands of blocks, and a recursive CFG walk is a stack overflow
-/// looking for permission to happen.
+/// Bounded map from hash-consed `ExprId::index()` to a proven constant value
+/// holding along a CFG edge or on entry to a basic block.
+using FactMap = std::unordered_map<uint32_t, uint64_t>;
+
+/// Predicate-aware Wegman-Zadeck sparse conditional constant propagation over
+/// the SSA value graph, specialised to the tree IR.
+///
+/// Extends classic SCCP over the product lattice (ValueLattice x EdgeFactLattice):
+///   - `CondBranch(cond, T, F)` attaches `collectImpliedPredicateFacts(cond, true/false)`
+///     to edges `(B -> T)` and `(B -> F)`.
+///   - Resolved `IndirectBranch(target, targets)` (when read-only `image` is
+///     available) evaluates `target` through immutable image loads under the
+///     current optimistic state: if `target` resolves to a single address `va`,
+///     only that edge becomes executable; if `target` depends on a single
+///     overdefined boolean predicate `p` mapping `p=1 -> vaT`, `p=0 -> vaF`
+///     (`vaT != vaF`), only those edges become executable with `facts(p, true/false)`.
+///   - Both lattices are strictly monotone: value cells only rise
+///     (`Unknown -> Const -> Overdefined`), and block/edge fact maps only shrink
+///     on meet (`intersect`) or when an optimistic input widens to `Overdefined`.
+///     This proves loop-carried state invariants through 2-way jump-table
+///     dispatchers soundly by induction.
 class Sccp {
  public:
-  explicit Sccp(il::Function& function)
+  explicit Sccp(il::Function& function, const ByteReader* image,
+                const MemoryFacts* memoryFacts)
       : function_(function),
+        image_(image),
+        memoryFacts_(memoryFacts),
         cells_(function.valueCount()),
         evaluated_(function.exprCount()),
         overdefined_(function.exprCount(), 0),
         uses_(function.valueCount()),
         opBlocks_(function.opCount()),
         leafSeenGen_(function.exprCount(), 0),
-        execBlocks_(function.blockCount(), 0) {}
+        execBlocks_(function.blockCount(), 0),
+        blockFacts_(function.blockCount()),
+        blockFactsInit_(function.blockCount(), 0) {}
 
   /// Runs to convergence, then rewrites: constant values become Const
-  /// expressions everywhere they are read, and constant-conditioned branches
-  /// become unconditional. Returns whether anything changed.
+  /// expressions everywhere they are read, block/edge-proven predicate facts
+  /// fold in-place, and constant-conditioned branches become unconditional.
   bool run() {
     indexUses();
     markExecutable(function_.entryBlock());
     drain();
-    const bool rewritten = rewriteConstants();
-    return rewritten || foldBranches();
+    const bool rewrittenValues = rewriteConstants();
+    const bool rewrittenFacts = rewriteBlockFacts();
+    const bool folded = foldBranches();
+    return rewrittenValues || rewrittenFacts || folded;
   }
 
  private:
-  // -- iteration ------------------------------------------------------------
+  // -- fact lattice helpers -------------------------------------------------
+
+  static constexpr std::size_t kMaxFacts = 16;
+
+  [[nodiscard]] FactMap collectFactsFor(il::ExprId cond, bool truth) {
+    FactMap out;
+    if (!cond.valid()) {
+      return out;
+    }
+    std::unordered_map<uint32_t, il::ExprId> implied;
+    analysis::collectImpliedPredicateFacts(function_, cond, truth, implied);
+    for (const auto& [fromIdx, toExpr] : implied) {
+      if (out.size() >= kMaxFacts) {
+        break;
+      }
+      if (!toExpr.valid() || fromIdx >= function_.exprCount()) {
+        continue;
+      }
+      uint64_t val = 0;
+      if (!function_.asConstant(toExpr, val)) {
+        continue;
+      }
+      const il::Expr& fromExpr = function_.expr(il::ExprId{fromIdx});
+      if (fromExpr.op == il::ExprOp::Const || !fromExpr.type.isScalarInteger() ||
+          fromExpr.type.bits() > 64) {
+        continue;
+      }
+      out.emplace(fromIdx, val);
+    }
+    return out;
+  }
+
+  [[nodiscard]] static FactMap combineFacts(const FactMap& base, const FactMap& extra) {
+    if (extra.empty()) {
+      return base;
+    }
+    if (base.empty()) {
+      return extra;
+    }
+    FactMap out = extra;
+    for (const auto& [k, v] : base) {
+      if (out.size() >= kMaxFacts) {
+        break;
+      }
+      out.emplace(k, v);
+    }
+    return out;
+  }
+
+  /// Intersects `dst` in-place with `other`; returns true if any entry dropped.
+  static bool intersectFactsInPlace(FactMap& dst, const FactMap& other) {
+    if (dst.empty()) {
+      return false;
+    }
+    if (other.empty()) {
+      dst.clear();
+      return true;
+    }
+    bool shrank = false;
+    for (auto it = dst.begin(); it != dst.end();) {
+      const auto found = other.find(it->first);
+      if (found == other.end() || found->second != it->second) {
+        it = dst.erase(it);
+        shrank = true;
+      } else {
+        ++it;
+      }
+    }
+    return shrank;
+  }
+
+  [[nodiscard]] const FactMap* blockFactsFor(il::BlockId blockId) const {
+    if (!blockId.valid() || blockId.index() >= blockFacts_.size()) {
+      return nullptr;
+    }
+    return blockFacts_[blockId.index()].empty() ? nullptr : &blockFacts_[blockId.index()];
+  }
+
+  [[nodiscard]] const FactMap* edgeIncomingFor(il::BlockId from, il::BlockId to) const {
+    const auto it = edgeIncoming_.find(edgeKey(from, to));
+    if (it == edgeIncoming_.end() || it->second.empty()) {
+      return nullptr;
+    }
+    return &it->second;
+  }
+
+  // -- iteration & use indexing ---------------------------------------------
 
   void ensureExprCapacity(uint32_t idx) {
     if (idx >= overdefined_.size()) {
@@ -69,32 +181,29 @@ class Sccp {
     for (const il::BlockId blockId : function_.blockHandles()) {
       for (const il::OpId opId : function_.block(blockId).ops) {
         opBlocks_[opId.index()] = blockId;
-        // Only Phi and CondBranch re-read cells_ when revisited from ssaWork_;
-        // indexing Store/Load/Call/WriteReg/Return only bloats uses_ and
-        // ssaWork_ with guaranteed no-op visits.
         const il::Op& op = function_.op(opId);
-        if (op.code != il::OpCode::Phi && op.code != il::OpCode::CondBranch) {
+        if (op.code != il::OpCode::Phi && op.code != il::OpCode::CondBranch &&
+            !(image_ != nullptr && op.code == il::OpCode::IndirectBranch)) {
           continue;
         }
+        const bool traceThroughLoads = (op.code == il::OpCode::IndirectBranch);
         for (const il::ExprId operand : function_.operands(op)) {
-          collectValueLeaves(operand, opId);
+          collectValueLeaves(operand, opId, traceThroughLoads);
         }
       }
     }
   }
 
-  void collectValueLeaves(il::ExprId id, il::OpId user) {
-    // Iterative, like the verifier's walker: substituted chains are deeper
-    // than any call stack this pass may rely on.
+  void collectValueLeaves(il::ExprId id, il::OpId user, bool traceThroughLoads) {
     if (++leafGen_ == 0) {
       std::fill(leafSeenGen_.begin(), leafSeenGen_.end(), 0);
       leafGen_ = 1;
     }
     const uint32_t gen = leafGen_;
     leafWork_.clear();
-    leafWork_.push_back(id);
+    leafWork_.emplace_back(id, 0u);
     while (!leafWork_.empty()) {
-      const il::ExprId at = leafWork_.back();
+      const auto [at, loadDepth] = leafWork_.back();
       leafWork_.pop_back();
       const uint32_t idx = at.index();
       if (idx >= leafSeenGen_.size()) {
@@ -109,49 +218,39 @@ class Sccp {
         const il::ValueId val{static_cast<uint32_t>(expr.immediate)};
         if (val.valid() && val.index() < uses_.size()) {
           uses_[val.index()].push_back(user);
+          // For IndirectBranch, jump-table indices live inside the Load's
+          // address operand; trace through up to 2 nested Loads so changes to
+          // any Phi feeding the table index re-enqueue the branch terminator.
+          if (traceThroughLoads && loadDepth < 2 && function_.hasValue(val)) {
+            const il::OpId defId = function_.value(val).definition;
+            if (defId.valid() && function_.hasOp(defId) &&
+                function_.op(defId).code == il::OpCode::Load) {
+              const auto loadOps = function_.operands(function_.op(defId));
+              if (!loadOps.empty()) {
+                leafWork_.emplace_back(loadOps[0], loadDepth + 1);
+              }
+            }
+          }
         }
         continue;
       }
       for (unsigned index = 0; index < expr.operandCount; ++index) {
-        leafWork_.push_back(expr.operands[index]);
+        leafWork_.emplace_back(expr.operands[index], loadDepth);
       }
     }
   }
 
-  /// The cell of a whole expression tree. Unknown means a Value leaf has not
-  /// been computed yet; the op owning this expression is on that value's use
-  /// list, so the evaluation is retried when the leaf moves.
-  ///
-  /// Memoised for the duration of one top-level evaluation, which is what makes
-  /// this affordable rather than merely correct. Expressions here are a DAG, not
-  /// a tree: simplification substitutes one value into every use, so a
-  /// subexpression is shared by as many parents as read it, and walking the
-  /// parents independently visits it once per path through the graph — which for
-  /// the MBA chains in an obfuscated function means exponentially many times, and
-  /// each visit interns fresh constant nodes on the way. That is what turned this
-  /// pass from four seconds into minutes when the function doubled in size.
-  /// Within one evaluation no cell moves, so one answer per node is the same
-  /// answer as many.
-  [[nodiscard]] Cell evaluate(il::ExprId id, unsigned depth = 0) {
-    // Overdefined is the top of the lattice and cells only ever move up, so an
-    // expression that has reached it can never leave: every reason to return it
-    // is either permanent (a type with no Const form, the depth cutoff, an
-    // evaluator that declined) or itself an Overdefined child. Remembering those
-    // across the whole iteration is what makes an obfuscated function tractable,
-    // because in one nearly everything is Overdefined -- the work being saved is
-    // proving the same unknowable subexpression unknowable once per visit.
+  // -- expression evaluation ------------------------------------------------
+
+  [[nodiscard]] Cell evaluate(il::ExprId id, const FactMap* activeFacts = nullptr,
+                              unsigned depth = 0) {
     const uint32_t idx = id.index();
     ensureExprCapacity(idx);
-    if (overdefined_[idx] != 0) {
+    const bool hasFacts = (activeFacts != nullptr && !activeFacts->empty());
+    if (!hasFacts && overdefined_[idx] != 0) {
       return Cell::overdefined();
     }
     if (depth == 0) {
-      // Stamped rather than cleared. An evaluation's answers are only good for
-      // that evaluation, but a map holds onto its buckets when emptied, so
-      // clearing one that a deep walk grew to hundreds of thousands of entries
-      // costs that many bucket writes on every root -- and a drain does tens of
-      // thousands of roots, which is how a pass with only 266k node evaluations
-      // in it spent sixteen seconds not doing them.
       ++generation_;
       truncated_ = false;
     } else if (evaluated_[idx].first == generation_) {
@@ -159,35 +258,36 @@ class Sccp {
     }
     const bool outerTruncated = truncated_;
     truncated_ = false;
-    const Cell cell = evaluateNode(id, depth);
+    const Cell cell = evaluateNode(id, activeFacts, depth);
     const bool nodeTruncated = truncated_;
     truncated_ = outerTruncated || nodeTruncated;
     ensureExprCapacity(idx);
     if (cell.kind == Cell::Kind::Overdefined) {
-      // Unless the depth cutoff was involved, in which case the verdict is about
-      // where this walk started rather than about the node, and a walk that
-      // reaches it from closer by may do better.
-      if (!nodeTruncated) {
+      if (!nodeTruncated && !hasFacts) {
         overdefined_[idx] = 1;
       }
+      evaluated_[idx] = std::pair{generation_, cell};
       return cell;
     }
     evaluated_[idx] = std::pair{generation_, cell};
     return cell;
   }
 
-  [[nodiscard]] Cell evaluateNode(il::ExprId id, unsigned depth) {
+  [[nodiscard]] Cell evaluateNode(il::ExprId id, const FactMap* activeFacts, unsigned depth) {
     if (depth > kMaxDepth) {
       truncated_ = true;
       return Cell::overdefined();
+    }
+    if (activeFacts != nullptr && !activeFacts->empty()) {
+      if (const auto it = activeFacts->find(id.index()); it != activeFacts->end()) {
+        return Cell::constant(it->second);
+      }
     }
     const il::Expr expr = function_.expr(id);  // by value: interning dangles
     switch (expr.op) {
       case il::ExprOp::Const:
         return Cell::constant(expr.immediate);
       case il::ExprOp::Undef:
-        // An unknown machine value, not an unknown analysis result: it must
-        // poison meets like any other unanalysable input.
         return Cell::overdefined();
       case il::ExprOp::Value:
         return cells_[static_cast<uint32_t>(expr.immediate)];
@@ -197,10 +297,66 @@ class Sccp {
     if (expr.operandCount == 0) {
       return Cell::overdefined();
     }
+
+    // Short-circuit Select when condition is constant (sound & avoids
+    // overdefining from an untaken arm).
+    if (expr.op == il::ExprOp::Select && expr.operandCount == 3) {
+      const Cell cond = evaluate(expr.operands[0], activeFacts, depth + 1);
+      if (cond.kind == Cell::Kind::Const) {
+        return evaluate(expr.operands[cond.value != 0 ? 1 : 2], activeFacts, depth + 1);
+      }
+      if (cond.kind == Cell::Kind::Unknown) {
+        return Cell{Cell::Kind::Unknown, 0};
+      }
+      const Cell a = evaluate(expr.operands[1], activeFacts, depth + 1);
+      const Cell b = evaluate(expr.operands[2], activeFacts, depth + 1);
+      if (a.kind == Cell::Kind::Const && b.kind == Cell::Kind::Const && a.value == b.value) {
+        return a;
+      }
+      if (a.kind == Cell::Kind::Unknown || b.kind == Cell::Kind::Unknown) {
+        return Cell{Cell::Kind::Unknown, 0};
+      }
+      return Cell::overdefined();
+    }
+
+    // Absorbing-element short-circuits for And(0, x), Or(~0, x), Mul(0, x).
+    if (expr.operandCount == 2 && expr.type.isScalarInteger() && expr.type.bits() <= 64 &&
+        (expr.op == il::ExprOp::And || expr.op == il::ExprOp::Or ||
+         expr.op == il::ExprOp::Mul)) {
+      const Cell a = evaluate(expr.operands[0], activeFacts, depth + 1);
+      const Cell b = evaluate(expr.operands[1], activeFacts, depth + 1);
+      const uint64_t mask = expr.type.bits() >= 64 ? ~uint64_t{0} : lowMask(expr.type.bits());
+      if (expr.op == il::ExprOp::And || expr.op == il::ExprOp::Mul) {
+        if ((a.kind == Cell::Kind::Const && (a.value & mask) == 0) ||
+            (b.kind == Cell::Kind::Const && (b.value & mask) == 0)) {
+          return Cell::constant(0);
+        }
+      } else if (expr.op == il::ExprOp::Or) {
+        if ((a.kind == Cell::Kind::Const && (a.value & mask) == mask) ||
+            (b.kind == Cell::Kind::Const && (b.value & mask) == mask)) {
+          return Cell::constant(mask);
+        }
+      }
+      if (a.kind == Cell::Kind::Overdefined || b.kind == Cell::Kind::Overdefined) {
+        return Cell::overdefined();
+      }
+      if (a.kind == Cell::Kind::Unknown || b.kind == Cell::Kind::Unknown) {
+        return Cell{Cell::Kind::Unknown, 0};
+      }
+      il::Expr rebuilt = expr;
+      rebuilt.operands[0] = function_.constant(function_.expr(expr.operands[0]).type, a.value);
+      rebuilt.operands[1] = function_.constant(function_.expr(expr.operands[1]).type, b.value);
+      il::ConcreteValue out;
+      if (il::tryEvalConst(function_, function_.intern(rebuilt), out)) {
+        return Cell::constant(out.lo);
+      }
+      return Cell::overdefined();
+    }
+
     il::Expr rebuilt = expr;
     bool allConst = true;
     for (unsigned index = 0; index < expr.operandCount; ++index) {
-      const Cell child = evaluate(expr.operands[index], depth + 1);
+      const Cell child = evaluate(expr.operands[index], activeFacts, depth + 1);
       if (child.kind == Cell::Kind::Overdefined) {
         return Cell::overdefined();
       }
@@ -208,8 +364,6 @@ class Sccp {
         allConst = false;
         continue;
       }
-      // A flags bundle can evaluate to a constant NZCV, but there is no Const
-      // expression of that type to materialise: declined, not wrong.
       const il::Type childType = function_.expr(expr.operands[index]).type;
       if (!childType.isScalarInteger() && !childType.isFloat()) {
         return Cell::overdefined();
@@ -219,18 +373,168 @@ class Sccp {
     if (!allConst) {
       return Cell{Cell::Kind::Unknown, 0};
     }
-    // Same limit at the node itself: no Const form, no constant cell.
     if (!expr.type.isScalarInteger() && !expr.type.isFloat()) {
       return Cell::overdefined();
     }
-    // Every leaf is a Const: hand the node to the shared evaluator, so a fold
-    // here can never disagree with the interpreter the oracle checks.
     il::ConcreteValue out;
     if (il::tryEvalConst(function_, function_.intern(rebuilt), out)) {
       return Cell::constant(out.lo);
     }
-    return Cell::overdefined();  // wider than 64 bits, say: declined, not wrong
+    return Cell::overdefined();
   }
+
+  /// Evaluates an `IndirectBranch` target expression, resolving immutable image
+  /// `Load` ops (up to nesting depth 2) under `(cells_, activeFacts)`.
+  [[nodiscard]] Cell evaluateTarget(il::ExprId id, const FactMap* activeFacts,
+                                    unsigned loadDepth = 0, unsigned depth = 0) {
+    if (!id.valid() || depth > kMaxDepth) {
+      return Cell::overdefined();
+    }
+    if (activeFacts != nullptr && !activeFacts->empty()) {
+      if (const auto it = activeFacts->find(id.index()); it != activeFacts->end()) {
+        return Cell::constant(it->second);
+      }
+    }
+    const il::Expr expr = function_.expr(id);
+    if (expr.op == il::ExprOp::Const) {
+      return Cell::constant(expr.immediate);
+    }
+    if (expr.op == il::ExprOp::Undef) {
+      return Cell::overdefined();
+    }
+    if (expr.op == il::ExprOp::Value) {
+      const il::ValueId val{static_cast<uint32_t>(expr.immediate)};
+      const Cell c = cells_[val.index()];
+      if (c.kind != Cell::Kind::Overdefined) {
+        return c;
+      }
+      if (image_ != nullptr && loadDepth < 2 && function_.hasValue(val)) {
+        const il::OpId defId = function_.value(val).definition;
+        if (defId.valid() && function_.hasOp(defId)) {
+          const il::Op& defOp = function_.op(defId);
+          if (defOp.code == il::OpCode::Load && defOp.type.isScalarInteger() &&
+              defOp.type.bits() > 0 && defOp.type.bits() <= 64 && defOp.type.bits() % 8 == 0) {
+            const auto ops = function_.operands(defOp);
+            if (!ops.empty()) {
+              const Cell addrCell = evaluateTarget(ops[0], activeFacts, loadDepth + 1, depth + 1);
+              if (addrCell.kind != Cell::Kind::Const) {
+                return addrCell;
+              }
+              const std::size_t width = defOp.type.bits() / 8;
+              if (memoryFacts_ != nullptr && memoryFacts_->immutable &&
+                  !memoryFacts_->immutable(addrCell.value, width)) {
+                return Cell::overdefined();
+              }
+              std::array<std::byte, 8> bytes{};
+              if (!(*image_)(addrCell.value, std::span<std::byte>(bytes).subspan(0, width))) {
+                return Cell::overdefined();
+              }
+              uint64_t raw = 0;
+              for (std::size_t i = 0; i < width; ++i) {
+                raw |= static_cast<uint64_t>(bytes[i]) << (i * 8);
+              }
+              return Cell::constant(raw);
+            }
+          }
+        }
+      }
+      return Cell::overdefined();
+    }
+    if (expr.op == il::ExprOp::Select && expr.operandCount == 3) {
+      const Cell cond = evaluateTarget(expr.operands[0], activeFacts, loadDepth, depth + 1);
+      if (cond.kind == Cell::Kind::Const) {
+        return evaluateTarget(expr.operands[cond.value != 0 ? 1 : 2], activeFacts, loadDepth,
+                              depth + 1);
+      }
+      return cond;
+    }
+    if (expr.operandCount == 0 || !expr.type.isScalarInteger() || expr.type.bits() > 64) {
+      return Cell::overdefined();
+    }
+    il::Expr rebuilt = expr;
+    bool allConst = true;
+    for (unsigned i = 0; i < expr.operandCount; ++i) {
+      const Cell child = evaluateTarget(expr.operands[i], activeFacts, loadDepth, depth + 1);
+      if (child.kind == Cell::Kind::Overdefined) {
+        return Cell::overdefined();
+      }
+      if (child.kind == Cell::Kind::Unknown) {
+        allConst = false;
+        continue;
+      }
+      const il::Type childType = function_.expr(expr.operands[i]).type;
+      if (!childType.isScalarInteger()) {
+        return Cell::overdefined();
+      }
+      rebuilt.operands[i] = function_.constant(childType, child.value);
+    }
+    if (!allConst) {
+      return Cell{Cell::Kind::Unknown, 0};
+    }
+    il::ConcreteValue out;
+    if (il::tryEvalConst(function_, function_.intern(rebuilt), out)) {
+      return Cell::constant(out.lo);
+    }
+    return Cell::overdefined();
+  }
+
+  /// Finds an overdefined `i1` boolean predicate governing an indirect-branch
+  /// target expression (walking through up to 2 nested `Load` addresses).
+  [[nodiscard]] il::ExprId findGoverningPredicate(il::ExprId root, const FactMap* activeFacts) {
+    struct Frame {
+      il::ExprId id;
+      unsigned loadDepth;
+    };
+    std::vector<Frame> work{{root, 0}};
+    std::unordered_set<uint32_t> seen;
+    unsigned visited = 0;
+    while (!work.empty() && visited < 64) {
+      const auto [id, loadDepth] = work.back();
+      work.pop_back();
+      if (!id.valid() || !seen.insert(id.index()).second) {
+        continue;
+      }
+      ++visited;
+      const il::Expr& expr = function_.expr(id);
+      if (expr.type == il::Type::boolean() && expr.op != il::ExprOp::Const) {
+        const Cell c = evaluate(id, activeFacts);
+        if (c.kind == Cell::Kind::Overdefined) {
+          return id;
+        }
+        continue;
+      }
+      if (expr.op == il::ExprOp::Value && loadDepth < 2) {
+        const il::ValueId val{static_cast<uint32_t>(expr.immediate)};
+        if (function_.hasValue(val)) {
+          const il::OpId defId = function_.value(val).definition;
+          if (defId.valid() && function_.hasOp(defId) &&
+              function_.op(defId).code == il::OpCode::Load) {
+            const auto ops = function_.operands(function_.op(defId));
+            if (!ops.empty()) {
+              work.push_back({ops[0], loadDepth + 1});
+            }
+          }
+        }
+        continue;
+      }
+      if (expr.op == il::ExprOp::Select && expr.operandCount == 3) {
+        const Cell cond = evaluate(expr.operands[0], activeFacts);
+        if (cond.kind == Cell::Kind::Const) {
+          work.push_back({expr.operands[cond.value != 0 ? 1 : 2], loadDepth});
+          continue;
+        }
+        if (cond.kind == Cell::Kind::Overdefined) {
+          return expr.operands[0];
+        }
+      }
+      for (unsigned i = 0; i < expr.operandCount; ++i) {
+        work.push_back({expr.operands[i], loadDepth});
+      }
+    }
+    return {};
+  }
+
+  // -- lattice meet & CFG/SSA worklists -------------------------------------
 
   [[nodiscard]] static Cell meet(Cell lhs, Cell rhs) {
     if (lhs.kind == Cell::Kind::Unknown) {
@@ -253,10 +557,13 @@ class Sccp {
       return;
     }
     Cell& cell = cells_[value.index()];
-    if (next.kind == cell.kind && (next.kind != Cell::Kind::Const || next.value == cell.value)) {
+    // Enforce strict monotonicity: a cell may never move downward.
+    const Cell monotone = meet(cell, next);
+    if (monotone.kind == cell.kind &&
+        (monotone.kind != Cell::Kind::Const || monotone.value == cell.value)) {
       return;
     }
-    cell = next;
+    cell = monotone;
     for (const il::OpId user : uses_[value.index()]) {
       ssaWork_.push_back(user);
     }
@@ -266,9 +573,77 @@ class Sccp {
     return (static_cast<uint64_t>(from.index()) << 32) | to.index();
   }
 
-  void pushEdge(il::BlockId from, il::BlockId to) {
-    if (execEdges_.insert(edgeKey(from, to)).second) {
+  void onBlockFactsShrank(il::BlockId blockId) {
+    const il::Block& block = function_.block(blockId);
+    const il::OpId termId = block.terminator();
+    if (termId.valid()) {
+      const il::OpCode code = function_.op(termId).code;
+      if (code == il::OpCode::CondBranch ||
+          (image_ != nullptr && code == il::OpCode::IndirectBranch)) {
+        ssaWork_.push_back(termId);
+      }
+    }
+    for (const il::BlockId succ : block.successors) {
+      const uint64_t ek = edgeKey(blockId, succ);
+      if (!execEdges_.contains(ek)) {
+        continue;
+      }
+      const auto efIt = edgeFacts_.find(ek);
+      const FactMap empty;
+      const FactMap& ef = efIt != edgeFacts_.end() ? efIt->second : empty;
+      updateEdgeIncoming(blockId, succ, ef);
+    }
+  }
+
+  void updateEdgeIncoming(il::BlockId from, il::BlockId to, const FactMap& edgeFacts) {
+    const uint64_t ek = edgeKey(from, to);
+    const FactMap combined = combineFacts(blockFacts_[from.index()], edgeFacts);
+    auto incIt = edgeIncoming_.find(ek);
+    if (incIt == edgeIncoming_.end()) {
+      return;
+    }
+    if (!intersectFactsInPlace(incIt->second, combined)) {
+      return;
+    }
+    // Edge facts shrank: re-evaluate Phis in `to` and shrink `blockFacts_[to]`.
+    for (const il::OpId opId : function_.block(to).ops) {
+      if (function_.op(opId).code != il::OpCode::Phi) {
+        break;
+      }
+      ssaWork_.push_back(opId);
+    }
+    if (blockFactsInit_[to.index()] != 0 &&
+        intersectFactsInPlace(blockFacts_[to.index()], incIt->second)) {
+      onBlockFactsShrank(to);
+    }
+  }
+
+  void pushEdge(il::BlockId from, il::BlockId to, FactMap newEdgeFacts = {}) {
+    if (!to.valid() || to.index() >= blockFacts_.size()) {
+      return;
+    }
+    const uint64_t ek = edgeKey(from, to);
+    const bool isNew = execEdges_.insert(ek).second;
+    if (isNew) {
+      const FactMap incoming = combineFacts(blockFacts_[from.index()], newEdgeFacts);
+      if (!newEdgeFacts.empty()) {
+        edgeFacts_.emplace(ek, std::move(newEdgeFacts));
+      }
+      edgeIncoming_.emplace(ek, incoming);
+      if (blockFactsInit_[to.index()] == 0) {
+        blockFacts_[to.index()] = incoming;
+        blockFactsInit_[to.index()] = 1;
+      } else if (intersectFactsInPlace(blockFacts_[to.index()], incoming)) {
+        onBlockFactsShrank(to);
+      }
       cfgWork_.emplace_back(from, to);
+      return;
+    }
+
+    // Edge already executable: intersect its edge facts monotonically.
+    const auto efIt = edgeFacts_.find(ek);
+    if (efIt != edgeFacts_.end() && intersectFactsInPlace(efIt->second, newEdgeFacts)) {
+      updateEdgeIncoming(from, to, efIt->second);
     }
   }
 
@@ -276,6 +651,7 @@ class Sccp {
     if (blockId.valid() && blockId.index() < execBlocks_.size() &&
         execBlocks_[blockId.index()] == 0) {
       execBlocks_[blockId.index()] = 1;
+      blockFactsInit_[blockId.index()] = 1;
       visitBlock(blockId);
     }
   }
@@ -290,15 +666,12 @@ class Sccp {
           execBlocks_[to.index()] = 1;
           visitBlock(to);
         } else {
-          // Already executable: only the phis see the newly executable edge.
           visitPhisOnEdge(from, to);
         }
         continue;
       }
       const il::OpId opId = ssaWork_.back();
       ssaWork_.pop_back();
-      // A use in a block the analysis has not reached yet is noise: when the
-      // block becomes executable its whole body is visited fresh.
       const il::BlockId blockId = opBlocks_[opId.index()];
       if (blockId.valid() && execBlocks_[blockId.index()] != 0) {
         visitOp(blockId, opId);
@@ -306,20 +679,8 @@ class Sccp {
     }
   }
 
-  /// Meets one newly executable edge into the phis of `to`, which is the whole
-  /// of what that edge tells them.
-  ///
-  /// A phi's cell is the meet over its executable incoming edges, so an edge
-  /// becoming executable adds a term rather than changing the others: meeting it
-  /// into the cell already there gives the same answer as recomputing the merge,
-  /// and recomputing is what makes a flattened dispatcher unaffordable. Its head
-  /// block has one predecessor per state -- 1351 of them here -- so a full merge
-  /// per arriving edge is quadratic in predecessors and, since every state block
-  /// branches back, all of those edges do arrive.
   void visitPhisOnEdge(il::BlockId from, il::BlockId to) {
     const auto& predecessors = function_.block(to).predecessors;
-    // Once per edge rather than once per phi. Repeated entries are separate slots
-    // for the one edge, so they all become executable together.
     slots_.clear();
     for (std::size_t index = 0; index < predecessors.size(); ++index) {
       if (predecessors[index] == from) {
@@ -329,6 +690,7 @@ class Sccp {
     if (slots_.empty()) {
       return;
     }
+    const FactMap* incoming = edgeIncomingFor(from, to);
     for (const il::OpId opId : function_.block(to).ops) {
       const il::Op& op = function_.op(opId);
       if (op.code != il::OpCode::Phi) {
@@ -338,7 +700,7 @@ class Sccp {
       Cell merged = cells_[op.result.index()];
       for (const std::size_t slot : slots_) {
         if (slot < operands.size()) {
-          merged = meet(merged, evaluate(operands[slot]));
+          merged = meet(merged, evaluate(operands[slot], incoming));
         }
       }
       updateCell(op.result, merged);
@@ -351,16 +713,91 @@ class Sccp {
     }
   }
 
+  void visitIndirectBranch(il::BlockId blockId, il::OpId opId) {
+    const il::Op& op = function_.op(opId);
+    const auto targets = function_.targets(op);
+    if (targets.empty()) {
+      return;
+    }
+    const auto pushAll = [&] {
+      for (const il::BlockId target : targets) {
+        pushEdge(blockId, target);
+      }
+    };
+    const auto operands = function_.operands(op);
+    if (image_ == nullptr || operands.empty()) {
+      pushAll();
+      return;
+    }
+
+    const il::ExprId targetExpr = operands[0];
+    const FactMap* active = blockFactsFor(blockId);
+
+    const auto inTargets = [&](il::BlockId blk) -> bool {
+      return blk.valid() && std::find(targets.begin(), targets.end(), blk) != targets.end();
+    };
+
+    // 1. Direct constant resolution (e.g. jump-table with constant index).
+    const Cell direct = evaluateTarget(targetExpr, active);
+    if (direct.kind == Cell::Kind::Unknown) {
+      return;  // Wait for Unknown value leaf to settle via ssaWork_.
+    }
+    if (direct.kind == Cell::Kind::Const) {
+      const il::BlockId blk = function_.blockAt(direct.value);
+      if (inTargets(blk)) {
+        pushEdge(blockId, blk);
+        return;
+      }
+      pushAll();
+      return;
+    }
+
+    // 2. Single-predicate 2-way dispatch (e.g. table[select(p, k0, k1)] or
+    //    load(select(p, addr0, addr1))).
+    const il::ExprId pred = findGoverningPredicate(targetExpr, active);
+    if (pred.valid()) {
+      const FactMap factsT = collectFactsFor(pred, true);
+      const FactMap factsF = collectFactsFor(pred, false);
+      if (!factsT.empty() && !factsF.empty()) {
+        const FactMap mergedT = active != nullptr ? combineFacts(*active, factsT) : factsT;
+        const FactMap mergedF = active != nullptr ? combineFacts(*active, factsF) : factsF;
+        const Cell cellT = evaluateTarget(targetExpr, &mergedT);
+        const Cell cellF = evaluateTarget(targetExpr, &mergedF);
+        if (cellT.kind == Cell::Kind::Unknown || cellF.kind == Cell::Kind::Unknown) {
+          return;  // Wait for Unknown leaf.
+        }
+        if (cellT.kind == Cell::Kind::Const && cellF.kind == Cell::Kind::Const &&
+            cellT.value != cellF.value) {
+          const il::BlockId blkT = function_.blockAt(cellT.value);
+          const il::BlockId blkF = function_.blockAt(cellF.value);
+          const bool hasT = inTargets(blkT);
+          const bool hasF = inTargets(blkF);
+          if (hasT || hasF) {
+            if (hasT) {
+              pushEdge(blockId, blkT, factsT);
+            }
+            if (hasF) {
+              pushEdge(blockId, blkF, factsF);
+            }
+            return;
+          }
+        }
+      }
+    }
+
+    pushAll();
+  }
+
   void visitOp(il::BlockId blockId, il::OpId opId) {
     const il::Op& op = function_.op(opId);
     switch (op.code) {
       case il::OpCode::Phi:
         visitPhi(blockId, opId);
         break;
+      case il::OpCode::ReadReg:
       case il::OpCode::Load:
       case il::OpCode::Intrinsic:
       case il::OpCode::Call:
-        // Memory and the opaque: a defined value we know nothing about.
         if (op.result.valid()) {
           updateCell(op.result, Cell::overdefined());
         }
@@ -369,20 +806,19 @@ class Sccp {
         pushEdge(blockId, function_.targets(op)[0]);
         break;
       case il::OpCode::CondBranch: {
-        const Cell condition = evaluate(function_.operands(op)[0]);
+        const il::ExprId condExpr = function_.operands(op)[0];
+        const Cell condition = evaluate(condExpr, blockFactsFor(blockId));
         const auto targets = function_.targets(op);
         if (condition.kind == Cell::Kind::Const) {
           pushEdge(blockId, targets[condition.value != 0 ? 0 : 1]);
         } else if (condition.kind == Cell::Kind::Overdefined) {
-          pushEdge(blockId, targets[0]);
-          pushEdge(blockId, targets[1]);
+          pushEdge(blockId, targets[0], collectFactsFor(condExpr, true));
+          pushEdge(blockId, targets[1], collectFactsFor(condExpr, false));
         }
         break;
       }
       case il::OpCode::IndirectBranch:
-        for (const il::BlockId target : function_.targets(op)) {
-          pushEdge(blockId, target);
-        }
+        visitIndirectBranch(blockId, opId);
         break;
       default:
         break;
@@ -397,17 +833,16 @@ class Sccp {
     for (std::size_t index = 0; index < operands.size() && index < predecessors.size();
          ++index) {
       if (!execEdges_.contains(edgeKey(predecessors[index], blockId))) {
-        continue;  // an edge the analysis has not reached contributes nothing
+        continue;
       }
-      merged = meet(merged, evaluate(operands[index]));
+      const FactMap* incoming = edgeIncomingFor(predecessors[index], blockId);
+      merged = meet(merged, evaluate(operands[index], incoming));
     }
     updateCell(op.result, merged);
   }
 
   // -- rewriting ------------------------------------------------------------
 
-  /// Constant cells become Const expressions at every use. Only values the
-  /// analysis visited carry a cell, so unreachable regions are untouched.
   bool rewriteConstants() {
     std::vector<il::ExprId> replacements(cells_.size());
     std::size_t count = 0;
@@ -417,8 +852,6 @@ class Sccp {
         continue;
       }
       const il::ValueId value{valueIndex};
-      // Belt and braces: Const cells of non-scalar type have no Const form
-      // (evaluate already declines them; never invent one here).
       const il::Type valueType = function_.value(value).type;
       if (!valueType.isScalarInteger() && !valueType.isFloat()) {
         continue;
@@ -429,8 +862,6 @@ class Sccp {
     if (count == 0) {
       return false;
     }
-    // Flat vector memoization avoids millions of unordered_map node allocations
-    // on large functions (exprs are dense uint32_t indices).
     std::vector<il::ExprId> memo(function_.exprCount());
     auto substExpr = [&](auto&& self, il::ExprId id) -> il::ExprId {
       if (id.index() < memo.size() && memo[id.index()].valid()) {
@@ -491,21 +922,126 @@ class Sccp {
     return changed;
   }
 
-  /// A branch whose condition is a known constant keeps one arm. The dropped
-  /// successor's phis lose this edge's operand slot, edges are rebuilt once at
-  /// the end, and the CFG is one arm closer to the code the author wrote.
+  /// Substitutes proven `blockFacts_[B]` into non-Phi ops of `B` and proven
+  /// `edgeIncoming_[pred -> B]` into each executable Phi arm of `B`.
+  bool rewriteBlockFacts() {
+    auto applyFactMap = [&](const FactMap& facts, il::ExprId root,
+                            std::unordered_map<uint32_t, il::ExprId>& memo) -> il::ExprId {
+      auto rec = [&](auto&& self, il::ExprId id) -> il::ExprId {
+        if (!id.valid()) {
+          return id;
+        }
+        if (const auto it = memo.find(id.index()); it != memo.end()) {
+          return it->second;
+        }
+        if (const auto fit = facts.find(id.index()); fit != facts.end()) {
+          const il::Expr& cur = function_.expr(id);
+          if (cur.op != il::ExprOp::Const && cur.type.isScalarInteger() &&
+              cur.type.bits() <= 64) {
+            const il::ExprId c = function_.constant(cur.type, fit->second);
+            memo.emplace(id.index(), c);
+            return c;
+          }
+        }
+        const il::Expr expr = function_.expr(id);
+        il::ExprId out = id;
+        if (expr.operandCount > 0) {
+          il::Expr rebuilt = expr;
+          bool changed = false;
+          for (unsigned i = 0; i < expr.operandCount; ++i) {
+            const il::ExprId next = self(self, expr.operands[i]);
+            changed |= next != expr.operands[i];
+            rebuilt.operands[i] = next;
+          }
+          if (changed) {
+            out = function_.intern(rebuilt);
+          }
+        }
+        memo.emplace(id.index(), out);
+        return out;
+      };
+      return rec(rec, root);
+    };
+
+    bool changed = false;
+    std::vector<il::ExprId> rewritten;
+    for (const il::BlockId blockId : function_.blockHandles()) {
+      if (!blockId.valid() || execBlocks_[blockId.index()] == 0) {
+        continue;
+      }
+      const auto& preds = function_.block(blockId).predecessors;
+      const FactMap* blkFacts = blockFactsFor(blockId);
+      std::unordered_map<uint32_t, il::ExprId> blkMemo;
+
+      for (const il::OpId opId : function_.block(blockId).ops) {
+        const il::Op& op = function_.op(opId);
+        const auto operands = function_.operands(op);
+        if (operands.empty()) {
+          continue;
+        }
+        if (op.code == il::OpCode::Phi) {
+          bool touched = false;
+          for (std::size_t i = 0; i < operands.size() && i < preds.size(); ++i) {
+            if (!execEdges_.contains(edgeKey(preds[i], blockId))) {
+              continue;
+            }
+            const FactMap* inc = edgeIncomingFor(preds[i], blockId);
+            if (inc == nullptr) {
+              continue;
+            }
+            std::unordered_map<uint32_t, il::ExprId> armMemo;
+            const il::ExprId next = applyFactMap(*inc, operands[i], armMemo);
+            if (next != operands[i]) {
+              if (!touched) {
+                rewritten.assign(operands.begin(), operands.end());
+                touched = true;
+              }
+              rewritten[i] = next;
+            }
+          }
+          if (touched) {
+            function_.setOperands(opId, rewritten);
+            changed = true;
+          }
+          continue;
+        }
+        if (blkFacts == nullptr) {
+          continue;
+        }
+        bool touched = false;
+        for (std::size_t i = 0; i < operands.size(); ++i) {
+          const il::ExprId next = applyFactMap(*blkFacts, operands[i], blkMemo);
+          if (next != operands[i]) {
+            if (!touched) {
+              rewritten.assign(operands.begin(), operands.end());
+              touched = true;
+            }
+            rewritten[i] = next;
+          }
+        }
+        if (touched) {
+          function_.setOperands(opId, rewritten);
+          changed = true;
+        }
+      }
+    }
+    return changed;
+  }
+
+  /// A branch whose condition is a known constant keeps one arm.
   bool foldBranches() {
     bool changed = false;
     for (const il::BlockId blockId : function_.blockHandles()) {
       if (!blockId.valid() || execBlocks_[blockId.index()] == 0) {
-        continue;  // unreachable: leave its shape for the cleanup pass
+        continue;
       }
       const il::Block& block = function_.block(blockId);
       const il::OpId terminatorId = block.terminator();
       if (!terminatorId.valid() || function_.op(terminatorId).code != il::OpCode::CondBranch) {
         continue;
       }
-      const Cell condition = evaluate(function_.operands(function_.op(terminatorId))[0]);
+      const Cell condition =
+          evaluate(function_.operands(function_.op(terminatorId))[0], blockFactsFor(blockId));
       if (condition.kind != Cell::Kind::Const) {
         continue;
       }
@@ -518,18 +1054,6 @@ class Sccp {
       function_.setOperands(terminatorId, {});
       function_.setTargets(terminatorId, std::vector<il::BlockId>{kept});
 
-      // The dropped edge's phi slot vanishes. Both arms to the same block is
-      // fine: one slot goes, one stays, and both held the same value anyway.
-      // Predecessors are still the pre-loop CFG here, so multiple dropped edges
-      // into the same target prune their own indices consistently when we
-      // remove slots from highest to lowest, or let rebuildEdges run once?
-      // Wait: if block A and B both drop edges to `dropped`, pruning inside the
-      // loop mutates `dropped`'s phi operands while `dropped.predecessors` stays
-      // un-rebuilt, which keeps slot indices aligned with `predecessors`!
-      //Wait: if blockId appears at slot i and another block at slot j, pruning
-      // slot i shifts subsequent indices in `phi.operands` vs `predecessors`!
-      // Let's handle that cleanly: track pruned slots per block and erase in
-      // descending slot order before one final `rebuildEdges()`.
       recordPrunedPhiSlot(dropped, blockId);
       changed = true;
     }
@@ -552,19 +1076,19 @@ class Sccp {
   void applyPrunedPhiSlots() {
     for (auto& [blockId, slots] : prunedSlots_) {
       std::sort(slots.begin(), slots.end(), std::greater<std::size_t>{});
-    for (const il::OpId opId : function_.block(blockId).ops) {
-      if (function_.op(opId).code != il::OpCode::Phi) {
-        break;
-      }
-      const auto operands = function_.operands(function_.op(opId));
-      std::vector<il::ExprId> pruned(operands.begin(), operands.end());
+      for (const il::OpId opId : function_.block(blockId).ops) {
+        if (function_.op(opId).code != il::OpCode::Phi) {
+          break;
+        }
+        const auto operands = function_.operands(function_.op(opId));
+        std::vector<il::ExprId> pruned(operands.begin(), operands.end());
         for (const std::size_t slot : slots) {
           if (slot < pruned.size()) {
-      pruned.erase(pruned.begin() + static_cast<std::ptrdiff_t>(slot));
+            pruned.erase(pruned.begin() + static_cast<std::ptrdiff_t>(slot));
           }
         }
-      function_.setOperands(opId, pruned);
-    }
+        function_.setOperands(opId, pruned);
+      }
     }
     prunedSlots_.clear();
   }
@@ -572,30 +1096,25 @@ class Sccp {
   static constexpr unsigned kMaxDepth = 64;
 
   il::Function& function_;
+  const ByteReader* image_ = nullptr;
+  const MemoryFacts* memoryFacts_ = nullptr;
   std::vector<Cell> cells_;
-  /// One top-level evaluation's answers, stamped with the evaluation they belong
-  /// to, and the whole iteration's settled ones (see evaluate).
   std::vector<std::pair<uint64_t, Cell>> evaluated_;
   uint64_t generation_ = 0;
   std::vector<uint8_t> overdefined_;
-  /// Whether the node being evaluated hit the depth cutoff, which is what makes
-  /// its verdict provisional rather than settled.
   bool truncated_ = false;
-  /// Scratch for visitPhisOnEdge, a member only to keep its allocation.
   std::vector<std::size_t> slots_;
   std::vector<std::vector<il::OpId>> uses_;
   std::vector<il::BlockId> opBlocks_;
   std::vector<uint32_t> leafSeenGen_;
   uint32_t leafGen_ = 0;
-  std::vector<il::ExprId> leafWork_;
-  /// Executable edges, keyed by the two block indices packed into one integer.
-  /// Hashed rather than ordered because nothing here wants them in order and the
-  /// membership test is the hottest operation in the pass: every phi asks it once
-  /// per predecessor, so at a flattened dispatcher's head it is asked tens of
-  /// millions of times, and a tree of pairs answers each with a chain of cache
-  /// misses.
+  std::vector<std::pair<il::ExprId, unsigned>> leafWork_;
   std::unordered_set<uint64_t> execEdges_;
   std::vector<uint8_t> execBlocks_;
+  std::vector<FactMap> blockFacts_;
+  std::vector<uint8_t> blockFactsInit_;
+  std::unordered_map<uint64_t, FactMap> edgeFacts_;
+  std::unordered_map<uint64_t, FactMap> edgeIncoming_;
   std::vector<std::pair<il::BlockId, il::BlockId>> cfgWork_;
   std::vector<il::OpId> ssaWork_;
   std::unordered_map<il::BlockId, std::vector<std::size_t>> prunedSlots_;
@@ -603,8 +1122,8 @@ class Sccp {
 
 }  // namespace
 
-bool runSccp(il::Function& function) {
-  return Sccp(function).run();
+bool runSccp(il::Function& function, const ByteReader* image, const MemoryFacts* memoryFacts) {
+  return Sccp(function, image, memoryFacts).run();
 }
 
 }  // namespace xdec::passes

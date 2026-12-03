@@ -2,13 +2,17 @@
 
 #include "xdec/analysis/call_abi.h"
 #include "xdec/il/function.h"
+#include "xdec/pass/pass.h"
 
 namespace xdec::passes {
 
-/// Sparse conditional constant propagation (SCCP) over an SSA function.
-/// Evaluates constants along reachable edges, prunes unreachable Phi arms,
-/// rewrites constant-folded conditions, and substitutes resolved values.
-[[nodiscard]] bool runSccp(il::Function& function);
+/// Predicate-aware sparse conditional constant propagation (SCCP) over an SSA
+/// function. Evaluates constants and edge-implied predicate facts along
+/// reachable edges (including 2-way jump-table indirect branches when `image`
+/// is supplied), rewrites constant values / edge-implied expressions, and folds
+/// constant-conditioned branches.
+[[nodiscard]] bool runSccp(il::Function& function, const ByteReader* image = nullptr,
+                           const MemoryFacts* memoryFacts = nullptr);
 
 /// Worklist-based Phi collapse: eliminates Phis whose non-self incoming arms
 /// agree on a single expression, substituting transitively in O(Phis + Ops).

@@ -22,6 +22,7 @@
 #pragma once
 
 #include <cstdint>
+#include <functional>
 #include <optional>
 #include <span>
 #include <unordered_map>
@@ -74,13 +75,23 @@ class ValueSet {
 
 class ImageEval {
  public:
+  /// Optional immutability predicate `(va, size) -> bool`. When supplied,
+  /// `Load` ops whose address falls outside immutable image memory (e.g.
+  /// writable `.data`/`.bss` globals) degrade to `top` rather than folding
+  /// their initial file bytes as runtime constants.
+  using ImmutablePredicate = std::function<bool(uint64_t, uint64_t)>;
+
   /// `entryRegs` is what turns an `EntryReg` leaf from top into a value where
   /// the platform, not the image, is the one that fixes it (dyld's leaked
   /// x21/x22, say -- see analysis/entry_reg.h). Absent (the default) keeps
   /// every EntryReg leaf top, exactly as before this parameter existed.
   ImageEval(const il::Function& function, ByteReader reader,
-            const EntryRegFacts* entryRegs = nullptr)
-      : function_(function), reader_(std::move(reader)), entryRegs_(entryRegs) {}
+            const EntryRegFacts* entryRegs = nullptr,
+            ImmutablePredicate immutable = {})
+      : function_(function),
+        reader_(std::move(reader)),
+        entryRegs_(entryRegs),
+        immutable_(std::move(immutable)) {}
 
   /// The values `id` can take, within the set bound. Memoised per call site;
   /// phi cycles contribute the empty set at the re-entry point (the cyclic
@@ -153,6 +164,7 @@ class ImageEval {
   const il::Function& function_;
   ByteReader reader_;
   const EntryRegFacts* entryRegs_ = nullptr;
+  ImmutablePredicate immutable_;
   std::unordered_map<il::ExprId, uint64_t> exprOverrides_;
   std::unordered_map<il::ExprId, ValueSet> memo_;
   std::unordered_map<il::ValueId, ValueSet> valueMemo_;

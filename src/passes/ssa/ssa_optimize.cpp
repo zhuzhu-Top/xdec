@@ -48,7 +48,9 @@ class SsaOptimize final : public pass::FunctionPass {
     const bool unflagged = subPhase("flags", [&] { return foldFlagConditions(function); });
     const int64_t flags = clock.lap();
     XDEC_LOG_DEBUG(optimizeLog(), "  flags {}ms{}", flags, unflagged ? " changed" : "");
-    const bool propagated = subPhase("sccp", [&] { return runSccp(function); });
+    const bool propagated = subPhase("sccp", [&] {
+      return runSccp(function, context.image(), &context.memoryFacts());
+    });
     const int64_t sccp = clock.lap();
     XDEC_LOG_DEBUG(optimizeLog(), "  sccp {}ms{}", sccp, propagated ? " changed" : "");
     // Algebra after propagation: constants the analysis materialised plug

@@ -1,5 +1,7 @@
 #include "xdec/analysis/predicate.h"
 
+#include <optional>
+
 #include "xdec/support/bits.h"
 
 namespace xdec::analysis {
@@ -144,21 +146,68 @@ void collectImpliedPredicateFacts(il::Function& function, il::ExprId condId, boo
     // Adjacent constant equivalences: `x <=u C` <=> `x <u (C + 1)` and `!(C <u x)`.
     uint64_t c = 0;
     const il::Type ty = function.expr(lhs).type;
-    if (ty.isScalarInteger() && ty.bits() > 0 && ty.bits() <= 64 && function.asConstant(rhs, c)) {
-      if (cond.op == il::ExprOp::CmpLeU) {
-        const uint64_t maxU = ty.bits() >= 64 ? ~uint64_t{0} : lowMask(ty.bits());
-        if (c < maxU) {
+    if (ty.isScalarInteger() && ty.bits() > 0 && ty.bits() <= 64) {
+      const unsigned bits = ty.bits();
+      const uint64_t allOnes = bits >= 64 ? ~uint64_t{0} : lowMask(bits);
+      const uint64_t signBit = bits >= 64 ? (uint64_t{1} << 63) : (uint64_t{1} << (bits - 1));
+
+      if (function.asConstant(rhs, c)) {
+        if (cond.op == il::ExprOp::CmpLeU && c < allOnes) {
           const il::ExprId adj =
               function.binary(il::ExprOp::CmpLtU, lhs, function.constant(ty, c + 1));
           out[adj.index()] = isTrue ? trueConst : falseConst;
+        } else if (cond.op == il::ExprOp::CmpLtU && c > 0) {
+          const il::ExprId adjLe =
+              function.binary(il::ExprOp::CmpLeU, lhs, function.constant(ty, c - 1));
+          out[adjLe.index()] = isTrue ? trueConst : falseConst;
+          const il::ExprId adjGt =
+              function.binary(il::ExprOp::CmpLtU, function.constant(ty, c - 1), lhs);
+          out[adjGt.index()] = isTrue ? falseConst : trueConst;
         }
-      } else if (cond.op == il::ExprOp::CmpLtU && c > 0) {
-        const il::ExprId adjLe =
-            function.binary(il::ExprOp::CmpLeU, lhs, function.constant(ty, c - 1));
-        out[adjLe.index()] = isTrue ? trueConst : falseConst;
-        const il::ExprId adjGt =
-            function.binary(il::ExprOp::CmpLtU, function.constant(ty, c - 1), lhs);
-        out[adjGt.index()] = isTrue ? falseConst : trueConst;
+      }
+
+      // Sign-bit facts implied by signed/unsigned zero/sign-boundary compares:
+      //   x <s 0  |  x <=s -1  |  2^(w-1) <=u x   <=>   msb(x) == 1
+      //   0 <=s x | -1 <s x    |  x <u 2^(w-1)    <=>   msb(x) == 0
+      il::ExprId signedVal;
+      std::optional<uint64_t> msbValue;
+      uint64_t rhsConst = 0;
+      uint64_t lhsConst = 0;
+      if (bits > 1) {
+        if (function.asConstant(rhs, rhsConst)) {
+          rhsConst &= allOnes;
+          if ((cond.op == il::ExprOp::CmpLtS && rhsConst == 0) ||
+              (cond.op == il::ExprOp::CmpLeS && rhsConst == allOnes)) {
+            signedVal = lhs;
+            msbValue = isTrue ? 1u : 0u;
+          } else if (cond.op == il::ExprOp::CmpLtU && rhsConst == signBit) {
+            signedVal = lhs;
+            msbValue = isTrue ? 0u : 1u;
+          }
+        } else if (function.asConstant(lhs, lhsConst)) {
+          lhsConst &= allOnes;
+          if ((cond.op == il::ExprOp::CmpLeS && lhsConst == 0) ||
+              (cond.op == il::ExprOp::CmpLtS && lhsConst == allOnes)) {
+            signedVal = rhs;
+            msbValue = isTrue ? 0u : 1u;
+          } else if (cond.op == il::ExprOp::CmpLeU && lhsConst == signBit) {
+            signedVal = rhs;
+            msbValue = isTrue ? 1u : 0u;
+          }
+        }
+      }
+      if (signedVal.valid() && msbValue.has_value()) {
+        const uint64_t bit = *msbValue;
+        const il::ExprId shiftAmt = function.constant(ty, bits - 1);
+        const il::ExprId msbU = function.binary(il::ExprOp::ShrU, signedVal, shiftAmt);
+        const il::ExprId msbS = function.binary(il::ExprOp::ShrS, signedVal, shiftAmt);
+        out[msbU.index()] = function.constant(ty, bit);
+        out[msbS.index()] = function.constant(ty, bit != 0 ? allOnes : 0);
+        const il::ExprId invVal = function.unary(il::ExprOp::Not, signedVal);
+        const il::ExprId invMsbU = function.binary(il::ExprOp::ShrU, invVal, shiftAmt);
+        const il::ExprId invMsbS = function.binary(il::ExprOp::ShrS, invVal, shiftAmt);
+        out[invMsbU.index()] = function.constant(ty, bit ^ 1u);
+        out[invMsbS.index()] = function.constant(ty, bit != 0 ? 0 : allOnes);
       }
     }
   }

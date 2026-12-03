@@ -72,4 +72,30 @@ TEST_CASE("closed BoolVal algebra folds arbitrary single-predicate integer expre
   CHECK(xdec::passes::simplifyAlgebra(f, constSum) == f.constant(u32, 7));
 }
 
+TEST_CASE("predicate theory derives sign-bit facts and bitwise algebra simplifies shr.u(~x, w-1)",
+          "[analysis][predicate][algebra]") {
+  Function f(Arch::AArch64, xdec::test::arm64Registers(), 0x1000);
+  const Type u32 = Type::integer(32);
+  const ExprId x = f.cast(ExprOp::Trunc, u32, f.entryReg(f.registers().find("x0")));
+  const ExprId zero = f.constant(u32, 0);
+  const ExprId ltZero = f.binary(ExprOp::CmpLtS, x, zero);
+  const ExprId msbU = f.binary(ExprOp::ShrU, x, f.constant(u32, 31));
+  const ExprId invMsbU = f.binary(ExprOp::ShrU, f.unary(ExprOp::Not, x), f.constant(u32, 31));
+
+  // When `x <s 0` is false (`x >=s 0`), msb(x) == 0 and msb(~x) == 1.
+  std::unordered_map<uint32_t, ExprId> facts;
+  collectImpliedPredicateFacts(f, ltZero, false, facts);
+  uint64_t val = 99;
+  REQUIRE(facts.contains(msbU.index()));
+  REQUIRE(f.asConstant(facts[msbU.index()], val));
+  CHECK(val == 0);
+  REQUIRE(facts.contains(invMsbU.index()));
+  REQUIRE(f.asConstant(facts[invMsbU.index()], val));
+  CHECK(val == 1);
+
+  // Bitwise algebra rewrites `shr.u(~x, 31)` -> `xor(shr.u(x, 31), 1)`.
+  const ExprId simplified = xdec::passes::simplifyAlgebra(f, invMsbU);
+  CHECK(simplified == f.binary(ExprOp::Xor, msbU, f.constant(u32, 1)));
+}
+
 }  // namespace

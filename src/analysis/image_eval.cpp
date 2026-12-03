@@ -351,6 +351,9 @@ ValueSet ImageEval::loadFrom(const ValueSet& addresses, il::Type type) {
   const std::size_t width = type.bits() / 8;
   ValueSet out = ValueSet::empty();
   for (const uint64_t address : addresses.values()) {
+    if (immutable_ && !immutable_(address, width)) {
+      return ValueSet::top();  // writable global memory may change at runtime
+    }
     std::array<std::byte, 8> bytes{};
     if (!reader_(address, std::span<std::byte>(bytes).subspan(0, width))) {
       return ValueSet::top();  // unmapped memory is not zero

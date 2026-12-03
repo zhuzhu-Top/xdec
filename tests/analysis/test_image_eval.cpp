@@ -297,4 +297,28 @@ TEST_CASE("ImageEval resolves unescaped single-store stack spill across a call a
   CHECK(escSet.isTop());
 }
 
+TEST_CASE("ImageEval declines loads from mutable global memory when ImmutablePredicate is wired",
+          "[analysis][image-eval]") {
+  Fixture f;
+  f.image.qwords[0x5000] = 0x1122334455667788ULL;  // immutable .rodata
+  f.image.qwords[0x6000] = 0x99851f88081b9b80ULL;  // mutable .data global
+
+  const BlockId b0 = f.block(0x1000);
+  const il::ValueId ldConst = f.function.appendLoad(b0, 0x1000, Type::integer(64), f.i64(0x5000));
+  const il::ValueId ldMut = f.function.appendLoad(b0, 0x1004, Type::integer(64), f.i64(0x6000));
+  f.function.appendReturn(b0, 0x1008);
+  f.function.rebuildEdges();
+
+  ImageEval eval(f.function, f.image.reader(), nullptr,
+                 [](uint64_t va, uint64_t) { return va < 0x6000; });
+
+  const ValueSet constSet = eval.eval(f.function.valueRef(ldConst));
+  REQUIRE(!constSet.isTop());
+  REQUIRE(constSet.values().size() == 1);
+  CHECK(constSet.values()[0] == 0x1122334455667788ULL);
+
+  const ValueSet mutSet = eval.eval(f.function.valueRef(ldMut));
+  CHECK(mutSet.isTop());
+}
+
 }  // namespace
