@@ -32,7 +32,8 @@ XDEC_DEFINE_LOG_CATEGORY(resolveLog, "resolve")
 
 /// Path one: the bounded value set, for selects over a handful of tables
 /// and single global pointers.
-std::vector<uint64_t> valueSetCandidates(const ByteReader& image,
+std::vector<uint64_t> valueSetCandidates(const pass::Context& context,
+                                                const ByteReader& image,
                                                 analysis::ImageEval& eval,
                                                 il::ExprId target) {
   const analysis::ValueSet set = eval.eval(target);
@@ -47,7 +48,7 @@ std::vector<uint64_t> valueSetCandidates(const ByteReader& image,
     if (va == 0) {
       continue;
     }
-    if (isReadableCodeWord(image, va)) {
+    if (isExecutableCode(context, image, va)) {
       out.push_back(va);
       continue;
     }
@@ -56,7 +57,7 @@ std::vector<uint64_t> valueSetCandidates(const ByteReader& image,
     // shared-cache table entry that the table matcher itself did not
     // recognise as a table.
     if (const uint64_t decoded = kCachePointer.decode(va);
-        decoded != va && isReadableCodeWord(image, decoded)) {
+        decoded != va && isExecutableCode(context, image, decoded)) {
       out.push_back(decoded);
     }
   }
@@ -674,7 +675,7 @@ std::vector<uint64_t> keyedBaseCandidates(
           tableCandidates(context, image, probeEval, dominators, blockId, targetExpr);
       std::erase_if(cands, skipsOwnTableRead);
       if (cands.empty()) {
-        cands = valueSetCandidates(image, probeEval, targetExpr);
+        cands = valueSetCandidates(context, image, probeEval, targetExpr);
         std::erase_if(cands, skipsOwnTableRead);
       }
       if (!cands.empty()) {

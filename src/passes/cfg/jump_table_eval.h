@@ -65,6 +65,9 @@ inline constexpr uint64_t kMaxRelativeOffsetSpan = 64ull << 20;
 /// memory permissions, otherwise falls back to readability.
 [[nodiscard]] inline bool isExecutableCode(const pass::Context& context,
                                            const ByteReader& image, uint64_t va) {
+  if (context.function().arch() == Arch::AArch64 && (va & 3ULL) != 0) {
+    return false;
+  }
   const MemoryFacts& facts = context.memoryFacts();
   return facts.executable ? facts.isExecutable(va) : isReadableCodeWord(image, va);
 }

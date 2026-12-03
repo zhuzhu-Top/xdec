@@ -327,6 +327,43 @@ il::ExprId matchMbaAdd(il::Function& function, const il::Expr& addExpr) {
     if (andLhs && xorPair && samePair(andLhs.lhs, andLhs.rhs, xorPair.lhs, xorPair.rhs)) {
       return function.binary(il::ExprOp::Or, andLhs.lhs, andLhs.rhs);
     }
+    // (x - 2·(x & y)) + y → x ^ y: reassociated form of (x + y) - 2·(x & y).
+    if (const Pair subLhs = operandsOf(function, lhs, il::ExprOp::Sub); subLhs) {
+      if (const il::ExprId doubled = doubledOperand(function, subLhs.rhs); doubled.valid()) {
+        if (const Pair andSub = operandsOf(function, doubled, il::ExprOp::And);
+            andSub && samePair(subLhs.lhs, rhs, andSub.lhs, andSub.rhs)) {
+          return function.binary(il::ExprOp::Xor, subLhs.lhs, rhs);
+        }
+      }
+    }
+    // trunc(x - 2·(x & C64)) + C32 → trunc(x) ^ C32 when C32 == trunc(C64):
+    // trunc distributes over sub, shl, and bit-and, so the low `w` bits satisfy
+    // `(trunc(x) - 2·(trunc(x) & C32)) + C32 === trunc(x) ^ C32`.
+    const il::Expr& lhsE = function.expr(lhs);
+    const Konst c32 = constantOf(function, rhs);
+    if (lhsE.op == il::ExprOp::Trunc && lhsE.operandCount == 1 && c32 &&
+        addExpr.type.isScalarInteger() && addExpr.type.bits() <= 64) {
+      if (const Pair subInner = operandsOf(function, lhsE.operands[0], il::ExprOp::Sub); subInner) {
+        if (const il::ExprId doubled = doubledOperand(function, subInner.rhs); doubled.valid()) {
+          if (const Pair andInner = operandsOf(function, doubled, il::ExprOp::And); andInner) {
+            il::ExprId wideC;
+            if (andInner.lhs == subInner.lhs) {
+              wideC = andInner.rhs;
+            } else if (andInner.rhs == subInner.lhs) {
+              wideC = andInner.lhs;
+            }
+            if (const Konst c64 = wideC.valid() ? constantOf(function, wideC) : Konst{}; c64) {
+              const uint64_t mask =
+                  addExpr.type.bits() == 64 ? ~0ULL : ((1ULL << addExpr.type.bits()) - 1ULL);
+              if ((c64.value & mask) == (c32.value & mask)) {
+                const il::ExprId tx = function.cast(il::ExprOp::Trunc, addExpr.type, subInner.lhs);
+                return function.binary(il::ExprOp::Xor, tx, rhs);
+              }
+            }
+          }
+        }
+      }
+    }
   }
   return {};
 }
@@ -457,6 +494,57 @@ il::ExprId matchMbaSub(il::Function& function, const il::Expr& subExpr) {
     const Pair xorPair = operandsOf(function, rhs, il::ExprOp::Xor);
     if (orPair && xorPair && samePair(orPair.lhs, orPair.rhs, xorPair.lhs, xorPair.rhs)) {
       return function.binary(il::ExprOp::Add, orPair.lhs, orPair.rhs);
+    }
+  }
+  // (x + y) - 2·(x & y) → x ^ y, including the reassociated affine form
+  // (base + (D + C)) - 2·((base + D) & C) → (base + D) ^ C where constant
+  // folding absorbed `D` and `C` on the left-hand side.
+  if (const il::ExprId doubled = doubledOperand(function, rhs); doubled.valid()) {
+    if (const Pair andPair = operandsOf(function, doubled, il::ExprOp::And); andPair) {
+      if (const Pair addPair = operandsOf(function, lhs, il::ExprOp::Add); addPair) {
+        if (samePair(addPair.lhs, addPair.rhs, andPair.lhs, andPair.rhs)) {
+          return function.binary(il::ExprOp::Xor, addPair.lhs, addPair.rhs);
+        }
+        auto splitAffine = [&](il::ExprId e, il::ExprId& baseOut, uint64_t& offOut) -> bool {
+          const il::Expr& ex = function.expr(e);
+          if ((ex.op == il::ExprOp::Add || ex.op == il::ExprOp::Sub) && ex.operandCount == 2) {
+            if (const Konst k = constantOf(function, ex.operands[1]); k) {
+              baseOut = ex.operands[0];
+              offOut = ex.op == il::ExprOp::Add ? k.value : (0ULL - k.value);
+              return true;
+            }
+            if (ex.op == il::ExprOp::Add) {
+              if (const Konst k = constantOf(function, ex.operands[0]); k) {
+                baseOut = ex.operands[1];
+                offOut = k.value;
+                return true;
+              }
+            }
+          }
+          return false;
+        };
+        il::ExprId lhsBase;
+        uint64_t lhsK = 0;
+        if (splitAffine(lhs, lhsBase, lhsK) && subExpr.type.isScalarInteger() &&
+            subExpr.type.bits() <= 64) {
+          const uint64_t mask =
+              subExpr.type.bits() == 64 ? ~0ULL : ((1ULL << subExpr.type.bits()) - 1ULL);
+          for (const int arm : {0, 1}) {
+            const il::ExprId xExpr = arm == 0 ? andPair.lhs : andPair.rhs;
+            const il::ExprId cExpr = arm == 0 ? andPair.rhs : andPair.lhs;
+            const Konst c = constantOf(function, cExpr);
+            if (!c) {
+              continue;
+            }
+            il::ExprId xBase;
+            uint64_t xD = 0;
+            if (splitAffine(xExpr, xBase, xD) && xBase == lhsBase &&
+                ((xD + c.value) & mask) == (lhsK & mask)) {
+              return function.binary(il::ExprOp::Xor, xExpr, cExpr);
+            }
+          }
+        }
+      }
     }
   }
   return {};

@@ -125,7 +125,7 @@ class ResolveIndirect final : public pass::FunctionPass {
             } else {
               const analysis::ValueSet targetVs = eval.eval(ops[0]);
               if (!targetVs.isTop() && targetVs.values().size() > existing.size()) {
-                fresh = valueSetCandidates(*image, eval, ops[0]);
+                fresh = valueSetCandidates(context, *image, eval, ops[0]);
               }
             }
             if (!fresh.empty()) {
@@ -353,7 +353,7 @@ class ResolveIndirect final : public pass::FunctionPass {
     const std::size_t fromTable = candidates.size();
     if (candidates.empty()) {
       XDEC_SPAN(span, "resolve", "value-set");
-      candidates = valueSetCandidates(image, eval, operands[0]);
+      candidates = valueSetCandidates(context, image, eval, operands[0]);
       std::erase_if(candidates, skipsOwnTableRead);
     }
     // Shared trampoline `br x8` where `x8 = phi(table_or_const_arm0, arm1, ...)`:
@@ -381,7 +381,7 @@ class ResolveIndirect final : public pass::FunctionPass {
             std::vector<uint64_t> armCands =
                 tableCandidates(context, image, eval, dominators, blockId, arm);
             if (armCands.empty()) {
-              armCands = valueSetCandidates(image, eval, arm);
+              armCands = valueSetCandidates(context, image, eval, arm);
             }
             if (armCands.empty()) {
               allResolved = false;

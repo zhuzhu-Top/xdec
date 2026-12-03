@@ -1105,4 +1105,53 @@ TEST_CASE("P1-1 algebraic identities: bit-split sub, rotate-pair, split masked-b
   }
 }
 
+TEST_CASE("reassociated and truncated 2*(x&C) MBA forms collapse to XOR", "[passes][algebra]") {
+  Fixture f;
+  const Type u32 = Type::integer(32);
+  const Type u64 = Type::integer(64);
+  const ExprId x64 = f.function.entryReg(f.function.registers().find("x0"));
+  const ExprId x32 = f.function.cast(ExprOp::Trunc, u32, x64);
+
+  // 1. (x - 2*(x & C)) + C -> x ^ C
+  const ExprId c32 = f.function.constant(u32, 0x625dda29u);
+  const ExprId mba1 = f.function.binary(
+      ExprOp::Add,
+      f.function.binary(
+          ExprOp::Sub, x32,
+          f.function.binary(ExprOp::Shl, f.function.binary(ExprOp::And, x32, c32),
+                            f.function.constant(u32, 1))),
+      c32);
+  CHECK(xdec::passes::simplifyAlgebra(f.function, mba1) ==
+        f.function.binary(ExprOp::Xor, x32, c32));
+
+  // 2. trunc(x - 2*(x & C64)) + trunc(C64) -> trunc(x) ^ trunc(C64)
+  const uint64_t k64 = 0xbe50ba74e52f0c35ULL;
+  const ExprId c64 = f.function.constant(u64, k64);
+  const ExprId c64Low = f.function.constant(u32, static_cast<uint32_t>(k64));
+  const ExprId mba2 = f.function.binary(
+      ExprOp::Add,
+      f.function.cast(
+          ExprOp::Trunc, u32,
+          f.function.binary(
+              ExprOp::Sub, x64,
+              f.function.binary(ExprOp::Shl, f.function.binary(ExprOp::And, x64, c64),
+                                f.function.constant(u64, 1)))),
+      c64Low);
+  CHECK(xdec::passes::simplifyAlgebra(f.function, mba2) ==
+        f.function.binary(ExprOp::Xor, x32, c64Low));
+
+  // 3. (base + (D + C)) - 2*((base + D) & C) -> (base + D) ^ C
+  const uint64_t D = 0xffffffffffffff58ULL;  // -0xa8
+  const uint64_t C = 0x1828428c13470346ULL;
+  const ExprId basePlusD = f.function.binary(ExprOp::Add, x64, f.function.constant(u64, D));
+  const ExprId basePlusK = f.function.binary(ExprOp::Add, x64, f.function.constant(u64, D + C));
+  const ExprId mba3 = f.function.binary(
+      ExprOp::Sub, basePlusK,
+      f.function.binary(ExprOp::Shl,
+                        f.function.binary(ExprOp::And, basePlusD, f.function.constant(u64, C)),
+                        f.function.constant(u64, 1)));
+  CHECK(xdec::passes::simplifyAlgebra(f.function, mba3) ==
+        f.function.binary(ExprOp::Xor, basePlusD, f.function.constant(u64, C)));
+}
+
 }  // namespace

@@ -17,7 +17,8 @@ namespace xdec::passes::cfg_detail {
 [[nodiscard]] analysis::ConstantResolver singleValue(analysis::ImageEval& eval);
 
 /// Path one: bounded value-set evaluation (selects over tables, single globals).
-[[nodiscard]] std::vector<uint64_t> valueSetCandidates(const ByteReader& image,
+[[nodiscard]] std::vector<uint64_t> valueSetCandidates(const pass::Context& context,
+                                                       const ByteReader& image,
                                                        analysis::ImageEval& eval,
                                                        il::ExprId target);
 

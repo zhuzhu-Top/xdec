@@ -193,6 +193,11 @@ class Function {
   /// removed value from a corrupt one.
   void removeOp(BlockId block, OpId op);
 
+  /// Rotates the last `count` ops appended to `block` into position immediately
+  /// before `anchor`. Used when splicing inlined non-terminator ops before a
+  /// call site while preserving the block's terminator at the end.
+  void moveTailOpsBefore(BlockId block, OpId anchor, std::size_t count);
+
   /// Drops a block's terminator, leaving the block without one so that a
   /// different exit can be appended in its place.
   ///

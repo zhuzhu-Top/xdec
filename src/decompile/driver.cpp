@@ -22,6 +22,8 @@
 #include "xdec/spec/lift.h"
 #include "xdec/support/stop.h"
 
+#include "inline_leaf.h"
+
 namespace xdec::decompile {
 
 // Round-by-round progress. Discovery multiplies work: a round that finds a
@@ -462,6 +464,8 @@ Result<DriverResult> decompileImpl(const spec::SpecEngine& engine, const ByteRea
     return lifted;
   };
 
+  LeafHelperCache leafCache;
+
   // The one run whose result is returned: the whole pipeline, observed so dumps
   // land, over every entry with every proved edge already in place. When the
   // last settle pass already produced an untouched Maturity::Ssa function from
@@ -510,6 +514,12 @@ Result<DriverResult> decompileImpl(const spec::SpecEngine& engine, const ByteRea
       finalFn = std::move(whole->function);
       XDEC_TRY_VOID(manager.runTo(*finalFn, registry, il::Maturity::Cfg));
       applyResolutions(*finalFn, resolved);
+      if (options.target > il::Maturity::Ssa) {
+        XDEC_TRY_VOID(manager.runTo(*finalFn, registry, il::Maturity::Ssa));
+        if (tryInlineLeafHelpers(*finalFn, engine, reader, registry, options, leafCache)) {
+          XDEC_TRY_VOID(manager.runTo(*finalFn, registry, il::Maturity::Ssa));
+        }
+      }
       XDEC_TRY_VOID(manager.runTo(*finalFn, registry, options.target));
     }
     // The second half of the jump-table candidate defence (see
@@ -645,6 +655,9 @@ Result<DriverResult> decompileImpl(const spec::SpecEngine& engine, const ByteRea
         XDEC_TRY_VOID(manager.runTo(*lifted->function, registry, il::Maturity::Cfg));
         applyResolutions(*lifted->function, resolved);
         XDEC_TRY_VOID(manager.runTo(*lifted->function, registry, il::Maturity::Ssa));
+        if (tryInlineLeafHelpers(*lifted->function, engine, reader, registry, options, leafCache)) {
+          XDEC_TRY_VOID(manager.runTo(*lifted->function, registry, il::Maturity::Ssa));
+        }
       }
 
       Probe probe;

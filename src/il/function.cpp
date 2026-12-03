@@ -494,6 +494,19 @@ void Function::removeOp(BlockId blockId, OpId opId) {
   notes_.erase(opId);
 }
 
+void Function::moveTailOpsBefore(BlockId blockId, OpId anchor, std::size_t count) {
+  XDEC_ASSERT(blocks_.contains(blockId), "block handle out of range");
+  if (count == 0) {
+    return;
+  }
+  auto& ops = blocks_[blockId].ops;
+  XDEC_ASSERT(count <= ops.size(), "count exceeds block op count");
+  const auto tailBegin = ops.end() - static_cast<std::ptrdiff_t>(count);
+  const auto anchorIt = std::find(ops.begin(), tailBegin, anchor);
+  XDEC_ASSERT(anchorIt != tailBegin, "anchor op not found before tail");
+  std::rotate(anchorIt, tailBegin, ops.end());
+}
+
 void Function::dropTerminator(BlockId blockId) {
   XDEC_ASSERT(blocks_.contains(blockId), "block handle out of range");
   Block& block = blocks_[blockId];

@@ -227,6 +227,11 @@ struct DriverOptions {
   /// lifting follows only instructions and successors observed in the selected
   /// invocation(s); static discovery rounds are bypassed.
   const analysis::ExecutionCoverage* executionCoverage = nullptr;
+  /// When true, if the function still has unresolved indirect branches, direct
+  /// calls to tiny single-block, call-free, stack-free leaf helpers (e.g.
+  /// outlined compare-and-select dispatch gadgets) that dominate an unresolved
+  /// branch are lifted once and beta-reduced inline before SSA simplification.
+  bool inlineLeafHelpers = true;
 };
 
 /// Why the discovery loop ended. Every value but the last two still produced a
