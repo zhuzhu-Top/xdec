@@ -1055,6 +1055,37 @@ TEST_CASE("P1-1 algebraic identities: bit-split sub, rotate-pair, split masked-b
         ExprOp::Add, y32,
         f.function.select(ne, f.function.constant(u32, 0x10), f.function.constant(u32, 0x20)));
     CHECK(xdec::passes::simplifyAlgebra(f.function, sum) == expected);
+
+    // Adjacent unsigned bounds: (x <u 0x29) * 6 + (0x28 <u x) * 0x26 -> select(x <u 0x29, 6, 0x26)
+    const ExprId lt29 = f.function.binary(ExprOp::CmpLtU, x32, f.function.constant(u32, 0x29));
+    const ExprId gt28 = f.function.binary(ExprOp::CmpLtU, f.function.constant(u32, 0x28), x32);
+    const ExprId adjSum = f.function.binary(
+        ExprOp::Add,
+        f.function.binary(ExprOp::Mul, f.function.cast(ExprOp::ZExt, u32, lt29),
+                          f.function.constant(u32, 6)),
+        f.function.binary(ExprOp::Mul, f.function.cast(ExprOp::ZExt, u32, gt28),
+                          f.function.constant(u32, 0x26)));
+    CHECK(xdec::passes::simplifyAlgebra(f.function, adjSum) ==
+          f.function.select(lt29, f.function.constant(u32, 6), f.function.constant(u32, 0x26)));
+
+    // zext(b) - zext(!b) -> select(b, 1, -1), and shl(select(b, 1, -1), 1) -> select(b, 2, -2)
+    const ExprId diff = f.function.binary(
+        ExprOp::Sub, f.function.cast(ExprOp::ZExt, u32, ne),
+        f.function.cast(ExprOp::ZExt, u32, eq));
+    CHECK(xdec::passes::simplifyAlgebra(f.function, diff) ==
+          f.function.select(ne, f.function.constant(u32, 1),
+                            f.function.constant(u32, 0xffffffffu)));
+    const ExprId shlDiff = f.function.binary(ExprOp::Shl, diff, f.function.constant(u32, 1));
+    CHECK(xdec::passes::simplifyAlgebra(f.function, shlDiff) ==
+          f.function.select(ne, f.function.constant(u32, 2),
+                            f.function.constant(u32, 0xfffffffeu)));
+
+    // ARM64 b | (b << 3) -> select(b, 9, 0)
+    const ExprId zne = f.function.cast(ExprOp::ZExt, u32, ne);
+    const ExprId orShift = f.function.binary(
+        ExprOp::Or, zne, f.function.binary(ExprOp::Shl, zne, f.function.constant(u32, 3)));
+    CHECK(xdec::passes::simplifyAlgebra(f.function, orShift) ==
+          f.function.select(ne, f.function.constant(u32, 9), f.function.constant(u32, 0)));
   }
 }
 

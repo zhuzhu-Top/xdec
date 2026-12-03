@@ -313,6 +313,34 @@ class Algebra {
               (e1.op == il::ExprOp::CmpLeS && e2.op == il::ExprOp::CmpLtS)) {
             return swapOrder;
           }
+          // Adjacent constant bounds: `x <u (C + 1)` is exact complement of `C <u x`
+          // (and `x <s (C + 1)` is exact complement of `C <s x`).
+          if (e1.op == e2.op && (e1.op == il::ExprOp::CmpLtU || e1.op == il::ExprOp::CmpLtS)) {
+            const auto checkAdj = [&](const il::Expr& ltConst, const il::Expr& constLt) -> bool {
+              uint64_t hi = 0;
+              uint64_t lo = 0;
+              const il::Type ty = function_.expr(ltConst.operands[0]).type;
+              if (!ty.isScalarInteger() || ty.bits() == 0 || ty.bits() > 64) {
+                return false;
+              }
+              if (ltConst.operands[0] == constLt.operands[1] &&
+                  pred_.constant(ltConst.operands[1], hi) &&
+                  pred_.constant(constLt.operands[0], lo)) {
+                if (e1.op == il::ExprOp::CmpLtU) {
+                  const uint64_t maxU = ty.bits() >= 64 ? ~uint64_t{0} : lowMask(ty.bits());
+                  return lo < maxU && hi == lo + 1;
+                }
+                const int64_t slo = signExtend(lo, ty.bits());
+                const int64_t shi = signExtend(hi, ty.bits());
+                const int64_t maxS = static_cast<int64_t>(lowMask(ty.bits() - 1));
+                return slo < maxS && shi == slo + 1;
+              }
+              return false;
+            };
+            if (checkAdj(e1, e2) || checkAdj(e2, e1)) {
+              return true;
+            }
+          }
         }
         return false;
       };
@@ -467,6 +495,62 @@ class Algebra {
         return function_.binary(il::ExprOp::Xor, y, x);
       }
     }
+    // Complementary boolean difference: `zext(b) - zext(!b) -> select(b, 1, -1)`
+    // (and weighted `zext(b) * K1 - zext(!b) * K2 -> select(b, K1, -K2)`).
+    if (expr.type.isScalarInteger() && expr.type.bits() <= 64) {
+      const auto matchZextBool = [&](il::ExprId tid, il::ExprId& outB, uint64_t& outW) -> bool {
+        const il::Expr te = function_.expr(tid);
+        if (te.op == il::ExprOp::ZExt && te.operandCount == 1 &&
+            function_.expr(te.operands[0]).type.isScalarInteger() &&
+            function_.expr(te.operands[0]).type.bits() == 1) {
+          outB = te.operands[0];
+          outW = 1;
+          return true;
+        }
+        uint64_t w = 0;
+        if (te.op == il::ExprOp::Mul && pred_.constant(te.operands[1], w)) {
+          const il::Expr z = function_.expr(te.operands[0]);
+          if (z.op == il::ExprOp::ZExt && z.operandCount == 1 &&
+              function_.expr(z.operands[0]).type.isScalarInteger() &&
+              function_.expr(z.operands[0]).type.bits() == 1) {
+            outB = z.operands[0];
+            outW = w;
+            return true;
+          }
+        }
+        return false;
+      };
+      il::ExprId b1;
+      il::ExprId b2;
+      uint64_t w1 = 0;
+      uint64_t w2 = 0;
+      if (matchZextBool(x, b1, w1) && matchZextBool(y, b2, w2)) {
+        const il::Expr e1 = function_.expr(b1);
+        const il::Expr e2 = function_.expr(b2);
+        bool comp = false;
+        if ((e1.op == il::ExprOp::Not && e1.operands[0] == b2) ||
+            (e2.op == il::ExprOp::Not && e2.operands[0] == b1)) {
+          comp = true;
+        } else if (e1.operandCount == 2 && e2.operandCount == 2) {
+          const bool same = e1.operands[0] == e2.operands[0] && e1.operands[1] == e2.operands[1];
+          const bool swap = e1.operands[0] == e2.operands[1] && e1.operands[1] == e2.operands[0];
+          if ((e1.op == il::ExprOp::CmpEq && e2.op == il::ExprOp::CmpNe) ||
+              (e1.op == il::ExprOp::CmpNe && e2.op == il::ExprOp::CmpEq)) {
+            comp = same || swap;
+          } else if ((e1.op == il::ExprOp::CmpLtU && e2.op == il::ExprOp::CmpLeU) ||
+                     (e1.op == il::ExprOp::CmpLeU && e2.op == il::ExprOp::CmpLtU) ||
+                     (e1.op == il::ExprOp::CmpLtS && e2.op == il::ExprOp::CmpLeS) ||
+                     (e1.op == il::ExprOp::CmpLeS && e2.op == il::ExprOp::CmpLtS)) {
+            comp = swap;
+          }
+        }
+        if (comp) {
+          return simplify(function_.select(
+              b1, function_.constant(expr.type, zeroExtend(w1, expr.type.bits())),
+              function_.constant(expr.type, zeroExtend(0ULL - w2, expr.type.bits()))));
+        }
+      }
+    }
     return unchanged(expr);
   }
 
@@ -619,6 +703,49 @@ class Algebra {
                                          function_.constant(expr.type, m1 | m2)));
       }
     }
+    // Disjoint scaled-boolean OR: `zext(b) | (zext(b) << k)` -> `select(b, (1<<k)|1, 0)`
+    // (ARM64 compiles `b * 3` as `b | (b << 1)` and `b * 9` as `b | (b << 3)`).
+    if (expr.type.isScalarInteger() && expr.type.bits() <= 64) {
+      const auto matchBoolMask = [&](il::ExprId tid, il::ExprId& outB, uint64_t& outW) -> bool {
+        const il::Expr te = function_.expr(tid);
+        if (te.op == il::ExprOp::ZExt && te.operandCount == 1 &&
+            function_.expr(te.operands[0]).type.isScalarInteger() &&
+            function_.expr(te.operands[0]).type.bits() == 1) {
+          outB = te.operands[0];
+          outW = 1;
+          return true;
+        }
+        uint64_t w = 0;
+        if (te.op == il::ExprOp::Shl && pred_.constant(te.operands[1], w) && w < expr.type.bits()) {
+          const il::Expr z = function_.expr(te.operands[0]);
+          if (z.op == il::ExprOp::ZExt && z.operandCount == 1 &&
+              function_.expr(z.operands[0]).type.isScalarInteger() &&
+              function_.expr(z.operands[0]).type.bits() == 1) {
+            outB = z.operands[0];
+            outW = uint64_t{1} << w;
+            return true;
+          }
+        }
+        uint64_t kt = 0;
+        uint64_t kf = 0;
+        if (te.op == il::ExprOp::Select && pred_.constant(te.operands[1], kt) &&
+            pred_.constant(te.operands[2], kf) && kf == 0) {
+          outB = te.operands[0];
+          outW = kt;
+          return true;
+        }
+        return false;
+      };
+      il::ExprId b1;
+      il::ExprId b2;
+      uint64_t w1 = 0;
+      uint64_t w2 = 0;
+      if (matchBoolMask(x, b1, w1) && matchBoolMask(y, b2, w2) && b1 == b2) {
+        return simplify(function_.select(
+            b1, function_.constant(expr.type, zeroExtend(w1 | w2, expr.type.bits())),
+            function_.constant(expr.type, 0)));
+      }
+    }
     // The sign-extension idiom: an or of a spread sign bit and a masked field.
     if (const il::ExprId sext = matchSignExtend(function_, expr); sext.valid()) {
       return sext;
@@ -757,6 +884,22 @@ class Algebra {
     }
     const unsigned bits = expr.type.bits();
     const il::Expr inner = function_.expr(expr.operands[0]);
+
+    // Push constant shift into constant-armed Select:
+    //   shl(select(c, k1, k2), amt) -> select(c, k1 << amt, k2 << amt)
+    {
+      uint64_t amt = 0;
+      uint64_t k1 = 0;
+      uint64_t k2 = 0;
+      if (expr.op == il::ExprOp::Shl && pred_.constant(expr.operands[1], amt) && amt < bits &&
+          inner.op == il::ExprOp::Select && pred_.constant(inner.operands[1], k1) &&
+          pred_.constant(inner.operands[2], k2)) {
+        return simplify(function_.select(
+            inner.operands[0],
+            function_.constant(expr.type, zeroExtend(k1 << amt, bits)),
+            function_.constant(expr.type, zeroExtend(k2 << amt, bits))));
+      }
+    }
 
     // Constant-amount nested rotates & rotate-pair cancellation across
     // bitwise-with-constant:

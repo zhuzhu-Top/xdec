@@ -1820,6 +1820,35 @@ bool propagateDominatingConditions(il::Function& function) {
           map[rhs.index()] = lhs;
         }
       }
+    } else if (cond.op == il::ExprOp::CmpLeU || cond.op == il::ExprOp::CmpLtU ||
+               cond.op == il::ExprOp::CmpLeS || cond.op == il::ExprOp::CmpLtS) {
+      const il::ExprOp dualOp = cond.op == il::ExprOp::CmpLeU   ? il::ExprOp::CmpLtU
+                                : cond.op == il::ExprOp::CmpLtU ? il::ExprOp::CmpLeU
+                                : cond.op == il::ExprOp::CmpLeS ? il::ExprOp::CmpLtS
+                                                                : il::ExprOp::CmpLeS;
+      const il::ExprId dual = function.binary(dualOp, rhs, lhs);
+      map[dual.index()] = isTrue ? falseConst : trueConst;
+      // Adjacent constant equivalences: `x <=u C` <=> `x <u (C + 1)` and `!(C <u x)`.
+      uint64_t c = 0;
+      const il::Type ty = function.expr(lhs).type;
+      if (ty.isScalarInteger() && ty.bits() > 0 && ty.bits() <= 64 &&
+          function.asConstant(rhs, c)) {
+        if (cond.op == il::ExprOp::CmpLeU) {
+          const uint64_t maxU = ty.bits() >= 64 ? ~uint64_t{0} : lowMask(ty.bits());
+          if (c < maxU) {
+            const il::ExprId adj =
+                function.binary(il::ExprOp::CmpLtU, lhs, function.constant(ty, c + 1));
+            map[adj.index()] = isTrue ? trueConst : falseConst;
+          }
+        } else if (cond.op == il::ExprOp::CmpLtU && c > 0) {
+          const il::ExprId adjLe =
+              function.binary(il::ExprOp::CmpLeU, lhs, function.constant(ty, c - 1));
+          map[adjLe.index()] = isTrue ? trueConst : falseConst;
+          const il::ExprId adjGt =
+              function.binary(il::ExprOp::CmpLtU, function.constant(ty, c - 1), lhs);
+          map[adjGt.index()] = isTrue ? falseConst : trueConst;
+        }
+      }
     }
   };
 
