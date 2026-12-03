@@ -14,6 +14,7 @@
 #include "cfg/jump_table_eval.h"
 #include "common/phi_utils.h"
 #include "common/transform.h"
+#include "ssa/ssa_internal.h"
 #include "xdec/analysis/image_eval.h"
 #include "xdec/analysis/index_bound.h"
 #include "xdec/analysis/jump_table.h"
@@ -299,7 +300,9 @@ class FoldResolvedBranch final : public pass::FunctionPass {
       if (foldedCond || prunedEdges) {
         const bool condChanged = propagateDominatingConditions(function);
         const bool algChanged = simplifyAlgebra(function);
-        if (condChanged || algChanged || prunedEdges) {
+        const bool sccpChanged = runSccp(function, image, &context.memoryFacts());
+        const bool postAlg = sccpChanged && simplifyAlgebra(function);
+        if (condChanged || algChanged || sccpChanged || postAlg || prunedEdges) {
           bool callTouched = false;
           for (const il::BlockId bid : function.blockHandles()) {
             for (const il::OpId oid : function.block(bid).ops) {

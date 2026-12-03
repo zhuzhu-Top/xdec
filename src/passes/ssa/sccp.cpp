@@ -83,7 +83,7 @@ class Sccp {
  private:
   // -- fact lattice helpers -------------------------------------------------
 
-  static constexpr std::size_t kMaxFacts = 16;
+  static constexpr std::size_t kMaxFacts = 64;
 
   [[nodiscard]] FactMap collectFactsFor(il::ExprId cond, bool truth) {
     FactMap out;

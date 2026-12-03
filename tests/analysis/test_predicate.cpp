@@ -96,6 +96,14 @@ TEST_CASE("predicate theory derives sign-bit facts and bitwise algebra simplifie
   // Bitwise algebra rewrites `shr.u(~x, 31)` -> `xor(shr.u(x, 31), 1)`.
   const ExprId simplified = xdec::passes::simplifyAlgebra(f, invMsbU);
   CHECK(simplified == f.binary(ExprOp::Xor, msbU, f.constant(u32, 1)));
+
+  // Shifted sign-bit extraction: `(~x >> 30) & 2` -> `((x >> 31) ^ 1) << 1`.
+  const ExprId shiftedInvMsb = f.binary(
+      ExprOp::And, f.binary(ExprOp::ShrU, f.unary(ExprOp::Not, x), f.constant(u32, 30)),
+      f.constant(u32, 2));
+  const ExprId expectedShifted = f.binary(
+      ExprOp::Shl, f.binary(ExprOp::Xor, msbU, f.constant(u32, 1)), f.constant(u32, 1));
+  CHECK(xdec::passes::simplifyAlgebra(f, shiftedInvMsb) == expectedShifted);
 }
 
 }  // namespace

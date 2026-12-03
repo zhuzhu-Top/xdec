@@ -22,9 +22,37 @@ il::ExprId simplifyBitwiseAnd(il::Function& function, const il::Expr& expr) {
   }
 
   uint64_t k2 = 0;
-  if (function.asConstant(y, k2) && expr.type.isScalarInteger() && expr.type.bits() <= 64) {
+  if (function.asConstant(y, k2) && expr.type.isScalarInteger() && expr.type.bits() > 0 &&
+      expr.type.bits() <= 64) {
+    const unsigned bits = expr.type.bits();
+    const uint64_t fullMask = bits >= 64 ? ~uint64_t{0} : lowMask(bits);
+    const uint64_t mask = k2 & fullMask;
+
+    // Sign-bit extraction shifted to bit `k` (`1 <= k < bits`):
+    //   (x  >> (bits - 1 - k)) & (1 << k)  ->  (x >> (bits - 1)) << k
+    //   (~x >> (bits - 1 - k)) & (1 << k)  ->  ((x >> (bits - 1)) ^ 1) << k
+    if (mask > 1 && (mask & (mask - 1)) == 0) {
+      const unsigned k = static_cast<unsigned>(std::countr_zero(mask));
+      const il::Expr lhsExpr = function.expr(x);
+      uint64_t sh = 0;
+      if (lhsExpr.op == il::ExprOp::ShrU && lhsExpr.operandCount == 2 &&
+          function.asConstant(lhsExpr.operands[1], sh) && sh == bits - 1 - k) {
+        const il::Expr inner = function.expr(lhsExpr.operands[0]);
+        const il::ExprId msbShift = function.constant(expr.type, bits - 1);
+        il::ExprId msb;
+        if (inner.op == il::ExprOp::Not && inner.operandCount == 1) {
+          msb = function.binary(
+              il::ExprOp::Xor, function.binary(il::ExprOp::ShrU, inner.operands[0], msbShift),
+              function.constant(expr.type, 1));
+        } else {
+          msb = function.binary(il::ExprOp::ShrU, lhsExpr.operands[0], msbShift);
+        }
+        return function.binary(il::ExprOp::Shl, msb, function.constant(expr.type, k));
+      }
+    }
+
     const analysis::KnownBits kb = analysis::computeKnownBits(function, x, 8);
-    if (kb.width == expr.type.bits() && ((~k2) & kb.possibleOnes()) == 0) {
+    if (kb.width == bits && ((~k2) & kb.possibleOnes()) == 0) {
       return x;
     }
   }
