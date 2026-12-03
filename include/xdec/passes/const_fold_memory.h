@@ -24,11 +24,13 @@
 #pragma once
 
 #include <memory>
+#include <string_view>
 
 #include "xdec/pass/pass.h"
 
 namespace xdec::passes {
 
-[[nodiscard]] std::unique_ptr<pass::Pass> makeConstFoldMemoryPass();
+[[nodiscard]] std::unique_ptr<pass::Pass> makeConstFoldMemoryPass(
+    std::string_view name = "const-fold-memory");
 
 }  // namespace xdec::passes

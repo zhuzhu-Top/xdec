@@ -27,6 +27,10 @@ namespace xdec::spec {
 class SpecEngine;
 }
 
+namespace xdec::analysis {
+class CallSiteFacts;
+}
+
 namespace xdec::pybind {
 
 namespace py = pybind11;
@@ -132,11 +136,10 @@ class PyImage {
   [[nodiscard]] std::shared_ptr<PyLayeredMemory> makeLayeredMemory() const;
   [[nodiscard]] std::shared_ptr<PyFunctionBox> lift(
       uint64_t entryVa, const std::vector<uint64_t>& extraEntries = {});
-  [[nodiscard]] PyDecompileResult decompile(uint64_t entryVa, bool structuredExprs = true,
-                                            bool allowUnresolved = true,
-                                            unsigned maxRounds = 8,
-                                            uint64_t maxSpan = 0,
-                                            bool captureAst = true);
+  [[nodiscard]] PyDecompileResult decompile(
+      uint64_t entryVa, bool structuredExprs = true, bool allowUnresolved = true,
+      unsigned maxRounds = 8, uint64_t maxSpan = 0, bool captureAst = true,
+      const std::shared_ptr<xdec::analysis::CallSiteFacts>& callsiteFacts = nullptr);
 
  private:
   std::shared_ptr<xdec::binary::BinaryImage> image_;

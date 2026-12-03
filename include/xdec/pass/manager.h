@@ -102,6 +102,11 @@ class Manager {
     entryRegs_ = facts;
   }
 
+  /// See Context::setCallSiteFacts. Must outlive the pipeline.
+  void setCallSiteFacts(const analysis::CallSiteFacts* facts) noexcept {
+    callSiteFacts_ = facts;
+  }
+
   /// See Context::setPathExploreOptions. Must outlive the pipeline, same as
   /// entryRegs above.
   void setPathExploreOptions(const analysis::PathExploreOptions* options) noexcept {
@@ -153,6 +158,7 @@ class Manager {
   bool seal_ = false;
   std::function<void(const Discovery&)> discoverySink_;
   const analysis::EntryRegFacts* entryRegs_ = nullptr;
+  const analysis::CallSiteFacts* callSiteFacts_ = nullptr;
   const analysis::PathExploreOptions* pathExplore_ = nullptr;
   const analysis::AbiSpec* abi_ = nullptr;
   const devirt::MemoryRegionMap* regions_ = nullptr;

@@ -986,4 +986,49 @@ TEST_CASE("boolean absorption simplifies a&(a|b) and a|(a&b) to a", "[passes][al
         a);
 }
 
+TEST_CASE("P1-1 algebraic identities: bit-split sub, rotate-pair, split masked-bit shift, KnownBits mask",
+          "[passes][algebra]") {
+  Fixture f;
+  const Type u32 = Type::integer(32);
+  const ExprId x32 = f.function.cast(ExprOp::Trunc, u32, f.function.entryReg(f.function.registers().find("x0")));
+  const ExprId y32 = f.function.cast(ExprOp::Trunc, u32, f.function.entryReg(f.function.registers().find("x1")));
+
+  SECTION("Bit-split subtraction (C - (x & M)) ^ (x & ~M) -> x ^ C") {
+    constexpr uint32_t C = 0xdeadbeefu;
+    constexpr uint32_t M = 0x55aa1001u & C;  // subset of bits set in C
+    const ExprId part1 = f.function.binary(
+        ExprOp::Sub, f.function.constant(u32, C),
+        f.function.binary(ExprOp::And, x32, f.function.constant(u32, M)));
+    const ExprId part2 = f.function.binary(ExprOp::And, x32, f.function.constant(u32, ~M));
+    const ExprId obf = f.function.binary(ExprOp::Xor, part1, part2);
+    const ExprId expected = f.function.binary(ExprOp::Xor, x32, f.function.constant(u32, C));
+    CHECK(xdec::passes::simplifyAlgebra(f.function, obf) == expected);
+  }
+
+  SECTION("Rotate-pair cancellation rotr(rotr(x, k1) ^ C, 32 - k1) -> x ^ rotr(C, 32 - k1)") {
+    constexpr uint32_t C = 0x12345678u;
+    const ExprId r1 = f.function.binary(ExprOp::RotR, x32, f.function.constant(u32, 13));
+    const ExprId xored = f.function.binary(ExprOp::Xor, r1, f.function.constant(u32, C));
+    const ExprId r2 = f.function.binary(ExprOp::RotR, xored, f.function.constant(u32, 19));
+    const uint32_t rotC = (C >> 19) | (C << 13);
+    const ExprId expected = f.function.binary(ExprOp::Xor, x32, f.function.constant(u32, rotC));
+    CHECK(xdec::passes::simplifyAlgebra(f.function, r2) == expected);
+  }
+
+  SECTION("Split masked-bit constant shift ((x >> (y & 16)) >> ((y & 16) ^ 16)) -> x >> 16") {
+    const ExprId s1 = f.function.binary(ExprOp::And, y32, f.function.constant(u32, 16));
+    const ExprId s2 = f.function.binary(ExprOp::Xor, s1, f.function.constant(u32, 16));
+    const ExprId sh1 = f.function.binary(ExprOp::ShrU, x32, s1);
+    const ExprId sh2 = f.function.binary(ExprOp::ShrU, sh1, s2);
+    const ExprId expected = f.function.binary(ExprOp::ShrU, x32, f.function.constant(u32, 16));
+    CHECK(xdec::passes::simplifyAlgebra(f.function, sh2) == expected);
+  }
+
+  SECTION("KnownBits strips redundant mask on shifted value") {
+    const ExprId shr = f.function.binary(ExprOp::ShrU, x32, f.function.constant(u32, 24));
+    const ExprId masked = f.function.binary(ExprOp::And, shr, f.function.constant(u32, 0xff));
+    CHECK(xdec::passes::simplifyAlgebra(f.function, masked) == shr);
+  }
+}
+
 }  // namespace

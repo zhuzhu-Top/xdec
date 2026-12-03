@@ -40,6 +40,8 @@ void registerBuiltinPasses(pass::Registry& registry) {
   // and same-level passes run in registration order.
   (void)registry.add(makeStackPropPass());
   (void)registry.add(makeRegionDsePass());
+  // Fold immutable loads whose addresses became constant after algebra/stack-prop.
+  (void)registry.add(makeConstFoldMemoryPass("const-fold-memory-post"));
   // Fold constants, algebraic identities, dead loads, and constant branches
   // exposed by stack/global/region forwarding and DSE before resolution.
   (void)registry.add(makeSsaOptimizePass("ssa-post-stack"));

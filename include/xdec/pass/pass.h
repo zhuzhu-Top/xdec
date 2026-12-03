@@ -38,6 +38,7 @@ class TypeDatabase;
 
 namespace xdec::analysis {
 struct AbiSpec;
+class CallSiteFacts;
 class EntryRegFacts;
 struct PathExploreOptions;
 }  // namespace xdec::analysis
@@ -193,6 +194,13 @@ class Context {
   void setRegions(const devirt::MemoryRegionMap* regions) noexcept { regions_ = regions; }
   [[nodiscard]] const devirt::MemoryRegionMap* regions() const noexcept { return regions_; }
 
+  /// Inter-procedural facts extracted at a caller's call site (symbolic
+  /// struct-field values and constant scalar arguments). Must outlive the run.
+  void setCallSiteFacts(const analysis::CallSiteFacts* facts) noexcept { callSiteFacts_ = facts; }
+  [[nodiscard]] const analysis::CallSiteFacts* callSiteFacts() const noexcept {
+    return callSiteFacts_;
+  }
+
   /// The image's symbol table, for the one thing a pass can do with a name that
   /// it cannot do with an address: look up what a header declared under it.
   /// Unset resolves nothing, which is what a pipeline with no image gets.
@@ -240,6 +248,7 @@ class Context {
   bool seal_ = false;
   std::function<void(const Discovery&)> discoverySink_;
   const analysis::EntryRegFacts* entryRegs_ = nullptr;
+  const analysis::CallSiteFacts* callSiteFacts_ = nullptr;
   const analysis::PathExploreOptions* pathExplore_ = nullptr;
   const analysis::AbiSpec* abi_ = nullptr;
   const devirt::MemoryRegionMap* regions_ = nullptr;

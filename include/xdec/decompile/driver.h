@@ -82,6 +82,7 @@
 #include "xdec/support/result.h"
 
 namespace xdec::analysis {
+class CallSiteFacts;
 class ExecutionCoverage;
 }
 
@@ -162,6 +163,9 @@ struct DriverOptions {
   /// unresolved. Populated by SessionContext::open, never by a CLI flag --
   /// see docs/21-entry-reg-platform.md for why.
   const analysis::EntryRegFacts* entryRegs = nullptr;
+  /// Inter-procedural call-site facts (symbolic struct-field values & scalar
+  /// arguments) extracted from a caller of this function. Must outlive the run.
+  const analysis::CallSiteFacts* callSiteFacts = nullptr;
   /// The image's symbol table, which is what connects an imported declaration
   /// to an address (see pass::Context::setNames). Unset binds nothing.
   pass::NameAt names;

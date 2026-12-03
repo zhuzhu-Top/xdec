@@ -6,7 +6,9 @@
 #include <vector>
 
 #include "xdec/analysis/abi.h"
+#include "xdec/analysis/callsite_facts.h"
 #include "xdec/analysis/effect_summary.h"
+#include "xdec/il/printer.h"
 
 namespace xdec::pybind {
 
@@ -90,6 +92,45 @@ void bindAnalysis(py::module_& m) {
                  [](const PyFunctionBox& fn, const std::vector<xdec::il::BlockId>& blocks) {
                    return xdec::analysis::summarizeCaseEffects(fn.ref(), blocks);
                  });
+
+  py::class_<xdec::analysis::CallSiteFacts, std::shared_ptr<xdec::analysis::CallSiteFacts>>(
+      m_analysis, "CallSiteFacts")
+      .def_property_readonly("empty", &xdec::analysis::CallSiteFacts::empty)
+      .def_property_readonly("mem_fact_count",
+                             [](const xdec::analysis::CallSiteFacts& f) {
+                               return f.memFacts().size();
+                             })
+      .def_property_readonly("reg_fact_count",
+                             [](const xdec::analysis::CallSiteFacts& f) {
+                               return f.regFacts().size();
+                             })
+      .def("describe", [](const xdec::analysis::CallSiteFacts& f) {
+        std::vector<std::string> lines;
+        for (const auto& rf : f.regFacts()) {
+          lines.push_back(rf.argRegName + " = " + xdec::il::printExpr(f.arena(), rf.expr));
+        }
+        for (const auto& mf : f.memFacts()) {
+          lines.push_back("*(" + mf.argRegName + " + " + std::to_string(mf.offset) + ")[" +
+                          std::to_string(mf.widthBits) + "b] = " +
+                          xdec::il::printExpr(f.arena(), mf.expr));
+        }
+        return lines;
+      });
+
+  m_analysis.def(
+      "extract_callsite_facts",
+      [](const PyFunctionBox& caller, uint64_t callVa) {
+        return std::make_shared<xdec::analysis::CallSiteFacts>(
+            xdec::analysis::extractCallSiteFacts(caller.ref(), callVa));
+      },
+      py::arg("caller"), py::arg("call_va"));
+  m_analysis.def(
+      "extract_callsite_facts_for_callee",
+      [](const PyFunctionBox& caller, uint64_t calleeVa) {
+        return std::make_shared<xdec::analysis::CallSiteFacts>(
+            xdec::analysis::extractCallSiteFactsForCallee(caller.ref(), calleeVa));
+      },
+      py::arg("caller"), py::arg("callee_va"));
 
   py::class_<xdec::analysis::AbiSpec>(m, "AbiSpec")
       .def(py::init([](std::string name, xdec::il::RegId stackPointer,

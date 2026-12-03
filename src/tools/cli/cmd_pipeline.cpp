@@ -24,6 +24,7 @@
 #include "run_context.h"
 #include "session.h"
 #include "xdec/support/paths.h"
+#include "xdec/analysis/callsite_facts.h"
 #include "xdec/analysis/dispatch_region.h"
 #include "xdec/analysis/emit_redundancy.h"
 #include "xdec/analysis/execution_coverage.h"
@@ -344,6 +345,11 @@ int commandDecompile(std::string_view path, std::span<const std::string_view> op
   uint64_t maxSpan = 0;
   uint64_t discoveryCap = 0;
   xdec::analysis::PathExploreOptions pathExplore;
+  struct CallerSpec {
+    uint64_t callerVa = 0;
+    std::optional<uint64_t> callVa;
+  };
+  std::vector<CallerSpec> callerChain;
   for (std::size_t i = 0; i < options.size(); ++i) {
     const std::string_view option = options[i];
     const auto value = [&]() -> std::string_view {
@@ -460,6 +466,43 @@ int commandDecompile(std::string_view path, std::span<const std::string_view> op
       } else {
         printError("'--lang' takes 'c' or 'objc', not '{}'", text);
         return 1;
+      }
+    } else if (option == "--caller") {
+      const std::string_view specList = value();
+      if (specList.empty()) {
+        printError("'--caller' expects <callerVa>[@<callVa>][,...]");
+        return 1;
+      }
+      std::size_t start = 0;
+      while (start <= specList.size()) {
+        const std::size_t comma = specList.find(',', start);
+        const std::string_view item =
+            comma == std::string_view::npos ? specList.substr(start)
+                                            : specList.substr(start, comma - start);
+        if (!item.empty()) {
+          const std::size_t at = item.find('@');
+          const std::string_view callerStr = at == std::string_view::npos ? item : item.substr(0, at);
+          uint64_t callerVa = 0;
+          if (!parseNumber(callerStr, callerVa)) {
+            printError("invalid caller address '{}' in '--caller'", callerStr);
+            return 1;
+          }
+          CallerSpec cs{.callerVa = callerVa, .callVa = std::nullopt};
+          if (at != std::string_view::npos) {
+            const std::string_view callStr = item.substr(at + 1);
+            uint64_t callVa = 0;
+            if (!parseNumber(callStr, callVa)) {
+              printError("invalid call-site address '{}' in '--caller'", callStr);
+              return 1;
+            }
+            cs.callVa = callVa;
+          }
+          callerChain.push_back(cs);
+        }
+        if (comma == std::string_view::npos) {
+          break;
+        }
+        start = comma + 1;
       }
     } else {
       printError("unknown decompile option '{}'", option);
@@ -737,10 +780,42 @@ int commandDecompile(std::string_view path, std::span<const std::string_view> op
   if (targetAddresses.size() == 1 && outDir.empty()) {
     const uint64_t address = targetAddresses[0];
     std::optional<xdec::analysis::ExecutionCoverage> executionCoverage;
+    std::optional<xdec::analysis::CallSiteFacts> callSiteFacts;
+    if (!callerChain.empty()) {
+      for (std::size_t ci = 0; ci < callerChain.size(); ++ci) {
+        const CallerSpec& cs = callerChain[ci];
+        xdec::decompile::DriverOptions callerOpts = session->driverOptions();
+        callerOpts.target = xdec::il::Maturity::Resolved;
+        callerOpts.maxRounds = std::min(roundCap.value, 4u);
+        callerOpts.extendWhileProving = false;
+        callerOpts.sealUnresolvedBranches = true;
+        callerOpts.pathExplore = pathExplore;
+        if (callSiteFacts.has_value()) {
+          callerOpts.callSiteFacts = &*callSiteFacts;
+        }
+        auto callerRes =
+            xdec::decompile::decompile(engine, reader, cs.callerVa, registry, callerOpts);
+        if (!callerRes) {
+          return reportError(callerRes.error());
+        }
+        const uint64_t nextCalleeVa =
+            (ci + 1 < callerChain.size()) ? callerChain[ci + 1].callerVa : address;
+        xdec::analysis::CallSiteFacts extracted =
+            cs.callVa.has_value()
+                ? xdec::analysis::extractCallSiteFacts(*callerRes->function, *cs.callVa)
+                : xdec::analysis::extractCallSiteFactsForCallee(*callerRes->function, nextCalleeVa);
+        note("caller {:#x} -> {:#x}: extracted {} mem fact(s), {} reg fact(s)",
+             cs.callerVa, nextCalleeVa, extracted.memFacts().size(), extracted.regFacts().size());
+        callSiteFacts.emplace(std::move(extracted));
+      }
+    }
     xdec::decompile::DecompileToCOptions toCOptions;
     const xdec::Diag cfgDiag = configureForAddress(address, toCOptions, executionCoverage);
     if (cfgDiag.code() != xdec::DiagCode::Ok) {
       return reportError(cfgDiag);
+    }
+    if (callSiteFacts.has_value() && !callSiteFacts->empty()) {
+      toCOptions.driver.callSiteFacts = &*callSiteFacts;
     }
     auto result = xdec::decompile::decompileToC(engine, reader, address, registry, toCOptions);
     if (!result) {

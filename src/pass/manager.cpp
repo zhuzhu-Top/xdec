@@ -68,6 +68,7 @@ Result<std::vector<RunStats>> Manager::run(
     context.setTypeDatabase(types_);
     context.setSyscallTable(syscalls_);
     context.setEntryRegFacts(entryRegs_);
+    context.setCallSiteFacts(callSiteFacts_);
     context.setPathExploreOptions(pathExplore_);
     context.setAbi(abi_);
     context.setRegions(regions_);

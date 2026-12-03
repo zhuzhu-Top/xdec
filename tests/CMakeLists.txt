@@ -26,6 +26,7 @@ add_executable(xdec_tests
   analysis/test_analysis.cpp
   analysis/test_analysis_cache.cpp
   analysis/test_address_expr.cpp
+  analysis/test_callsite_facts.cpp
   analysis/test_dispatch_region.cpp
   analysis/test_dispatch_values.cpp
   analysis/test_dispatcher_shape.cpp
@@ -41,6 +42,7 @@ add_executable(xdec_tests
   analysis/test_index_bound.cpp
   analysis/test_indexed_transform_loop.cpp
   analysis/test_jump_table.cpp
+  analysis/test_known_bits.cpp
   analysis/test_live_register_frame.cpp
   analysis/test_load_inline.cpp
   analysis/test_path_explorer.cpp

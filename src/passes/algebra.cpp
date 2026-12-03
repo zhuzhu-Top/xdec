@@ -2,8 +2,11 @@
 // header for the tiers; the multi-node shapes live in algebra_idioms.cpp).
 #include "algebra.h"
 
+#include <bit>
+#include <optional>
 #include <unordered_map>
 
+#include "xdec/analysis/known_bits.h"
 #include "xdec/il/ceval.h"
 #include "xdec/passes/algebra_rules.h"
 #include "xdec/support/bits.h"
@@ -207,6 +210,11 @@ class Algebra {
         return function_.binary(il::ExprOp::Sub, expr.operands[arm ^ 1],
                                 function_.expr(negated).operands[0]);
       }
+      // (a - b) + b -> a (exact in Z_{2^n}).
+      const il::Expr sub = function_.expr(expr.operands[arm]);
+      if (sub.op == il::ExprOp::Sub && sub.operands[1] == expr.operands[arm ^ 1]) {
+        return sub.operands[0];
+      }
     }
     // (x + k1) + k2 → x + (k1+k2), and the sub variant.
     if (pred_.constant(y, k) && function_.expr(x).operandCount == 2) {
@@ -252,6 +260,19 @@ class Algebra {
     if (x == y) {
       return function_.constant(expr.type, 0);
     }
+    // (a + b) - b -> a, (a + b) - a -> b, and a - (a - b) -> b.
+    if (function_.expr(x).op == il::ExprOp::Add) {
+      const il::Expr add = function_.expr(x);
+      if (add.operands[1] == y) {
+        return add.operands[0];
+      }
+      if (add.operands[0] == y) {
+        return add.operands[1];
+      }
+    }
+    if (function_.expr(y).op == il::ExprOp::Sub && function_.expr(y).operands[0] == x) {
+      return function_.expr(y).operands[1];
+    }
     // Subtracting a negation is adding, and zero minus something is its
     // negation. Both spellings arise from the same place: an obfuscator that
     // rewrote an add as `a + (-b)` and then folded one side to zero.
@@ -294,6 +315,13 @@ class Algebra {
         return function_.binary(il::ExprOp::Sub,
                                 function_.constant(expr.type, zeroExtend(k - k2, expr.type.bits())),
                                 inner.operands[0]);
+      }
+      // Borrow-free bit-split subtraction: when every bit in M is set in C,
+      // `C - (v & M)` never borrows at any position and equals `(v & M) ^ C`.
+      // Exposes bit-split XOR obfuscation `(C - (v & M)) ^ (v & ~M) -> v ^ C`.
+      if (inner.op == il::ExprOp::And && pred_.constant(inner.operands[1], k2) && k2 != 0 &&
+          (k & k2) == k2) {
+        return function_.binary(il::ExprOp::Xor, y, x);
       }
     }
     return unchanged(expr);
@@ -368,6 +396,12 @@ class Algebra {
     if (const il::ExprId shift = matchMaskedShift(function_, expr); shift.valid()) {
       return shift;
     }
+    if (pred_.constant(y, k2) && expr.type.isScalarInteger() && expr.type.bits() <= 64) {
+      const analysis::KnownBits kb = analysis::computeKnownBits(function_, x, 8);
+      if (kb.width == expr.type.bits() && ((~k2) & kb.possibleOnes()) == 0) {
+        return x;
+      }
+    }
     // Shift factoring: (x << k) & mask -> (x & (mask >>u k)) << k when mask's
     // low k bits are zero, and (a << k) & (b << k) -> (a & b) << k. Pulls the
     // left-shift out of bitwise AND so linear MBA solvers see `2 * (x & C)`.
@@ -430,6 +464,18 @@ class Algebra {
         return expr.operands[arm];
       }
     }
+    // Bit-mask distributive combine: (v & M1) | (v & M2) -> v & (M1 | M2).
+    if (function_.expr(x).op == il::ExprOp::And && function_.expr(y).op == il::ExprOp::And) {
+      const il::Expr ax = function_.expr(x);
+      const il::Expr ay = function_.expr(y);
+      uint64_t m1 = 0;
+      uint64_t m2 = 0;
+      if (ax.operands[0] == ay.operands[0] && pred_.constant(ax.operands[1], m1) &&
+          pred_.constant(ay.operands[1], m2)) {
+        return simplify(function_.binary(il::ExprOp::And, ax.operands[0],
+                                         function_.constant(expr.type, m1 | m2)));
+      }
+    }
     // The sign-extension idiom: an or of a spread sign bit and a masked field.
     if (const il::ExprId sext = matchSignExtend(function_, expr); sext.valid()) {
       return sext;
@@ -464,6 +510,42 @@ class Algebra {
       if (pred_.constant(inner.operands[1], k1)) {
         return function_.binary(il::ExprOp::Xor, inner.operands[0],
                                 function_.constant(expr.type, k1 ^ k2));
+      }
+    }
+    // Bit-mask distributive combine: (v & M1) ^ (v & M2) -> v & (M1 ^ M2).
+    if (function_.expr(x).op == il::ExprOp::And && function_.expr(y).op == il::ExprOp::And) {
+      const il::Expr ax = function_.expr(x);
+      const il::Expr ay = function_.expr(y);
+      uint64_t m1 = 0;
+      uint64_t m2 = 0;
+      if (ax.operands[0] == ay.operands[0] && pred_.constant(ax.operands[1], m1) &&
+          pred_.constant(ay.operands[1], m2)) {
+        return simplify(function_.binary(il::ExprOp::And, ax.operands[0],
+                                         function_.constant(expr.type, m1 ^ m2)));
+      }
+    }
+    // Same combine across a constant XOR term:
+    //   ((v & M1) ^ C) ^ (v & M2) -> (v & (M1 ^ M2)) ^ C
+    //   (a ^ C) ^ a               -> C
+    for (const int arm : {0, 1}) {
+      const il::Expr lhs = function_.expr(expr.operands[arm]);
+      const il::ExprId otherId = expr.operands[arm ^ 1];
+      uint64_t c = 0;
+      if (lhs.op == il::ExprOp::Xor && pred_.constant(lhs.operands[1], c)) {
+        if (lhs.operands[0] == otherId) {
+          return lhs.operands[1];
+        }
+        const il::Expr a1 = function_.expr(lhs.operands[0]);
+        const il::Expr a2 = function_.expr(otherId);
+        uint64_t m1 = 0;
+        uint64_t m2 = 0;
+        if (a1.op == il::ExprOp::And && a2.op == il::ExprOp::And &&
+            a1.operands[0] == a2.operands[0] && pred_.constant(a1.operands[1], m1) &&
+            pred_.constant(a2.operands[1], m2)) {
+          const il::ExprId combined = simplify(function_.binary(
+              il::ExprOp::And, a1.operands[0], function_.constant(expr.type, m1 ^ m2)));
+          return simplify(function_.binary(il::ExprOp::Xor, combined, lhs.operands[1]));
+        }
       }
     }
     if (const il::ExprId mba = matchMbaXor(function_, expr); mba.valid()) {
@@ -505,6 +587,96 @@ class Algebra {
     // A shift or rotate by zero is filler; obfuscators sprinkle them freely.
     if (pred_.isZero(expr.operands[1])) {
       return expr.operands[0];
+    }
+    if (!expr.type.isScalarInteger() || expr.type.bits() == 0 || expr.type.bits() > 64) {
+      return unchanged(expr);
+    }
+    const unsigned bits = expr.type.bits();
+    const il::Expr inner = function_.expr(expr.operands[0]);
+
+    // Constant-amount nested rotates & rotate-pair cancellation across
+    // bitwise-with-constant:
+    //   rotr(rotr(x, k1), k2)            -> rotr(x, (k1 + k2) % w)
+    //   rotr(rotr(x, k1) ^ C, k2)        -> rotr(x, (k1 + k2) % w) ^ rotr(C, k2)
+    uint64_t k2 = 0;
+    if ((expr.op == il::ExprOp::RotR || expr.op == il::ExprOp::RotL) &&
+        pred_.constant(expr.operands[1], k2)) {
+      const unsigned r2 = static_cast<unsigned>(k2 % bits);
+      if (r2 == 0) {
+        return expr.operands[0];
+      }
+      const auto effectiveRight = [bits](il::ExprOp op, unsigned r) -> unsigned {
+        return op == il::ExprOp::RotR ? (r % bits) : ((bits - (r % bits)) % bits);
+      };
+      const unsigned right2 = effectiveRight(expr.op, r2);
+      const auto emitRightRot = [&](il::ExprId val, unsigned rightAmt) -> il::ExprId {
+        rightAmt %= bits;
+        if (rightAmt == 0) {
+          return val;
+        }
+        return function_.binary(il::ExprOp::RotR, val, function_.constant(expr.type, rightAmt));
+      };
+
+      uint64_t k1 = 0;
+      if ((inner.op == il::ExprOp::RotR || inner.op == il::ExprOp::RotL) &&
+          pred_.constant(inner.operands[1], k1)) {
+        const unsigned totalRight =
+            (effectiveRight(inner.op, static_cast<unsigned>(k1 % bits)) + right2) % bits;
+        return emitRightRot(inner.operands[0], totalRight);
+      }
+
+      if ((inner.op == il::ExprOp::Xor || inner.op == il::ExprOp::Or ||
+           inner.op == il::ExprOp::And) &&
+          inner.operandCount == 2) {
+        uint64_t c = 0;
+        if (pred_.constant(inner.operands[1], c)) {
+          const il::Expr lhs = function_.expr(inner.operands[0]);
+          if ((lhs.op == il::ExprOp::RotR || lhs.op == il::ExprOp::RotL) &&
+              pred_.constant(lhs.operands[1], k1)) {
+            const unsigned totalRight =
+                (effectiveRight(lhs.op, static_cast<unsigned>(k1 % bits)) + right2) % bits;
+            const il::ExprId rotVal = emitRightRot(lhs.operands[0], totalRight);
+            const uint64_t rotC = zeroExtend(rotateRight(c, bits, right2), bits);
+            return function_.binary(inner.op, rotVal, function_.constant(expr.type, rotC));
+          }
+        }
+      }
+    }
+
+    // Nested logical shifts: combine constant shifts, and collapse split
+    // masked-bit shifts `sh(sh(x, s), s ^ k)` where `k` is a power of two and
+    // `s` is proven to take values in `{0, k}` (so `s + (s ^ k) == k` always).
+    if ((expr.op == il::ExprOp::ShrU || expr.op == il::ExprOp::Shl) &&
+        inner.op == expr.op && inner.operandCount == 2) {
+      const il::ExprId s1 = inner.operands[1];
+      const il::ExprId s2 = expr.operands[1];
+      uint64_t c1 = 0;
+      uint64_t c2 = 0;
+      if (pred_.constant(s1, c1) && pred_.constant(s2, c2)) {
+        if (c1 >= bits || c2 >= bits || c1 + c2 >= bits) {
+          return function_.constant(expr.type, 0);
+        }
+        return function_.binary(expr.op, inner.operands[0],
+                                function_.constant(expr.type, c1 + c2));
+      }
+      const auto matchSplitShift = [&](il::ExprId a, il::ExprId b) -> std::optional<uint64_t> {
+        const il::Expr bx = function_.expr(b);
+        uint64_t k = 0;
+        if (bx.op == il::ExprOp::Xor && bx.operandCount == 2 && bx.operands[0] == a &&
+            pred_.constant(bx.operands[1], k) && k > 0 && k < bits && std::has_single_bit(k)) {
+          const analysis::KnownBits kb = analysis::computeKnownBits(function_, a, 8);
+          if (kb.width == function_.expr(a).type.bits() && (kb.possibleOnes() & ~k) == 0) {
+            return k;
+          }
+        }
+        return std::nullopt;
+      };
+      if (const auto k = matchSplitShift(s1, s2)) {
+        return function_.binary(expr.op, inner.operands[0], function_.constant(expr.type, *k));
+      }
+      if (const auto k = matchSplitShift(s2, s1)) {
+        return function_.binary(expr.op, inner.operands[0], function_.constant(expr.type, *k));
+      }
     }
     return unchanged(expr);
   }
@@ -664,6 +836,27 @@ class Algebra {
               expr.type.bits() <= sourceType.bits() &&
               sourceType.bits() <= innerType.bits()) {
             return function_.cast(il::ExprOp::Trunc, expr.type, inner);
+          }
+        }
+        // Push narrowing trunc through low-bit-closed binary ops when at least
+        // one operand is a constant or extension (zero extra cost, exposes
+        // width-mismatched cancellation such as trunc32((x ^ C1) * C2) ==
+        // (trunc32(x) ^ trunc32(C1)) * trunc32(C2)).
+        if (sourceType.isScalarInteger() && expr.type.isScalarInteger() &&
+            expr.type.bits() < sourceType.bits() && srcExpr.operandCount == 2 &&
+            (srcExpr.op == il::ExprOp::Add || srcExpr.op == il::ExprOp::Sub ||
+             srcExpr.op == il::ExprOp::Mul || srcExpr.op == il::ExprOp::And ||
+             srcExpr.op == il::ExprOp::Or || srcExpr.op == il::ExprOp::Xor)) {
+          const auto isCheapToNarrow = [&](il::ExprId childId) {
+            const il::ExprOp op = function_.expr(childId).op;
+            return op == il::ExprOp::Const || op == il::ExprOp::ZExt || op == il::ExprOp::SExt;
+          };
+          if (isCheapToNarrow(srcExpr.operands[0]) || isCheapToNarrow(srcExpr.operands[1])) {
+            const il::ExprId lhs =
+                simplify(function_.cast(il::ExprOp::Trunc, expr.type, srcExpr.operands[0]));
+            const il::ExprId rhs =
+                simplify(function_.cast(il::ExprOp::Trunc, expr.type, srcExpr.operands[1]));
+            return simplify(function_.binary(srcExpr.op, lhs, rhs));
           }
         }
         break;

@@ -1,14 +1,19 @@
 // makeConstFoldMemoryPass: turns loads of never-changing memory into the
-// constants they always yield (see the header for the soundness question and
-// why the payoff is downstream rather than here).
+// constants they always yield, and substitutes provably unmodified caller-
+// initialized memory / register facts from inter-procedural CallSiteFacts.
 #include "xdec/passes/const_fold_memory.h"
 
 #include <array>
 #include <cstddef>
-#include <span>
+#include <string>
+#include <string_view>
+#include <unordered_map>
+#include <unordered_set>
 #include <utility>
 #include <vector>
 
+#include "xdec/analysis/call_abi.h"
+#include "xdec/analysis/callsite_facts.h"
 #include "xdec/il/ceval.h"
 #include "xdec/il/function.h"
 
@@ -18,51 +23,323 @@ namespace xdec::passes {
 
 namespace {
 
+/// Matches `entry(reg) + offset` (or `- offset`, or bare `entry(reg)`).
+[[nodiscard]] bool matchEntryRegOffset(const il::Function& fn, il::ExprId id, il::RegId& outReg,
+                                       int64_t& outOffset) noexcept {
+  if (!id.valid()) {
+    return false;
+  }
+  const il::Expr& e = fn.expr(id);
+  if (e.op == il::ExprOp::EntryReg) {
+    outReg = il::RegId{static_cast<uint32_t>(e.immediate)};
+    outOffset = 0;
+    return true;
+  }
+  if (e.op == il::ExprOp::Add && e.operandCount == 2) {
+    uint64_t c = 0;
+    int64_t inner = 0;
+    if (fn.asConstant(e.operands[1], c) && matchEntryRegOffset(fn, e.operands[0], outReg, inner)) {
+      outOffset = inner + static_cast<int64_t>(c);
+      return true;
+    }
+    if (fn.asConstant(e.operands[0], c) && matchEntryRegOffset(fn, e.operands[1], outReg, inner)) {
+      outOffset = inner + static_cast<int64_t>(c);
+      return true;
+    }
+  }
+  if (e.op == il::ExprOp::Sub && e.operandCount == 2) {
+    uint64_t c = 0;
+    int64_t inner = 0;
+    if (fn.asConstant(e.operands[1], c) && matchEntryRegOffset(fn, e.operands[0], outReg, inner)) {
+      outOffset = inner - static_cast<int64_t>(c);
+      return true;
+    }
+  }
+  return false;
+}
+
+/// Replaces `EntryReg` leaves matching `regMap` bottom-up inside `root`.
+[[nodiscard]] il::ExprId substituteEntryRegs(
+    il::Function& fn, il::ExprId root,
+    const std::unordered_map<uint32_t, il::ExprId>& regMap,
+    std::unordered_map<uint32_t, il::ExprId>& memo) {
+  if (!root.valid()) {
+    return {};
+  }
+  if (const auto it = memo.find(root.index()); it != memo.end()) {
+    return it->second;
+  }
+  const il::Expr e = fn.expr(root);
+  if (e.op == il::ExprOp::EntryReg) {
+    if (const auto it = regMap.find(static_cast<uint32_t>(e.immediate)); it != regMap.end()) {
+      memo[root.index()] = it->second;
+      return it->second;
+    }
+    memo[root.index()] = root;
+    return root;
+  }
+  if (e.operandCount == 0) {
+    memo[root.index()] = root;
+    return root;
+  }
+  il::ExprId ops[3]{};
+  bool changed = false;
+  for (unsigned i = 0; i < e.operandCount; ++i) {
+    ops[i] = substituteEntryRegs(fn, e.operands[i], regMap, memo);
+    changed |= ops[i] != e.operands[i];
+  }
+  if (!changed) {
+    memo[root.index()] = root;
+    return root;
+  }
+  il::ExprId rebuilt = root;
+  if (e.operandCount == 1) {
+    switch (e.op) {
+      case il::ExprOp::ZExt:
+      case il::ExprOp::SExt:
+      case il::ExprOp::Trunc:
+      case il::ExprOp::Bitcast:
+        rebuilt = fn.cast(e.op, e.type, ops[0]);
+        break;
+      case il::ExprOp::Extract:
+        rebuilt = fn.extract(e.type, ops[0], static_cast<unsigned>(e.immediate));
+        break;
+      default:
+        rebuilt = fn.unary(e.op, ops[0]);
+        break;
+    }
+  } else if (e.operandCount == 2) {
+    rebuilt = fn.binary(e.op, ops[0], ops[1]);
+  } else if (e.operandCount == 3 && e.op == il::ExprOp::Select) {
+    rebuilt = fn.select(ops[0], ops[1], ops[2]);
+  }
+  memo[root.index()] = rebuilt;
+  return rebuilt;
+}
+
 class ConstFoldMemory final : public pass::FunctionPass {
  public:
-  ConstFoldMemory()
-      : FunctionPass([] {
+  explicit ConstFoldMemory(std::string_view name)
+      : FunctionPass([name] {
           pass::PassInfo info;
-          info.name = "const-fold-memory";
+          info.name = std::string(name);
           info.level = il::Maturity::Ssa;
           info.produces = il::Maturity::Ssa;
           info.requirements = {"ssa-construct"};
-          // A folded load can be what makes the next load's address constant
-          // (a pointer in read-only memory pointing into read-only memory), so
-          // one sweep is not always enough. Each iteration strictly removes
-          // loads, so the loop cannot run away.
           info.fixpoint = true;
           return info;
         }()) {}
 
   Result<bool> run(pass::Context& context) override {
     const ByteReader* image = context.image();
-    if (image == nullptr) {
-      // Unlike resolve-indirect — whose whole contract is resolution, so a
-      // missing image there is a wiring error worth failing on — this pass
-      // only ever removes work. Nothing to read means nothing to fold, and no
-      // immutability facts means nothing may be assumed constant; either way
-      // the conservative answer is the right one.
+    const analysis::CallSiteFacts* callSite = context.callSiteFacts();
+    if (image == nullptr && (callSite == nullptr || callSite->empty())) {
       return false;
     }
 
     il::Function& function = context.function();
     const MemoryFacts& facts = context.memoryFacts();
-    ValueSubst subst;
-    std::vector<std::pair<il::BlockId, il::OpId>> folded;
-    for (const il::BlockId blockId : function.blockHandles()) {
-      for (const il::OpId opId : function.block(blockId).ops) {
-        uint64_t value = 0;
-        if (!foldable(function, *image, facts, opId, value)) {
+    bool anyChanged = false;
+
+    // 1. Substitute constant scalar argument registers from CallSiteFacts.
+    if (callSite != nullptr && !callSite->regFacts().empty()) {
+      std::unordered_map<uint32_t, il::ExprId> regMap;
+      for (const analysis::ArgRegFact& rf : callSite->regFacts()) {
+        const il::RegId r = function.registers().find(rf.argRegName);
+        if (!r.valid()) {
           continue;
         }
-        const il::Op& op = function.op(opId);
-        subst.set(op.result, function.constant(op.type, value));
-        folded.emplace_back(blockId, opId);
+        if (const il::ExprId cloned = callSite->cloneInto(rf.expr, function); cloned.valid()) {
+          regMap[r.index()] = cloned;
+        }
+      }
+      if (!regMap.empty()) {
+        std::unordered_map<uint32_t, il::ExprId> memo;
+        for (const il::BlockId blockId : function.blockHandles()) {
+          for (const il::OpId opId : function.block(blockId).ops) {
+            const auto operands = function.operands(function.op(opId));
+            if (operands.empty()) {
+              continue;
+            }
+            std::vector<il::ExprId> rewritten(operands.begin(), operands.end());
+            bool touched = false;
+            for (il::ExprId& operand : rewritten) {
+              const il::ExprId next = substituteEntryRegs(function, operand, regMap, memo);
+              touched |= next != operand;
+              operand = next;
+            }
+            if (touched) {
+              function.setOperands(opId, rewritten);
+              anyChanged = true;
+            }
+          }
+        }
       }
     }
-    if (folded.empty()) {
+
+    // 2. Fold loads from immutable image memory and unmodified CallSiteFacts
+    //    argument-buffer fields.
+    ValueSubst subst;
+    std::vector<std::pair<il::BlockId, il::OpId>> folded;
+
+    // Precompute clobber state per ArgMemFact when CallSiteFacts provides
+    // memory facts.
+    const il::RegId spReg =
+        context.abi() != nullptr ? context.abi()->stackPointer
+                                 : analysis::AbiSpec::defaultFor(function).stackPointer;
+    analysis::CallNameSources nameSources;
+    nameSources.image = image;
+    nameSources.memory = &facts;
+    nameSources.symbolAt = [&context](uint64_t va) { return context.nameAt(va).name; };
+
+    const auto opMayClobberMemFact = [&](const il::Op& op, il::RegId argReg, int64_t factOff,
+                                         int64_t factBytes) -> bool {
+      if (op.code == il::OpCode::Intrinsic) {
+        return true;
+      }
+      if (op.code == il::OpCode::Call) {
+        const auto ops = function.operands(op);
+        if (!ops.empty()) {
+          if (const auto name = analysis::callTargetName(function, ops[0], nameSources)) {
+            if (analysis::isRegisterPreservingHelper(*name)) {
+              return false;
+            }
+          }
+        }
+        return true;
+      }
+      if (op.code == il::OpCode::Store) {
+        const auto ops = function.operands(op);
+        if (ops.size() < 2) {
+          return true;
+        }
+        il::RegId baseReg;
+        int64_t storeOff = 0;
+        if (matchEntryRegOffset(function, ops[0], baseReg, storeOff)) {
+          // Callee's own local stack frame (`entry(sp) - delta`) cannot alias
+          // a caller-allocated struct passed via an argument pointer.
+          if (spReg.valid() && baseReg == spReg && storeOff < 0) {
+            return false;
+          }
+          if (baseReg == argReg) {
+            const il::Type valTy = function.expr(ops[1]).type;
+            const int64_t storeBytes =
+                (valTy.isScalarInteger() && valTy.bits() > 0 && valTy.bits() % 8 == 0)
+                    ? static_cast<int64_t>(valTy.bits() / 8)
+                    : 16;
+            const bool overlaps =
+                storeOff < factOff + factBytes && factOff < storeOff + storeBytes;
+            return overlaps;
+          }
+        }
+        return true;
+      }
       return false;
+    };
+
+    // Map (argReg.index(), factIndex) -> set of block indices where fact may
+    // already be clobbered on block entry.
+    std::vector<std::unordered_set<uint32_t>> factClobberedOnEntry;
+    std::vector<il::RegId> factArgRegs;
+    if (callSite != nullptr && !callSite->memFacts().empty()) {
+      const auto memFacts = callSite->memFacts();
+      factClobberedOnEntry.resize(memFacts.size());
+      factArgRegs.resize(memFacts.size());
+      for (std::size_t fi = 0; fi < memFacts.size(); ++fi) {
+        const analysis::ArgMemFact& mf = memFacts[fi];
+        const il::RegId argReg = function.registers().find(mf.argRegName);
+        factArgRegs[fi] = argReg;
+        if (!argReg.valid()) {
+          continue;
+        }
+        const int64_t factBytes = static_cast<int64_t>(mf.widthBits / 8);
+        std::unordered_set<uint32_t> blockGenClobber;
+        for (const il::BlockId bid : function.blockHandles()) {
+          for (const il::OpId oid : function.block(bid).ops) {
+            if (opMayClobberMemFact(function.op(oid), argReg, mf.offset, factBytes)) {
+              blockGenClobber.insert(bid.index());
+              break;
+            }
+          }
+        }
+        auto& inClob = factClobberedOnEntry[fi];
+        bool changed = true;
+        while (changed) {
+          changed = false;
+          for (const il::BlockId bid : function.blockHandles()) {
+            const bool outClob =
+                inClob.contains(bid.index()) || blockGenClobber.contains(bid.index());
+            if (!outClob) {
+              continue;
+            }
+            for (const il::BlockId succ : function.block(bid).successors) {
+              if (inClob.insert(succ.index()).second) {
+                changed = true;
+              }
+            }
+          }
+        }
+      }
+    }
+
+    for (const il::BlockId blockId : function.blockHandles()) {
+      std::vector<bool> factClobbered;
+      if (callSite != nullptr && !callSite->memFacts().empty()) {
+        factClobbered.resize(callSite->memFacts().size(), false);
+        for (std::size_t fi = 0; fi < factClobbered.size(); ++fi) {
+          factClobbered[fi] = factClobberedOnEntry[fi].contains(blockId.index());
+        }
+      }
+
+      for (const il::OpId opId : function.block(blockId).ops) {
+        const il::Op& op = function.op(opId);
+        uint64_t value = 0;
+        if (image != nullptr && foldableImageLoad(function, *image, facts, opId, value)) {
+          subst.set(op.result, function.constant(op.type, value));
+          folded.emplace_back(blockId, opId);
+          continue;
+        }
+
+        if (callSite != nullptr && !callSite->memFacts().empty()) {
+          if (op.code == il::OpCode::Load && op.result.valid() && op.type.isScalarInteger() &&
+              op.type.bits() > 0 && op.type.bits() <= 64 && op.type.bits() % 8 == 0) {
+            const auto ops = function.operands(op);
+            il::RegId baseReg;
+            int64_t loadOff = 0;
+            if (!ops.empty() && matchEntryRegOffset(function, ops[0], baseReg, loadOff)) {
+              const auto memFacts = callSite->memFacts();
+              for (std::size_t fi = 0; fi < memFacts.size(); ++fi) {
+                if (factClobbered[fi] || factArgRegs[fi] != baseReg) {
+                  continue;
+                }
+                const analysis::ArgMemFact& mf = memFacts[fi];
+                if (mf.offset == loadOff && mf.widthBits == op.type.bits()) {
+                  if (const il::ExprId cloned = callSite->cloneInto(mf.expr, function);
+                      cloned.valid()) {
+                    subst.set(op.result, cloned);
+                    folded.emplace_back(blockId, opId);
+                  }
+                  break;
+                }
+              }
+            }
+          }
+
+          // Advance per-fact clobber flags for subsequent ops in this block.
+          const auto memFacts = callSite->memFacts();
+          for (std::size_t fi = 0; fi < memFacts.size(); ++fi) {
+            if (!factClobbered[fi] && factArgRegs[fi].valid() &&
+                opMayClobberMemFact(op, factArgRegs[fi], memFacts[fi].offset,
+                                    static_cast<int64_t>(memFacts[fi].widthBits / 8))) {
+              factClobbered[fi] = true;
+            }
+          }
+        }
+      }
+    }
+
+    if (folded.empty()) {
+      return anyChanged;
     }
 
     for (const il::BlockId blockId : function.blockHandles()) {
@@ -83,10 +360,6 @@ class ConstFoldMemory final : public pass::FunctionPass {
         }
       }
     }
-    // Every use was just rewritten to the constant, so the loads are dead and
-    // removable here rather than left for the global DCE: a load left behind
-    // would be read back as an unknown by the next pass that looks at it,
-    // which is exactly the opacity this pass exists to remove.
     for (const auto& [blockId, opId] : folded) {
       function.removeOp(blockId, opId);
     }
@@ -94,17 +367,15 @@ class ConstFoldMemory final : public pass::FunctionPass {
   }
 
  private:
-  /// Whether `opId` is a load this pass may replace, and if so what it yields.
-  [[nodiscard]] static bool foldable(const il::Function& function, const ByteReader& image,
-                                     const MemoryFacts& facts, il::OpId opId, uint64_t& out) {
+  [[nodiscard]] static bool foldableImageLoad(const il::Function& function, const ByteReader& image,
+                                              const MemoryFacts& facts, il::OpId opId,
+                                              uint64_t& out) {
     const il::Op& op = function.op(opId);
     if (op.code != il::OpCode::Load || !op.result.valid()) {
       return false;
     }
-    // Whole bytes, and narrow enough for a Const to hold exactly: the 128-bit
-    // vector loads have no constant form to fold into, and a hypothetical
-    // odd-width load has no unambiguous byte range to read.
-    if (!op.type.isScalarInteger() || op.type.bits() % 8 != 0) {
+    if (!op.type.isScalarInteger() || op.type.bits() == 0 || op.type.bits() > 64 ||
+        op.type.bits() % 8 != 0) {
       return false;
     }
     const auto operands = function.operands(op);
@@ -121,14 +392,11 @@ class ConstFoldMemory final : public pass::FunctionPass {
     }
     std::array<std::byte, 8> bytes{};
     if (!image(address.lo, std::span<std::byte>(bytes).subspan(0, width))) {
-      return false;  // immutable but unreadable: report nothing, invent nothing
+      return false;
     }
-    // Little-endian assembly, as in resolve-indirect and ImageEval. Threading
-    // the image's endianness to all three is one change, not three, and no
-    // big-endian target exists to need it yet.
     uint64_t value = 0;
     for (unsigned index = 0; index < width; ++index) {
-      value |= static_cast<uint64_t>(bytes[index]) << (index * 8);
+      value |= static_cast<uint64_t>(std::to_integer<uint8_t>(bytes[index])) << (index * 8);
     }
     out = value;
     return true;
@@ -137,8 +405,8 @@ class ConstFoldMemory final : public pass::FunctionPass {
 
 }  // namespace
 
-std::unique_ptr<pass::Pass> makeConstFoldMemoryPass() {
-  return std::make_unique<ConstFoldMemory>();
+std::unique_ptr<pass::Pass> makeConstFoldMemoryPass(std::string_view name) {
+  return std::make_unique<ConstFoldMemory>(name);
 }
 
 }  // namespace xdec::passes

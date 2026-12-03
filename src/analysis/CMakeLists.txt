@@ -6,6 +6,7 @@ xdec_add_library(xdec_analysis
     atomic_exclusive.cpp
     call_abi.cpp
     call_target.cpp
+    callsite_facts.cpp
     dispatch_region.cpp
     dispatch_values.cpp
     dispatcher_shape.cpp
@@ -21,6 +22,7 @@ xdec_add_library(xdec_analysis
     import_callee.cpp
     indexed_transform_loop.cpp
     jump_table.cpp
+    known_bits.cpp
     live_register_frame.cpp
     load_inline.cpp
     loops.cpp

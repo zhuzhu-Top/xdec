@@ -61,6 +61,7 @@ void configure(pass::Manager& manager, const ByteReader& reader,
   manager.setSyscallTable(options.syscalls);
   manager.setNames(options.names);
   manager.setEntryRegFacts(options.entryRegs);
+  manager.setCallSiteFacts(options.callSiteFacts);
   manager.setPathExploreOptions(&options.pathExplore);
   // Inert below Resolved, which is as far as every round but the last goes, so
   // it belongs here with the rest rather than only on the finishing Manager.
@@ -190,6 +191,7 @@ struct Probe {
     // remaining rounds exist to resolve.
     context.setMemoryFacts(options.memory);
     context.setEntryRegFacts(options.entryRegs);
+    context.setCallSiteFacts(options.callSiteFacts);
     context.setPathExploreOptions(&options.pathExplore);
     context.setDiscoverySink([this, &options](const pass::Discovery& found) {
       std::vector<uint64_t> filteredTargets = found.targets;

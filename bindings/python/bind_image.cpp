@@ -13,6 +13,7 @@
 #include <vector>
 
 #include "xdec/analysis/abi.h"
+#include "xdec/analysis/callsite_facts.h"
 #include "xdec/api.h"
 #include "xdec/binary/image.h"
 #include "xdec/binary/macho_metadata.h"
@@ -125,9 +126,10 @@ std::shared_ptr<PyFunctionBox> PyImage::lift(uint64_t entryVa,
   return box;
 }
 
-PyDecompileResult PyImage::decompile(uint64_t entryVa, bool structuredExprs,
-                                     bool allowUnresolved, unsigned maxRounds,
-                                     uint64_t maxSpan, bool captureAst) {
+PyDecompileResult PyImage::decompile(
+    uint64_t entryVa, bool structuredExprs, bool allowUnresolved, unsigned maxRounds,
+    uint64_t maxSpan, bool captureAst,
+    const std::shared_ptr<xdec::analysis::CallSiteFacts>& callsiteFacts) {
   if (!engine_) {
     engine_ = loadDefaultEngine();
   }
@@ -167,6 +169,9 @@ PyDecompileResult PyImage::decompile(uint64_t entryVa, bool structuredExprs,
     opts.driver.fence = {entryVa, entryVa + maxSpan, /*enforce=*/true};
   }
   opts.driver.memory = facts;
+  if (callsiteFacts && !callsiteFacts->empty()) {
+    opts.driver.callSiteFacts = callsiteFacts.get();
+  }
   opts.driver.names = [&img, machoMeta](uint64_t va) {
     xdec::pass::SymbolName out;
     if (const auto* sym = img.symbolAt(va)) {
@@ -242,7 +247,8 @@ void bindImage(py::module_& m) {
            py::arg("extra_entries") = std::vector<uint64_t>{})
       .def("decompile", &PyImage::decompile, py::arg("entry"),
            py::arg("structured_exprs") = true, py::arg("allow_unresolved") = true,
-           py::arg("max_rounds") = 8, py::arg("max_span") = 0, py::arg("capture_ast") = true);
+           py::arg("max_rounds") = 8, py::arg("max_span") = 0, py::arg("capture_ast") = true,
+           py::arg("callsite_facts") = std::shared_ptr<xdec::analysis::CallSiteFacts>{});
 
   m.def(
       "decompile_from_il",
