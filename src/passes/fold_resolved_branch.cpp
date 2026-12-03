@@ -52,13 +52,15 @@ constexpr uint64_t kNoTarget = ~uint64_t{0};
 }
 
 /// Finds a single 1-bit boolean expression governing `id` (either an `i1`
-/// expression or an MSB shift `shr.u(x, w-1)`), returning false when `id`
-/// depends on zero or >= 2 independent non-constant leaves.
+/// expression or an MSB shift `shr.u(x, w-1)`), optionally allowing one
+/// additional small finite-set value leaf (`auxLeaf`, e.g. a loop-carried
+/// state Phi whose un-propagated arms evaluate to a small ValueSet).
 struct BoolLeafFinder {
   const il::Function& fn;
   analysis::ImageEval& eval;
   il::ExprId found;
   bool isMsbShift = false;
+  il::ExprId auxLeaf;
   bool failed = false;
 
   [[nodiscard]] bool isConst(il::ExprId id) const {
@@ -75,6 +77,14 @@ struct BoolLeafFinder {
       found = b;
       isMsbShift = msbShift;
     } else if (found != b || isMsbShift != msbShift) {
+      failed = true;
+    }
+  }
+
+  void recordAux(il::ExprId leaf) {
+    if (!auxLeaf.valid()) {
+      auxLeaf = leaf;
+    } else if (auxLeaf != leaf) {
       failed = true;
     }
   }
@@ -118,6 +128,15 @@ struct BoolLeafFinder {
           walk(e.operands[i], depth + 1);
         }
         return;
+      case il::ExprOp::Value: {
+        const analysis::ValueSet vs = eval.eval(id);
+        if (!vs.isTop() && vs.values().size() >= 2 && vs.values().size() <= 8) {
+          recordAux(id);
+          return;
+        }
+        failed = true;
+        return;
+      }
       default:
         failed = true;
         return;
@@ -125,11 +144,11 @@ struct BoolLeafFinder {
   }
 };
 
-/// Evaluates `id` concretely assuming `boolLeaf` evaluates to `boolVal` (0 or 1).
-[[nodiscard]] std::optional<uint64_t> evalWithSingleBool(const il::Function& fn,
-                                                         analysis::ImageEval& eval,
-                                                         il::ExprId id, il::ExprId boolLeaf,
-                                                         uint64_t boolVal, unsigned depth = 0) {
+/// Evaluates `id` concretely assuming `boolLeaf` evaluates to `boolVal` (0 or 1)
+/// and optional `auxLeaf` evaluates to `auxVal`.
+[[nodiscard]] std::optional<uint64_t> evalWithSingleBool(
+    const il::Function& fn, analysis::ImageEval& eval, il::ExprId id, il::ExprId boolLeaf,
+    uint64_t boolVal, il::ExprId auxLeaf = {}, uint64_t auxVal = 0, unsigned depth = 0) {
   if (depth > 20 || !id.valid()) {
     return std::nullopt;
   }
@@ -137,6 +156,9 @@ struct BoolLeafFinder {
   const unsigned bits = e.type.bits();
   if (id == boolLeaf) {
     return boolVal & 1ULL;
+  }
+  if (auxLeaf.valid() && id == auxLeaf) {
+    return maskWidth(auxVal, bits);
   }
   uint64_t c = 0;
   if (fn.asConstant(id, c)) {
@@ -149,7 +171,8 @@ struct BoolLeafFinder {
     }
   }
   if (e.operandCount == 1) {
-    const auto a = evalWithSingleBool(fn, eval, e.operands[0], boolLeaf, boolVal, depth + 1);
+    const auto a =
+        evalWithSingleBool(fn, eval, e.operands[0], boolLeaf, boolVal, auxLeaf, auxVal, depth + 1);
     if (!a.has_value()) {
       return std::nullopt;
     }
@@ -169,8 +192,10 @@ struct BoolLeafFinder {
     }
   }
   if (e.operandCount == 2) {
-    const auto a = evalWithSingleBool(fn, eval, e.operands[0], boolLeaf, boolVal, depth + 1);
-    const auto b = evalWithSingleBool(fn, eval, e.operands[1], boolLeaf, boolVal, depth + 1);
+    const auto a =
+        evalWithSingleBool(fn, eval, e.operands[0], boolLeaf, boolVal, auxLeaf, auxVal, depth + 1);
+    const auto b =
+        evalWithSingleBool(fn, eval, e.operands[1], boolLeaf, boolVal, auxLeaf, auxVal, depth + 1);
     if (!a.has_value() || !b.has_value()) {
       return std::nullopt;
     }
@@ -186,12 +211,13 @@ struct BoolLeafFinder {
     }
   }
   if (e.op == il::ExprOp::Select && e.operandCount == 3) {
-    const auto cond = evalWithSingleBool(fn, eval, e.operands[0], boolLeaf, boolVal, depth + 1);
+    const auto cond =
+        evalWithSingleBool(fn, eval, e.operands[0], boolLeaf, boolVal, auxLeaf, auxVal, depth + 1);
     if (!cond.has_value()) {
       return std::nullopt;
     }
     return evalWithSingleBool(fn, eval, (*cond & 1ULL) ? e.operands[1] : e.operands[2], boolLeaf,
-                              boolVal, depth + 1);
+                              boolVal, auxLeaf, auxVal, depth + 1);
   }
   return std::nullopt;
 }
@@ -220,15 +246,9 @@ struct TwoWayCond {
     return std::nullopt;
   }
 
-  BoolLeafFinder finder{function, eval, {}, false, false};
+  BoolLeafFinder finder{function, eval, {}, false, {}, false};
   finder.walk(table->index);
   if (finder.failed || !finder.found.valid()) {
-    return std::nullopt;
-  }
-
-  const auto idxT = evalWithSingleBool(function, eval, table->index, finder.found, 1);
-  const auto idxF = evalWithSingleBool(function, eval, table->index, finder.found, 0);
-  if (!idxT.has_value() || !idxF.has_value()) {
     return std::nullopt;
   }
 
@@ -248,8 +268,55 @@ struct TwoWayCond {
     return b;
   };
 
-  il::BlockId bT = resolveBlock(*idxT);
-  il::BlockId bF = resolveBlock(*idxF);
+  il::BlockId bT;
+  il::BlockId bF;
+  if (!finder.auxLeaf.valid()) {
+    const auto idxT = evalWithSingleBool(function, eval, table->index, finder.found, 1);
+    const auto idxF = evalWithSingleBool(function, eval, table->index, finder.found, 0);
+    if (!idxT.has_value() || !idxF.has_value()) {
+      return std::nullopt;
+    }
+    bT = resolveBlock(*idxT);
+    bF = resolveBlock(*idxF);
+  } else {
+    // One auxiliary finite-set leaf (e.g. a loop-carried state Phi whose
+    // un-propagated arms evaluate to a small set): check every candidate value
+    // `v` of `auxLeaf` whose true/false targets land in `resolvedTargets`, and
+    // accept iff every consistent `v` uniquely agrees on `(bT, bF)`.
+    const analysis::ValueSet auxVs = eval.eval(finder.auxLeaf);
+    if (auxVs.isTop() || auxVs.values().empty()) {
+      return std::nullopt;
+    }
+    const auto inResolved = [&](il::BlockId b) {
+      return b.valid() && (b == resolvedTargets[0] || b == resolvedTargets[1]);
+    };
+    bool matchedAny = false;
+    for (const uint64_t av : auxVs.values()) {
+      const auto idxT =
+          evalWithSingleBool(function, eval, table->index, finder.found, 1, finder.auxLeaf, av);
+      const auto idxF =
+          evalWithSingleBool(function, eval, table->index, finder.found, 0, finder.auxLeaf, av);
+      if (!idxT.has_value() || !idxF.has_value()) {
+        return std::nullopt;
+      }
+      const il::BlockId curT = resolveBlock(*idxT);
+      const il::BlockId curF = resolveBlock(*idxF);
+      if (!inResolved(curT) || !inResolved(curF) || curT == curF) {
+        // Dead aux combination whose entry falls outside the resolved pair.
+        continue;
+      }
+      if (!matchedAny) {
+        bT = curT;
+        bF = curF;
+        matchedAny = true;
+      } else if (bT != curT || bF != curF) {
+        return std::nullopt;  // Ambiguous mapping across aux values.
+      }
+    }
+    if (!matchedAny) {
+      return std::nullopt;
+    }
+  }
   if (!bT.valid() || !bF.valid() || bT == bF) {
     return std::nullopt;
   }
@@ -598,6 +665,34 @@ class FoldResolvedBranch final : public pass::FunctionPass {
 
       const auto targets = function.targets(terminator);
       if (targets.size() == 1) {
+        // Do not collapse a carried 1-target IndirectBranch into an
+        // unconditional Branch if newly discovered predecessors have widened
+        // its jump-table index to >1 values (e.g. a join block initially
+        // reached only on an error path later gained a success predecessor).
+        bool indexWidened = false;
+        if (image != nullptr && !function.operands(terminator).empty()) {
+          if (!eval.has_value()) {
+            eval.emplace(function, *image, context.entryRegFacts());
+          }
+          const auto singleVal = [&eval](il::ExprId id) -> std::optional<uint64_t> {
+            const analysis::ValueSet vs = eval->eval(id);
+            return (!vs.isTop() && vs.values().size() == 1)
+                       ? std::optional<uint64_t>{vs.values()[0]}
+                       : std::nullopt;
+          };
+          if (const auto tbl =
+                  analysis::matchJumpTable(function, function.operands(terminator)[0], singleVal);
+              tbl.has_value() && tbl->index.valid()) {
+            const analysis::ValueSet idxVs = eval->eval(tbl->index);
+            if ((!idxVs.isTop() && idxVs.values().size() > 1) ||
+                (idxVs.isTop() && !context.sealUnresolvedBranches())) {
+              indexWidened = true;
+            }
+          }
+        }
+        if (indexWidened) {
+          continue;
+        }
         const il::BlockId target = targets[0];
         discardedTargets.push_back(function.operands(terminator)[0]);
         terminator.code = il::OpCode::Branch;

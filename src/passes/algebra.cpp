@@ -703,6 +703,39 @@ class Algebra {
                                          function_.constant(expr.type, m1 | m2)));
       }
     }
+    // Pull ZExt(i1) out of bitwise OR: `zext(a_i1) | zext(b_i1) -> zext(a_i1 | b_i1)`.
+    if (function_.expr(x).op == il::ExprOp::ZExt && function_.expr(y).op == il::ExprOp::ZExt) {
+      const il::ExprId ax = function_.expr(x).operands[0];
+      const il::ExprId ay = function_.expr(y).operands[0];
+      if (function_.expr(ax).type.isBoolean() && function_.expr(ay).type.isBoolean()) {
+        return simplify(function_.cast(il::ExprOp::ZExt, expr.type,
+                                       simplify(function_.binary(il::ExprOp::Or, ax, ay))));
+      }
+    }
+    // Wrap-aware nonzero test: `(maxU - C) <u x  ||  C <u (x + C)`  <=>  `x != 0`.
+    if (expr.type.isBoolean()) {
+      for (const int arm : {0, 1}) {
+        const il::Expr e1 = function_.expr(expr.operands[arm]);
+        const il::Expr e2 = function_.expr(expr.operands[arm ^ 1]);
+        uint64_t d = 0;
+        uint64_t c = 0;
+        if (e1.op == il::ExprOp::CmpLtU && e2.op == il::ExprOp::CmpLtU &&
+            pred_.constant(e1.operands[0], d) && pred_.constant(e2.operands[0], c)) {
+          const il::ExprId v = e1.operands[1];
+          const il::Type vTy = function_.expr(v).type;
+          const il::Expr addE = function_.expr(e2.operands[1]);
+          uint64_t c2 = 0;
+          if (vTy.isScalarInteger() && vTy.bits() > 0 && vTy.bits() <= 64 &&
+              addE.op == il::ExprOp::Add && addE.operands[0] == v &&
+              pred_.constant(addE.operands[1], c2) && c2 == c) {
+            const uint64_t maxU = vTy.bits() >= 64 ? ~uint64_t{0} : lowMask(vTy.bits());
+            if ((d + c) == maxU) {
+              return simplify(function_.binary(il::ExprOp::CmpNe, v, function_.constant(vTy, 0)));
+            }
+          }
+        }
+      }
+    }
     // Disjoint scaled-boolean OR: `zext(b) | (zext(b) << k)` -> `select(b, (1<<k)|1, 0)`
     // (ARM64 compiles `b * 3` as `b | (b << 1)` and `b * 9` as `b | (b << 3)`).
     if (expr.type.isScalarInteger() && expr.type.bits() <= 64) {
@@ -772,6 +805,23 @@ class Algebra {
     }
     if (pred_.isAllOnes(y)) {
       return function_.unary(il::ExprOp::Not, x);
+    }
+    // `zext(b_i1) ^ 1 -> zext(!b_i1)` and `zext(a_i1) ^ zext(b_i1) -> zext(a_i1 ^ b_i1)`.
+    if (function_.expr(x).op == il::ExprOp::ZExt) {
+      const il::ExprId ax = function_.expr(x).operands[0];
+      if (function_.expr(ax).type.isBoolean()) {
+        if (pred_.isConst(y, 1)) {
+          return simplify(function_.cast(il::ExprOp::ZExt, expr.type,
+                                         simplify(function_.unary(il::ExprOp::Not, ax))));
+        }
+        if (function_.expr(y).op == il::ExprOp::ZExt) {
+          const il::ExprId ay = function_.expr(y).operands[0];
+          if (function_.expr(ay).type.isBoolean()) {
+            return simplify(function_.cast(il::ExprOp::ZExt, expr.type,
+                                           simplify(function_.binary(il::ExprOp::Xor, ax, ay))));
+          }
+        }
+      }
     }
     uint64_t k2 = 0;
     if (pred_.constant(y, k2) && function_.expr(x).op == il::ExprOp::Xor) {
@@ -1027,6 +1077,29 @@ class Algebra {
           function_.expr(fVal).operands[0] == cond) {
         return simplify(function_.select(cond, tVal, function_.constant(expr.type, 0)));
       }
+      // `select(c, 1, zext(d_i1)) -> zext(c | d_i1)` and `select(c, zext(d_i1), 0) -> zext(c & d_i1)`.
+      if (pred_.isConst(tVal, 1) && function_.expr(fVal).op == il::ExprOp::ZExt &&
+          function_.expr(function_.expr(fVal).operands[0]).type.isBoolean()) {
+        const il::ExprId d = function_.expr(fVal).operands[0];
+        return simplify(function_.cast(il::ExprOp::ZExt, expr.type,
+                                       simplify(function_.binary(il::ExprOp::Or, cond, d))));
+      }
+      if (pred_.isZero(fVal) && function_.expr(tVal).op == il::ExprOp::ZExt &&
+          function_.expr(function_.expr(tVal).operands[0]).type.isBoolean()) {
+        const il::ExprId d = function_.expr(tVal).operands[0];
+        return simplify(function_.cast(il::ExprOp::ZExt, expr.type,
+                                       simplify(function_.binary(il::ExprOp::And, cond, d))));
+      }
+      // Pull ZExt(i1) out of Select: `select(c, zext(a_i1), zext(b_i1)) -> zext(select(c, a_i1, b_i1))`.
+      if (function_.expr(tVal).op == il::ExprOp::ZExt &&
+          function_.expr(fVal).op == il::ExprOp::ZExt) {
+        const il::ExprId ta = function_.expr(tVal).operands[0];
+        const il::ExprId fa = function_.expr(fVal).operands[0];
+        if (function_.expr(ta).type.isBoolean() && function_.expr(fa).type.isBoolean()) {
+          return simplify(function_.cast(il::ExprOp::ZExt, expr.type,
+                                         simplify(function_.select(cond, ta, fa))));
+        }
+      }
     }
     if (expr.type.isScalarInteger() && expr.type.bits() == 1 &&
         function_.expr(cond).type == expr.type) {
@@ -1097,6 +1170,31 @@ class Algebra {
   /// changes which way an ordered one points — so the one rule here is written
   /// to look at both sides itself.
   [[nodiscard]] il::ExprId rewriteCompare(const il::Expr& expr, il::ExprId id) {
+    // Boolean ZExt comparison collapse:
+    //   zext(b_i1) != 0  ->  b_i1       zext(b_i1) == 1  ->  b_i1
+    //   zext(b_i1) == 0  ->  !b_i1      zext(b_i1) != 1  ->  !b_i1
+    if ((expr.op == il::ExprOp::CmpEq || expr.op == il::ExprOp::CmpNe) &&
+        expr.operandCount == 2) {
+      for (const int arm : {0, 1}) {
+        const il::Expr lhs = function_.expr(expr.operands[arm]);
+        uint64_t k = 0;
+        if (lhs.op == il::ExprOp::ZExt && lhs.operandCount == 1 &&
+            function_.expr(lhs.operands[0]).type.isBoolean() &&
+            pred_.constant(expr.operands[arm ^ 1], k)) {
+          if (k == 0) {
+            return expr.op == il::ExprOp::CmpNe
+                       ? lhs.operands[0]
+                       : simplify(function_.unary(il::ExprOp::Not, lhs.operands[0]));
+          }
+          if (k == 1) {
+            return expr.op == il::ExprOp::CmpEq
+                       ? lhs.operands[0]
+                       : simplify(function_.unary(il::ExprOp::Not, lhs.operands[0]));
+          }
+          return function_.constant(expr.type, expr.op == il::ExprOp::CmpNe ? 1 : 0);
+        }
+      }
+    }
     if (const il::ExprId narrowed = matchShiftedCompare(function_, expr);
         narrowed.valid()) {
       return narrowed;

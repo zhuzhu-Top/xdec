@@ -1086,6 +1086,22 @@ TEST_CASE("P1-1 algebraic identities: bit-split sub, rotate-pair, split masked-b
         ExprOp::Or, zne, f.function.binary(ExprOp::Shl, zne, f.function.constant(u32, 3)));
     CHECK(xdec::passes::simplifyAlgebra(f.function, orShift) ==
           f.function.select(ne, f.function.constant(u32, 9), f.function.constant(u32, 0)));
+
+    // ZExt(i1) boolean pullout + wrap-nonzero identity:
+    //   (0x91380b99 <u x) | (0x6ec7f466 <u (x + 0x6ec7f466)) -> x != 0
+    const ExprId c1 = f.function.binary(ExprOp::CmpLtU, f.function.constant(u32, 0x91380b99u), x32);
+    const ExprId c2 = f.function.binary(
+        ExprOp::CmpLtU, f.function.constant(u32, 0x6ec7f466u),
+        f.function.binary(ExprOp::Add, x32, f.function.constant(u32, 0x6ec7f466u)));
+    const ExprId wrapOr = f.function.binary(
+        ExprOp::Or, f.function.cast(ExprOp::ZExt, u32, c1),
+        f.function.cast(ExprOp::ZExt, u32, c2));
+    CHECK(xdec::passes::simplifyAlgebra(f.function, wrapOr) == zne);
+    CHECK(xdec::passes::simplifyAlgebra(
+              f.function, f.function.binary(ExprOp::Xor, zne, f.function.constant(u32, 1))) ==
+          f.function.cast(ExprOp::ZExt, u32, eq));
+    CHECK(xdec::passes::simplifyAlgebra(
+              f.function, f.function.binary(ExprOp::CmpNe, zne, f.function.constant(u32, 0))) == ne);
   }
 }
 

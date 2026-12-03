@@ -99,16 +99,59 @@ class ResolveIndirect final : public pass::FunctionPass {
         continue;
       }
       if (!function.targets(terminator).empty()) {
-        // Already resolved on an earlier driver round; if the target still
-        // depends on a keyed opaque base (lost when the driver re-lifted fresh
-        // IL), re-materialise the unique proven key so downstream const-fold,
-        // import naming, and 2-way branch folding fire on the final round too.
+        // Already resolved on an earlier driver round; two things may still
+        // happen as new predecessors arrive on later settles:
+        //   1. A join block initially reached by one path (yielding 1 target)
+        //      gained another predecessor whose Phi arm exposes additional
+        //      table/value-set targets -> widen & report any unlifted targets.
+        //   2. A keyed opaque base lost across a fresh re-lift needs to be
+        //      re-materialized for downstream const-fold & 2-way folding.
         const auto ops = function.operands(terminator);
-        if (!ops.empty() &&
-            !analysis::matchJumpTable(function, ops[0], singleValue(eval)).has_value() &&
-            eval.eval(ops[0]).isTop()) {
-          const auto skipNone = [](uint64_t) { return false; };
-          (void)keyedBaseCandidates(context, *image, eval, dominators, blockId, ops[0], skipNone);
+        if (!ops.empty()) {
+          const auto existing = function.targets(terminator);
+          if (!context.sealUnresolvedBranches() && existing.size() == 1) {
+            const auto tbl = analysis::matchJumpTable(function, ops[0], singleValue(eval));
+            if (tbl.has_value() && tbl->index.valid()) {
+              const analysis::ValueSet idxVs = eval.eval(tbl->index);
+              if (!idxVs.isTop() && idxVs.values().size() > existing.size()) {
+                std::vector<uint64_t> fresh =
+                    tableCandidates(context, *image, eval, dominators, blockId, ops[0]);
+                std::set<uint64_t> mergedVas;
+                for (const il::BlockId eb : existing) {
+                  mergedVas.insert(function.block(eb).va);
+                }
+                std::vector<uint64_t> missing;
+                bool added = false;
+                for (const uint64_t va : fresh) {
+                  if (mergedVas.insert(va).second) {
+                    added = true;
+                    if (!function.blockAt(va).valid()) {
+                      missing.push_back(va);
+                    }
+                  }
+                }
+                if (added) {
+                  std::vector<uint64_t> allTargets(mergedVas.begin(), mergedVas.end());
+                  if (!missing.empty()) {
+                    context.reportDiscovery(
+                        pass::Discovery{terminator.va, std::move(allTargets), std::move(missing)});
+                  } else {
+                    std::vector<il::BlockId> blocks;
+                    blocks.reserve(allTargets.size());
+                    for (const uint64_t va : allTargets) {
+                      blocks.push_back(function.blockAt(va));
+                    }
+                    function.setTargets(terminatorId, std::move(blocks));
+                    changed = true;
+                  }
+                }
+              }
+            }
+          } else if (!analysis::matchJumpTable(function, ops[0], singleValue(eval)).has_value() &&
+                     eval.eval(ops[0]).isTop()) {
+            const auto skipNone = [](uint64_t) { return false; };
+            (void)keyedBaseCandidates(context, *image, eval, dominators, blockId, ops[0], skipNone);
+          }
         }
         continue;
       }
@@ -891,11 +934,14 @@ class ResolveIndirect final : public pass::FunctionPass {
     //    executable-code constraint), scan the finite readable extent of the
     //    anchor table and accept ONLY a unique solution.
     for (const auto& [keyIdx, constraints] : constraintsByKey) {
-      if (constraints.empty()) {
+      if (constraints.size() < 2) {
+        // A single outer table slot is far too under-constrained to uniquely
+        // pin K (e.g. a 1800-entry pointer table would probe 1800 slots).
         continue;
       }
       const TableUseConstraint& anchor = constraints[0];
       constexpr int64_t kMaxScanSlots = 4096;
+      constexpr unsigned kMaxInnerProbes = 64;
 
       int64_t minSlot = 0;
       while (minSlot > -kMaxScanSlots &&
@@ -909,6 +955,7 @@ class ResolveIndirect final : public pass::FunctionPass {
       }
 
       std::vector<std::pair<uint64_t, std::vector<uint64_t>>> solutions;
+      unsigned innerProbes = 0;
       for (int64_t slotIdx = minSlot; slotIdx <= maxSlot; ++slotIdx) {
         const int64_t kSigned = slotIdx - anchor.offset;
         const uint64_t kVal = anchor.keyBits == 32 ? zeroExtend(static_cast<uint64_t>(kSigned), 32)
@@ -940,6 +987,10 @@ class ResolveIndirect final : public pass::FunctionPass {
         }
         if (!allPtrsValid || localPtrCount == 0) {
           continue;
+        }
+        if (++innerProbes > kMaxInnerProbes) {
+          solutions.clear();
+          break;
         }
 
         // Probe branch resolution under `K = kVal`.
