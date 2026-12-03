@@ -108,7 +108,9 @@ void collectImpliedPredicateFacts(il::Function& function, il::ExprId condId, boo
 
   const il::Expr cond = function.expr(condId);
   if (cond.op == il::ExprOp::Not && cond.operandCount == 1) {
-    out[cond.operands[0].index()] = isTrue ? falseConst : trueConst;
+    if (!out.contains(cond.operands[0].index())) {
+      collectImpliedPredicateFacts(function, cond.operands[0], !isTrue, out);
+    }
     return;
   }
   if (cond.operandCount != 2) {
@@ -116,6 +118,28 @@ void collectImpliedPredicateFacts(il::Function& function, il::ExprId condId, boo
   }
   const il::ExprId lhs = cond.operands[0];
   const il::ExprId rhs = cond.operands[1];
+
+  // Compound boolean connectives:
+  //   (p1 && p2) == true   =>  p1 == true  and p2 == true
+  //   (p1 || p2) == false  =>  p1 == false and p2 == false
+  if (cond.op == il::ExprOp::And && isTrue) {
+    if (!out.contains(lhs.index())) {
+      collectImpliedPredicateFacts(function, lhs, true, out);
+    }
+    if (!out.contains(rhs.index())) {
+      collectImpliedPredicateFacts(function, rhs, true, out);
+    }
+    return;
+  }
+  if (cond.op == il::ExprOp::Or && !isTrue) {
+    if (!out.contains(lhs.index())) {
+      collectImpliedPredicateFacts(function, lhs, false, out);
+    }
+    if (!out.contains(rhs.index())) {
+      collectImpliedPredicateFacts(function, rhs, false, out);
+    }
+    return;
+  }
 
   if (cond.op == il::ExprOp::CmpEq || cond.op == il::ExprOp::CmpNe) {
     const bool impliesEqual = (cond.op == il::ExprOp::CmpEq) == isTrue;

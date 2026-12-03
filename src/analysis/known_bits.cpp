@@ -60,6 +60,93 @@ namespace {
   return KnownBits{outZero & mask, outOne & mask, lhs.width};
 }
 
+/// Verifies the Granlund-Montgomery magic-multiplier unsigned division identity
+/// for all `w`-bit unsigned integers `x` (`w == 32` or `w == 64`):
+///   floor((x * M) / 2^(w + s)) == floor(x / D)  for all x in [0, 2^w - 1]
+/// iff `M * D >= 2^(w + s)` and `(floor((2^w - 1) / D) + 1) * (M * D - 2^(w + s)) < M`.
+/// When verified, `x - ((mulhi.u(x, M) >> s) * D)` is identically `x % D` in `[0, D - 1]`.
+[[nodiscard]] bool isExactMagicUnsignedDiv(unsigned w, uint64_t magic, unsigned shift,
+                                           uint64_t divisor) noexcept {
+  if ((w != 32 && w != 64) || divisor < 2 || shift >= w) {
+    return false;
+  }
+  const uint64_t maxX = w == 64 ? ~uint64_t{0} : lowMask(32);
+  const unsigned totalShift = w + shift;
+  if (totalShift >= 127) {
+    return false;
+  }
+  __extension__ using u128 = unsigned __int128;
+  const u128 twoPow = static_cast<u128>(1) << totalShift;
+  const u128 prod = static_cast<u128>(magic) * static_cast<u128>(divisor);
+  if (prod < twoPow) {
+    return false;
+  }
+  const u128 err = prod - twoPow;
+  const u128 kMaxPlus1 = static_cast<u128>(maxX / divisor) + 1;
+  if (err != 0 && kMaxPlus1 > static_cast<u128>(magic) / err) {
+    return false;
+  }
+  return kMaxPlus1 * err < static_cast<u128>(magic);
+}
+
+/// Recognises `sub(x, mul(q, D))` or `add(x, mul(q, -D))` where
+/// `q == mulhi.u(x, M) >> s` is an exact magic-multiplier unsigned quotient for
+/// divisor `D`. Returns `D` when proven for all `w`-bit unsigned `x`.
+[[nodiscard]] std::optional<uint64_t> matchMagicUnsignedRemainder(const il::Function& function,
+                                                                  il::ExprId xId,
+                                                                  il::ExprId mulId, bool isSub,
+                                                                  unsigned w) {
+  if (w != 32 && w != 64) {
+    return std::nullopt;
+  }
+  const il::Expr& mulE = function.expr(mulId);
+  if (mulE.op != il::ExprOp::Mul || mulE.operandCount != 2) {
+    return std::nullopt;
+  }
+  const uint64_t mask = w == 64 ? ~uint64_t{0} : lowMask(32);
+  uint64_t rawConst = 0;
+  il::ExprId qId;
+  if (function.asConstant(mulE.operands[1], rawConst)) {
+    qId = mulE.operands[0];
+  } else if (function.asConstant(mulE.operands[0], rawConst)) {
+    qId = mulE.operands[1];
+  } else {
+    return std::nullopt;
+  }
+  const uint64_t divisor = isSub ? (rawConst & mask) : ((0ULL - rawConst) & mask);
+  if (divisor < 2) {
+    return std::nullopt;
+  }
+
+  unsigned shift = 0;
+  il::ExprId mhId = qId;
+  const il::Expr& qE = function.expr(qId);
+  if (qE.op == il::ExprOp::ShrU && qE.operandCount == 2) {
+    uint64_t s = 0;
+    if (!function.asConstant(qE.operands[1], s) || s >= w) {
+      return std::nullopt;
+    }
+    shift = static_cast<unsigned>(s);
+    mhId = qE.operands[0];
+  }
+  const il::Expr& mhE = function.expr(mhId);
+  if (mhE.op != il::ExprOp::MulHiU || mhE.operandCount != 2) {
+    return std::nullopt;
+  }
+  uint64_t magic = 0;
+  if (mhE.operands[0] == xId && function.asConstant(mhE.operands[1], magic)) {
+    magic &= mask;
+  } else if (mhE.operands[1] == xId && function.asConstant(mhE.operands[0], magic)) {
+    magic &= mask;
+  } else {
+    return std::nullopt;
+  }
+  if (!isExactMagicUnsignedDiv(w, magic, shift, divisor)) {
+    return std::nullopt;
+  }
+  return divisor;
+}
+
 [[nodiscard]] KnownBits computeRec(const il::Function& function, il::ExprId id, unsigned depth,
                                    unsigned maxDepth, std::unordered_set<uint32_t>& active) {
   if (!id.valid() || depth > maxDepth) {
@@ -119,14 +206,35 @@ namespace {
     case il::ExprOp::Add: {
       const KnownBits a = rec(expr.operands[0]);
       const KnownBits b = rec(expr.operands[1]);
-      return computeAddKnownBits(a, b, /*carryIn=*/false);
+      KnownBits out = computeAddKnownBits(a, b, /*carryIn=*/false);
+      std::optional<uint64_t> remDiv =
+          matchMagicUnsignedRemainder(function, expr.operands[0], expr.operands[1], false, w);
+      if (!remDiv.has_value()) {
+        remDiv =
+            matchMagicUnsignedRemainder(function, expr.operands[1], expr.operands[0], false, w);
+      }
+      if (remDiv.has_value()) {
+        const unsigned usedBits = static_cast<unsigned>(std::bit_width(*remDiv - 1));
+        const uint64_t highZero = usedBits >= w ? 0ULL : (mask & ~lowMask(usedBits));
+        out.zero = (out.zero | highZero) & mask;
+        out.one &= ~out.zero;
+      }
+      return out;
     }
     case il::ExprOp::Sub: {
       // a - b == a + (~b) + 1
       const KnownBits a = rec(expr.operands[0]);
       const KnownBits b = rec(expr.operands[1]);
       const KnownBits invB{b.one & mask, b.zero & mask, w};
-      return computeAddKnownBits(a, invB, /*carryIn=*/true);
+      KnownBits out = computeAddKnownBits(a, invB, /*carryIn=*/true);
+      if (const auto remDiv =
+              matchMagicUnsignedRemainder(function, expr.operands[0], expr.operands[1], true, w)) {
+        const unsigned usedBits = static_cast<unsigned>(std::bit_width(*remDiv - 1));
+        const uint64_t highZero = usedBits >= w ? 0ULL : (mask & ~lowMask(usedBits));
+        out.zero = (out.zero | highZero) & mask;
+        out.one &= ~out.zero;
+      }
+      return out;
     }
     case il::ExprOp::ZExt: {
       const KnownBits src = rec(expr.operands[0]);

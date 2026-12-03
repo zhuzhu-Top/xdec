@@ -478,9 +478,14 @@ class Sccp {
     return Cell::overdefined();
   }
 
-  /// Finds an overdefined `i1` boolean predicate governing an indirect-branch
-  /// target expression (walking through up to 2 nested `Load` addresses).
-  [[nodiscard]] il::ExprId findGoverningPredicate(il::ExprId root, const FactMap* activeFacts) {
+  /// Finds an `i1` boolean predicate governing an indirect-branch target
+  /// expression (walking through up to 2 nested `Load` addresses). When
+  /// `allowConstPred` is false, only returns an `Overdefined` predicate; when
+  /// true, also returns a non-literal `i1` predicate that currently evaluates
+  /// to `Const` (e.g. a counted loop's exit condition before the loop counter
+  /// Phi widens to `Overdefined`).
+  [[nodiscard]] il::ExprId findGoverningPredicate(il::ExprId root, const FactMap* activeFacts,
+                                                  bool allowConstPred = false) {
     struct Frame {
       il::ExprId id;
       unsigned loadDepth;
@@ -498,7 +503,8 @@ class Sccp {
       const il::Expr& expr = function_.expr(id);
       if (expr.type == il::Type::boolean() && expr.op != il::ExprOp::Const) {
         const Cell c = evaluate(id, activeFacts);
-        if (c.kind == Cell::Kind::Overdefined) {
+        if (c.kind == Cell::Kind::Overdefined ||
+            (allowConstPred && c.kind == Cell::Kind::Const)) {
           return id;
         }
         continue;
@@ -520,6 +526,9 @@ class Sccp {
       if (expr.op == il::ExprOp::Select && expr.operandCount == 3) {
         const Cell cond = evaluate(expr.operands[0], activeFacts);
         if (cond.kind == Cell::Kind::Const) {
+          if (allowConstPred && function_.expr(expr.operands[0]).op != il::ExprOp::Const) {
+            return expr.operands[0];
+          }
           work.push_back({expr.operands[cond.value != 0 ? 1 : 2], loadDepth});
           continue;
         }
@@ -745,7 +754,29 @@ class Sccp {
     if (direct.kind == Cell::Kind::Const) {
       const il::BlockId blk = function_.blockAt(direct.value);
       if (inTargets(blk)) {
-        pushEdge(blockId, blk);
+        // Even when the branch condition currently evaluates to Const (e.g. a
+        // counted loop on its first optimistic iteration before the counter Phi
+        // widens to Overdefined), attach its implied edge facts iff flipping
+        // the predicate routes to a distinct address. That keeps loop-carried
+        // state Phis invariant when the counter Phi widens on the back-edge.
+        FactMap edgeFact;
+        const il::ExprId pred = findGoverningPredicate(targetExpr, active, /*allowConstPred=*/true);
+        if (pred.valid()) {
+          const Cell predCell = evaluate(pred, active);
+          if (predCell.kind == Cell::Kind::Const) {
+            const bool curTruth = predCell.value != 0;
+            const FactMap altFacts = collectFactsFor(pred, !curTruth);
+            if (!altFacts.empty()) {
+              const FactMap mergedAlt =
+                  active != nullptr ? combineFacts(*active, altFacts) : altFacts;
+              const Cell altCell = evaluateTarget(targetExpr, &mergedAlt);
+              if (altCell.kind == Cell::Kind::Const && altCell.value != direct.value) {
+                edgeFact = collectFactsFor(pred, curTruth);
+              }
+            }
+          }
+        }
+        pushEdge(blockId, blk, std::move(edgeFact));
         return;
       }
       pushAll();
@@ -810,7 +841,8 @@ class Sccp {
         const Cell condition = evaluate(condExpr, blockFactsFor(blockId));
         const auto targets = function_.targets(op);
         if (condition.kind == Cell::Kind::Const) {
-          pushEdge(blockId, targets[condition.value != 0 ? 0 : 1]);
+          const bool taken = condition.value != 0;
+          pushEdge(blockId, targets[taken ? 0 : 1], collectFactsFor(condExpr, taken));
         } else if (condition.kind == Cell::Kind::Overdefined) {
           pushEdge(blockId, targets[0], collectFactsFor(condExpr, true));
           pushEdge(blockId, targets[1], collectFactsFor(condExpr, false));

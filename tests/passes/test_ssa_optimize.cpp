@@ -689,4 +689,81 @@ TEST_CASE("predicate-aware SCCP proves loop-carried state invariant across a 2-w
   CHECK(printed.find("0x17") != std::string::npos);
 }
 
+TEST_CASE("predicate-aware SCCP preserves loop-carried state invariant across a counted self-loop",
+          "[passes][ssaopt][sccp]") {
+  Builder b;
+  const BlockId entry = b.block(0x1000);
+  const BlockId loop = b.block(0x1010);
+  const BlockId exit = b.block(0x1020);
+
+  // Jump table at 0x8000 holding 32-bit PC-relative offsets from anchor 0x1010:
+  //   table[0x24] -> loop (0x1010, +0x0)
+  //   table[0x25] -> exit (0x1020, +0x10)
+  const auto image = [](uint64_t va, std::span<std::byte> out) -> xdec::Result<void> {
+    if (va == 0x8090 && out.size() == 4) {
+      const int32_t off = 0x0;
+      std::memcpy(out.data(), &off, 4);
+      return {};
+    }
+    if (va == 0x8094 && out.size() == 4) {
+      const int32_t off = 0x10;
+      std::memcpy(out.data(), &off, 4);
+      return {};
+    }
+    return xdec::err(xdec::DiagCode::OutOfRange, "unmapped");
+  };
+
+  // entry: counter = 16, state = 0x24; goto loop
+  b.function.appendWriteReg(entry, 0x1000, b.reg("x1"), b.i64(16));
+  b.function.appendWriteReg(entry, 0x1002, b.reg("x2"), b.i64(0x24));
+  b.function.appendBranch(entry, 0x1004, loop);
+
+  // loop: counter' = counter - 1; eq = (counter' == 0);
+  //       state' = state + (eq ? 6 : 0);
+  //       brind table[eq ? state + 1 : state], targets={loop, exit}
+  const Type u32 = Type::integer(32);
+  const ExprId cnt = b.function.cast(ExprOp::Trunc, u32, b.read(loop, b.reg("x1"), 0x1010));
+  const ExprId state = b.function.cast(ExprOp::Trunc, u32, b.read(loop, b.reg("x2"), 0x1012));
+  const ExprId cntNext = b.function.binary(ExprOp::Sub, cnt, b.function.constant(u32, 1));
+  const ExprId eq = b.function.binary(ExprOp::CmpEq, cntNext, b.function.constant(u32, 0));
+  const ExprId idx =
+      b.function.select(eq, b.function.binary(ExprOp::Add, state, b.function.constant(u32, 1)),
+                        state);
+  const ExprId nextState = b.function.binary(
+      ExprOp::Add, state,
+      b.function.binary(ExprOp::Mul, b.function.cast(ExprOp::ZExt, u32, eq),
+                        b.function.constant(u32, 6)));
+  b.function.appendWriteReg(loop, 0x1014, b.reg("x1"),
+                            b.function.cast(ExprOp::ZExt, Type::integer(64), cntNext));
+  b.function.appendWriteReg(loop, 0x1016, b.reg("x2"),
+                            b.function.cast(ExprOp::ZExt, Type::integer(64), nextState));
+  const ExprId addr = b.function.binary(
+      ExprOp::Add, b.i64(0x8000),
+      b.function.binary(ExprOp::Shl, b.function.cast(ExprOp::SExt, Type::integer(64), idx),
+                        b.i64(2)));
+  const il::ValueId offLoad = b.function.appendLoad(loop, 0x1018, u32, addr);
+  const ExprId target = b.function.binary(
+      ExprOp::Add, b.i64(0x1010),
+      b.function.cast(ExprOp::SExt, Type::integer(64), b.function.valueRef(offLoad)));
+  const il::OpId brind = b.function.appendIndirectBranch(loop, 0x101c, target);
+  b.function.setTargets(brind, std::vector<BlockId>{loop, exit});
+
+  // exit: store(0x9008, x2) — along loop->exit, eq==1 so x2 == 0x24 + 6 == 0x2a!
+  const ExprId outState = b.read(exit, b.reg("x2"), 0x1020);
+  b.function.appendStore(exit, 0x1024, Type::integer(64), b.i64(0x9008), outState);
+  b.function.appendReturn(exit, 0x1028);
+
+  b.atCfg();
+  xdec::pass::Registry registry;
+  xdec::passes::registerBuiltinPasses(registry);
+  xdec::pass::Manager manager;
+  manager.setImage(image);
+  REQUIRE(manager.runTo(b.function, registry, Maturity::Ssa).hasValue());
+  REQUIRE(verifiesCleanAt(b.function, Maturity::Ssa));
+
+  const std::string printed = il::print(b.function);
+  INFO(printed);
+  CHECK(printed.find("0x2a") != std::string::npos);
+}
+
 }  // namespace

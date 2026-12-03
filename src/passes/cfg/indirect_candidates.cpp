@@ -235,13 +235,114 @@ std::vector<uint64_t> tableCandidates(pass::Context& context, const ByteReader& 
 
   // Concrete values first, from the evaluator every other resolver in this
   // file already trusts.
-  const analysis::ValueSet indexValues = [&] {
+  std::vector<uint64_t> preciseIndices;
+  {
     XDEC_SPAN(span, "resolve", "index-values");
-    return eval.eval(table->index);
-  }();
-  if (!indexValues.isTop() && !indexValues.values().empty()) {
-    std::vector<uint64_t> preciseIndices(indexValues.values().begin(),
-                                         indexValues.values().end());
+    const analysis::ValueSet direct = eval.eval(table->index);
+    if (!direct.isTop() && !direct.values().empty()) {
+      preciseIndices.assign(direct.values().begin(), direct.values().end());
+    } else {
+      // Correlated finite-leaf fallback: when a leaf (e.g. a 2-value stack
+      // spill or i1 predicate) appears multiple times in the index expression,
+      // independent Cartesian cross-products can overflow ValueSet::kCap.
+      // Enumerate tuples over up to 4 small-domain leaves (product <= 32)
+      // using ImageEval::setExprOverride so all occurrences stay correlated.
+      struct LeafDomain {
+        il::ExprId id;
+        std::vector<uint64_t> values;
+      };
+      std::vector<LeafDomain> leaves;
+      std::unordered_map<uint32_t, std::size_t> leafPos;
+      std::unordered_set<uint32_t> visited;
+      std::vector<il::ExprId> work{table->index};
+      bool ok = true;
+      std::size_t product = 1;
+      unsigned topBools = 0;
+      while (!work.empty() && ok && visited.size() < 96) {
+        const il::ExprId cur = work.back();
+        work.pop_back();
+        if (!cur.valid() || !visited.insert(cur.index()).second) {
+          continue;
+        }
+        const analysis::ValueSet curVs = eval.eval(cur);
+        if (!curVs.isTop() && curVs.values().size() == 1) {
+          continue;
+        }
+        const il::Expr& e = function.expr(cur);
+        if (e.type.isBoolean() && curVs.isTop()) {
+          if (!leafPos.contains(cur.index())) {
+            if (topBools >= 1 || leaves.size() >= 3 || product * 2 > 16) {
+              ok = false;
+              break;
+            }
+            ++topBools;
+            leafPos[cur.index()] = leaves.size();
+            leaves.push_back({cur, {0ULL, 1ULL}});
+            product *= 2;
+          }
+          continue;
+        }
+        if (e.op == il::ExprOp::Value || e.op == il::ExprOp::EntryReg) {
+          if (!curVs.isTop() && curVs.values().size() >= 2 && curVs.values().size() <= 8) {
+            if (!leafPos.contains(cur.index())) {
+              const std::size_t sz = curVs.values().size();
+              if (leaves.size() >= 4 || product * sz > 32) {
+                ok = false;
+                break;
+              }
+              leafPos[cur.index()] = leaves.size();
+              leaves.push_back(
+                  {cur, std::vector<uint64_t>(curVs.values().begin(), curVs.values().end())});
+              product *= sz;
+            }
+            continue;
+          }
+          ok = false;
+          break;
+        }
+        if (e.operandCount == 0) {
+          ok = false;
+          break;
+        }
+        for (unsigned i = 0; i < e.operandCount; ++i) {
+          work.push_back(e.operands[i]);
+        }
+      }
+      if (ok && !leaves.empty() && visited.size() < 96) {
+        std::vector<uint64_t> correlated;
+        bool allConcrete = true;
+        for (std::size_t combo = 0; combo < product; ++combo) {
+          std::size_t rem = combo;
+          for (const LeafDomain& ld : leaves) {
+            const std::size_t idx = rem % ld.values.size();
+            rem /= ld.values.size();
+            eval.setExprOverride(ld.id, ld.values[idx]);
+          }
+          const analysis::ValueSet one = eval.eval(table->index);
+          if (one.isTop()) {
+            allConcrete = false;
+            break;
+          }
+          for (const uint64_t v : one.values()) {
+            if (std::find(correlated.begin(), correlated.end(), v) == correlated.end()) {
+              correlated.push_back(v);
+            }
+          }
+          if (correlated.size() > 32) {
+            allConcrete = false;
+            break;
+          }
+        }
+        for (const LeafDomain& ld : leaves) {
+          eval.unsetExprOverride(ld.id);
+        }
+        if (allConcrete) {
+          preciseIndices = std::move(correlated);
+        }
+      }
+    }
+  }
+  if (!preciseIndices.empty()) {
     std::sort(preciseIndices.begin(), preciseIndices.end());
     // Same tolerance as the shape path below: a phi/select may union a
     // live small index with a stale EntryReg arm (absd @0x100023688 is the

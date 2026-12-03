@@ -177,6 +177,27 @@ TEST_CASE("tryFoldSmallDomainConstant collapses opaque constants over bounded-bi
     CHECK((*vals)[0] == 3ULL);
     CHECK((*vals)[1] == 4ULL);
   }
+
+  SECTION("Granlund-Montgomery magic-multiplier unsigned remainder bounds high zero bits") {
+    // x - ((mulhi.u(x, 0xcccccccccccccccd) >> 3) * 10) === x % 10 in [0..9] -> bits 4..63 zero.
+    const ExprId x64 = f.entryReg(f.registers().find("x0"));
+    const ExprId q = f.binary(
+        ExprOp::ShrU, f.binary(ExprOp::MulHiU, x64, f.constant(u64, 0xcccccccccccccccdULL)),
+        f.constant(u64, 3));
+    const ExprId rem10 = f.binary(ExprOp::Sub, x64, f.binary(ExprOp::Mul, q, f.constant(u64, 10)));
+    const KnownBits kb = computeKnownBits(f, rem10);
+    CHECK(kb.width == 64);
+    CHECK(kb.zero == ~uint64_t{0xf});
+    CHECK(kb.possibleOnes() == 0xfULL);
+
+    // Non-exact magic constant must NOT claim bounded remainder.
+    const ExprId badQ = f.binary(
+        ExprOp::ShrU, f.binary(ExprOp::MulHiU, x64, f.constant(u64, 0x123456789abcdef0ULL)),
+        f.constant(u64, 3));
+    const ExprId badRem =
+        f.binary(ExprOp::Sub, x64, f.binary(ExprOp::Mul, badQ, f.constant(u64, 10)));
+    CHECK(computeKnownBits(f, badRem).zero == 0ULL);
+  }
 }
 
 }  // namespace

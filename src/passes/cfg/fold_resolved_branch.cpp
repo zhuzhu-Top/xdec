@@ -255,6 +255,7 @@ class FoldResolvedBranch final : public pass::FunctionPass {
           } else {
             const analysis::ValueSet targetVs = eval->eval(function.operands(terminator)[0]);
             if ((!targetVs.isTop() && targetVs.values().size() > 1) ||
+                (targetVs.isTop() && !context.sealUnresolvedBranches()) ||
                 matchSelectLoadBranch(function, *image, *eval, function.operands(terminator)[0])
                     .has_value()) {
               indexWidened = true;

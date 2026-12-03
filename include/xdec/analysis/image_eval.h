@@ -103,6 +103,7 @@ class ImageEval {
   /// concrete singleton value (e.g. a uniquely constrained opaque base index).
   /// Clears memoisation caches so subsequent evaluations observe the binding.
   void setExprOverride(il::ExprId id, uint64_t value);
+  void unsetExprOverride(il::ExprId id);
   void clearExprOverrides();
 
  private:

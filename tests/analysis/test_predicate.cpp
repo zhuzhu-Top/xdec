@@ -104,6 +104,24 @@ TEST_CASE("predicate theory derives sign-bit facts and bitwise algebra simplifie
   const ExprId expectedShifted = f.binary(
       ExprOp::Shl, f.binary(ExprOp::Xor, msbU, f.constant(u32, 1)), f.constant(u32, 1));
   CHECK(xdec::passes::simplifyAlgebra(f, shiftedInvMsb) == expectedShifted);
+
+  // Lift boolean connectives out of ZExt + compound And/Or implied facts.
+  const ExprId y64 = f.entryReg(f.registers().find("x1"));
+  const ExprId p1 = f.binary(ExprOp::CmpLtU, f.constant(u32, 0x2d), x);
+  const ExprId p2 = f.binary(ExprOp::CmpEq, y64, f.constant(Type::integer(64), 2));
+  const ExprId zAnd = f.binary(ExprOp::And, f.cast(ExprOp::ZExt, u32, p1),
+                               f.cast(ExprOp::ZExt, u32, p2));
+  const ExprId lifted = xdec::passes::simplifyAlgebra(f, zAnd);
+  const ExprId conj = f.binary(ExprOp::And, p1, p2);
+  CHECK(lifted == f.cast(ExprOp::ZExt, u32, conj));
+
+  std::unordered_map<uint32_t, ExprId> conjFacts;
+  collectImpliedPredicateFacts(f, conj, true, conjFacts);
+  REQUIRE(conjFacts.contains(p1.index()));
+  REQUIRE(conjFacts.contains(p2.index()));
+  REQUIRE(conjFacts.contains(y64.index()));
+  REQUIRE(f.asConstant(conjFacts[y64.index()], val));
+  CHECK(val == 2);
 }
 
 }  // namespace

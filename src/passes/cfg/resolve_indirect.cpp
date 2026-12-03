@@ -119,7 +119,7 @@ class ResolveIndirect final : public pass::FunctionPass {
             const auto tbl = analysis::matchJumpTable(function, ops[0], singleValue(eval));
             if (tbl.has_value() && tbl->index.valid()) {
               const analysis::ValueSet idxVs = eval.eval(tbl->index);
-              if (!idxVs.isTop() && idxVs.values().size() > existing.size()) {
+              if (idxVs.isTop() || idxVs.values().size() > existing.size()) {
                 fresh = tableCandidates(context, *image, eval, dominators, blockId, ops[0]);
               }
             } else {

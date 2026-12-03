@@ -70,6 +70,11 @@ class StackFrame {
   /// pointer-preserving operations (Add/Sub/And/Or/Select/ZExt/SExt/Bitcast).
   [[nodiscard]] bool mayDeriveSpPointer(il::ExprId expr) const;
 
+  /// When `address` is a Phi whose every non-self arm is an exact `StackSlot`
+  /// (e.g. selecting between two local scratch buffers `&var_a` and `&var_b`),
+  /// returns the exact list of stack deltas. Empty otherwise.
+  [[nodiscard]] std::vector<int64_t> exactStackPhiDeltas(il::ExprId address) const;
+
   /// When `address` is a dynamic stack address provably bounded below by
   /// `entry(sp) + baseDelta` (e.g. `or(entry(sp) + baseDelta, offset)` or
   /// `add(entry(sp) + baseDelta, boundedNonNegativeOffset)`), returns

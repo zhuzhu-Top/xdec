@@ -321,4 +321,23 @@ TEST_CASE("ImageEval declines loads from mutable global memory when ImmutablePre
   CHECK(mutSet.isTop());
 }
 
+TEST_CASE("ImageEval returns top for a transforming loop-counter phi instead of constant init",
+          "[analysis][image-eval]") {
+  Fixture f;
+  const BlockId entry = f.block(0x1000);
+  const BlockId loop = f.block(0x1010);
+  f.function.appendBranch(entry, 0x1000, loop);
+  f.function.appendBranch(loop, 0x1010, loop);
+  f.function.rebuildEdges();
+
+  const il::ValueId counter = f.function.prependPhi(loop, 0x1010, Type::integer(32));
+  const ExprId next = f.function.binary(ExprOp::Sub, f.function.valueRef(counter),
+                                        f.function.constant(Type::integer(32), 1));
+  f.function.setOperands(f.function.value(counter).definition,
+                         std::vector<ExprId>{f.function.constant(Type::integer(32), 16), next});
+
+  ImageEval eval(f.function, f.image.reader());
+  CHECK(eval.eval(f.function.valueRef(counter)).isTop());
+}
+
 }  // namespace

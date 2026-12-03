@@ -21,6 +21,18 @@ il::ExprId simplifyBitwiseAnd(il::Function& function, const il::Expr& expr) {
     }
   }
 
+  // Lift boolean conjunction out of ZExt: zext(p1:i1) & zext(p2:i1) -> zext(p1 & p2).
+  {
+    const il::Expr ex = function.expr(x);
+    const il::Expr ey = function.expr(y);
+    if (ex.op == il::ExprOp::ZExt && ey.op == il::ExprOp::ZExt && ex.operandCount == 1 &&
+        ey.operandCount == 1 && function.expr(ex.operands[0]).type.isBoolean() &&
+        function.expr(ey.operands[0]).type.isBoolean()) {
+      const il::ExprId conj = function.binary(il::ExprOp::And, ex.operands[0], ey.operands[0]);
+      return function.cast(il::ExprOp::ZExt, expr.type, conj);
+    }
+  }
+
   uint64_t k2 = 0;
   if (function.asConstant(y, k2) && expr.type.isScalarInteger() && expr.type.bits() > 0 &&
       expr.type.bits() <= 64) {
@@ -98,6 +110,18 @@ il::ExprId simplifyBitwiseOr(il::Function& function, const il::Expr& expr) {
     }
   }
 
+  // Lift boolean disjunction out of ZExt: zext(p1:i1) | zext(p2:i1) -> zext(p1 | p2).
+  {
+    const il::Expr ex = function.expr(x);
+    const il::Expr ey = function.expr(y);
+    if (ex.op == il::ExprOp::ZExt && ey.op == il::ExprOp::ZExt && ex.operandCount == 1 &&
+        ey.operandCount == 1 && function.expr(ex.operands[0]).type.isBoolean() &&
+        function.expr(ey.operands[0]).type.isBoolean()) {
+      const il::ExprId disj = function.binary(il::ExprOp::Or, ex.operands[0], ey.operands[0]);
+      return function.cast(il::ExprOp::ZExt, expr.type, disj);
+    }
+  }
+
   // Bit-mask distributive combine: (v & M1) | (v & M2) -> v & (M1 | M2).
   if (function.expr(x).op == il::ExprOp::And && function.expr(y).op == il::ExprOp::And) {
     const il::Expr ax = function.expr(x);
@@ -125,6 +149,18 @@ il::ExprId simplifyBitwiseOr(il::Function& function, const il::Expr& expr) {
 il::ExprId simplifyBitwiseXor(il::Function& function, const il::Expr& expr) {
   const il::ExprId x = expr.operands[0];
   const il::ExprId y = expr.operands[1];
+
+  // Lift boolean XOR out of ZExt: zext(p1:i1) ^ zext(p2:i1) -> zext(p1 ^ p2).
+  {
+    const il::Expr ex = function.expr(x);
+    const il::Expr ey = function.expr(y);
+    if (ex.op == il::ExprOp::ZExt && ey.op == il::ExprOp::ZExt && ex.operandCount == 1 &&
+        ey.operandCount == 1 && function.expr(ex.operands[0]).type.isBoolean() &&
+        function.expr(ey.operands[0]).type.isBoolean()) {
+      const il::ExprId bx = function.binary(il::ExprOp::Xor, ex.operands[0], ey.operands[0]);
+      return function.cast(il::ExprOp::ZExt, expr.type, bx);
+    }
+  }
 
   // Pull ZExt(i1) out of bitwise XOR: `zext(a_i1) ^ zext(b_i1) -> zext(a_i1 ^ b_i1)`.
   if (function.expr(x).op == il::ExprOp::ZExt && function.expr(y).op == il::ExprOp::ZExt) {

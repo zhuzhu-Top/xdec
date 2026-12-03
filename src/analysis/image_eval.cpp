@@ -87,6 +87,13 @@ void ImageEval::setExprOverride(il::ExprId id, uint64_t value) {
   valueMemo_.clear();
 }
 
+void ImageEval::unsetExprOverride(il::ExprId id) {
+  if (exprOverrides_.erase(id) > 0) {
+    memo_.clear();
+    valueMemo_.clear();
+  }
+}
+
 void ImageEval::clearExprOverrides() {
   if (!exprOverrides_.empty()) {
     exprOverrides_.clear();
@@ -119,6 +126,9 @@ void ImageEval::ensureStackCache() {
       if (!stackCache_.hasDynamicSpEscape) {
         const auto checkExpr = [&](il::ExprId e) {
           if (stackCache_.frame->classify(e).kind != AddressKind::Other) {
+            return;
+          }
+          if (!stackCache_.frame->exactStackPhiDeltas(e).empty()) {
             return;
           }
           if (const auto lb = stackCache_.frame->lowerBoundedStackDelta(e); lb.has_value()) {
@@ -228,10 +238,12 @@ ValueSet ImageEval::eval(il::ExprId id) {
     return found->second;
   }
   if (active_.contains(id)) {
-    // A phi loop re-entering its own evaluation: the cyclic edge carries no
-    // information, so it contributes the empty set (union's identity), not
-    // top — phi(0x77, phi) has values {0x77}, not "anything".
-    return ValueSet::empty();
+    // Re-entering a Phi through a non-trivial transformation (e.g. a loop
+    // counter `phi(init, phi - 1)` or a cross-block recurrence) means the
+    // value changes across iterations: returning `empty()` would unsoundly
+    // claim the counter is constant `init` forever. Direct self-edges
+    // `phi(0x77, phi)` are skipped in `evalValue` before descending here.
+    return ValueSet::top();
   }
   // Deep substituted chains outgrow the call stack; past the bound the
   // answer is top, never an overflow.
@@ -297,7 +309,19 @@ ValueSet ImageEval::evalValue(il::ValueId id) {
   const il::Op& definition = function_.op(info.definition);
   ValueSet result = ValueSet::top();
   if (definition.code == il::OpCode::Phi) {
-    result = unionEntryRegAware(function_.operands(definition));
+    // Direct self-edges (`phi(0x77, phi)`) carry no new value and are excluded
+    // before evaluating the remaining arms.
+    std::vector<il::ExprId> nonSelf;
+    const auto arms = function_.operands(definition);
+    nonSelf.reserve(arms.size());
+    for (const il::ExprId arm : arms) {
+      const il::Expr& armE = function_.expr(arm);
+      if (armE.op == il::ExprOp::Value && static_cast<uint32_t>(armE.immediate) == id.index()) {
+        continue;
+      }
+      nonSelf.push_back(arm);
+    }
+    result = unionEntryRegAware(nonSelf);
   } else if (definition.code == il::OpCode::Load) {
     const auto operands = function_.operands(definition);
     const il::Type loadType = function_.value(id).type;
