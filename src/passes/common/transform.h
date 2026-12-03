@@ -8,6 +8,7 @@
 #include <unordered_map>
 #include <utility>
 
+#include "expr_rewrite.h"
 #include "xdec/il/function.h"
 #include "xdec/obs/job.h"
 #include "xdec/obs/span.h"
@@ -39,48 +40,6 @@ auto subPhase(std::string_view name, Fn&& fn) {
 /// and the whole-function algebra/fold passes stay in scope regardless, since
 /// neither ever showed the same blowup.
 inline constexpr std::size_t kMegaBlockOpThreshold = 16384;
-
-/// Rewrites Value leaves through a substitution map. Replacement expressions
-/// were themselves substituted at the time they were recorded, so the walk
-/// does not recurse into them. Shared by every transform that replaces SSA
-/// values with the expressions behind them.
-class ValueSubst {
- public:
-  [[nodiscard]] bool empty() const noexcept { return map_.empty(); }
-  void set(il::ValueId value, il::ExprId replacement) { map_[value] = replacement; }
-
-  [[nodiscard]] il::ExprId apply(il::Function& function, il::ExprId id) {
-    if (const auto found = memo_.find(id); found != memo_.end()) {
-      return found->second;
-    }
-    // By value: rebuilding interns into the pool, which dangles references.
-    const il::Expr expr = function.expr(id);
-    il::ExprId result = id;
-    if (expr.op == il::ExprOp::Value) {
-      const il::ValueId value{static_cast<uint32_t>(expr.immediate)};
-      if (const auto found = map_.find(value); found != map_.end()) {
-        result = found->second;
-      }
-    } else if (expr.operandCount > 0) {
-      il::Expr rebuilt = expr;
-      bool changed = false;
-      for (unsigned index = 0; index < expr.operandCount; ++index) {
-        const il::ExprId next = apply(function, expr.operands[index]);
-        changed |= next != expr.operands[index];
-        rebuilt.operands[index] = next;
-      }
-      if (changed) {
-        result = function.intern(rebuilt);
-      }
-    }
-    memo_.emplace(id, result);
-    return result;
-  }
-
- private:
-  std::unordered_map<il::ValueId, il::ExprId> map_;
-  std::unordered_map<il::ExprId, il::ExprId> memo_;
-};
 
 /// Post-order constant fold of an expression tree. Fully-const subtrees are
 /// replaced by a Const of the same type; anything the constant evaluator

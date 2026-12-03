@@ -16,7 +16,7 @@
 #include "xdec/types/binder.h"
 #include "xdec/types/database.h"
 
-#include "call_names.h"
+#include "common/call_names.h"
 
 namespace xdec::passes {
 

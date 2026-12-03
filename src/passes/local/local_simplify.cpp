@@ -4,8 +4,9 @@
 #include <algorithm>
 #include <chrono>
 
-#include "algebra.h"
-#include "transform.h"
+#include "algebra/algebra.h"
+#include "common/clock.h"
+#include "common/transform.h"
 #include "xdec/il/function.h"
 #include "xdec/obs/log.h"
 
@@ -15,20 +16,6 @@ namespace xdec::passes {
 XDEC_DEFINE_LOG_CATEGORY(localLog, "local")
 
 namespace {
-
-/// Milliseconds since the last lap, for the sub-phase timings.
-class Clock {
- public:
-  [[nodiscard]] int64_t lap() {
-    const auto now = std::chrono::steady_clock::now();
-    const auto since = now - at_;
-    at_ = now;
-    return std::chrono::duration_cast<std::chrono::milliseconds>(since).count();
-  }
-
- private:
-  std::chrono::steady_clock::time_point at_ = std::chrono::steady_clock::now();
-};
 
 [[nodiscard]] std::size_t maxBlockOps(const il::Function& function) {
   std::size_t maxOps = 0;
@@ -52,7 +39,7 @@ class LocalSimplify final : public pass::FunctionPass {
 
   Result<bool> run(pass::Context& context) override {
     il::Function& function = context.function();
-    Clock clock;
+    LapClock clock;
     // Algebra before folding: the rules strip filler the constant evaluator
     // cannot see through (and(x,0) over an unknown x, say), and folding then
     // collapses what the rules exposed. Both run again next iteration.

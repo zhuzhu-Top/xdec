@@ -13,8 +13,8 @@
 #include "xdec/il/function.h"
 #include "xdec/support/bits.h"
 
-#include "../../src/passes/algebra.h"
-#include "../../src/passes/mba_solver.h"
+#include "../../src/passes/algebra/algebra.h"
+#include "../../src/passes/algebra/mba_solver.h"
 
 namespace il = xdec::il;
 using xdec::Arch;

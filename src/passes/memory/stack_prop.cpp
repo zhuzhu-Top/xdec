@@ -13,7 +13,7 @@
 #include "xdec/analysis/stack_frame.h"
 #include "xdec/il/function.h"
 
-#include "transform.h"
+#include "common/transform.h"
 
 namespace xdec::passes {
 

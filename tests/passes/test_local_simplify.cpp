@@ -24,7 +24,7 @@
 
 // The transforms are plain functions; the test binary reaches them through
 // the same header the pass uses.
-#include "../../src/passes/transform.h"
+#include "../../src/passes/common/transform.h"
 
 namespace il = xdec::il;
 using xdec::Arch;

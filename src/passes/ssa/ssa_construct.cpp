@@ -16,8 +16,8 @@
 #include "xdec/analysis/dominators.h"
 #include "xdec/il/function.h"
 
-#include "call_names.h"
-#include "transform.h"
+#include "common/call_names.h"
+#include "common/transform.h"
 
 namespace xdec::passes {
 

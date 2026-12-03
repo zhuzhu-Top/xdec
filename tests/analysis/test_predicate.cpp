@@ -4,8 +4,8 @@
 #include "xdec/analysis/predicate.h"
 #include "xdec/il/function.h"
 
-#include "../../src/passes/algebra.h"
-#include "../../src/passes/algebra_bool_select.h"
+#include "../../src/passes/algebra/algebra.h"
+#include "../../src/passes/algebra/algebra_bool_select.h"
 
 namespace {
 

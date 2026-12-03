@@ -12,7 +12,7 @@
 #include "xdec/il/ceval.h"
 #include "xdec/il/function.h"
 
-#include "../../src/passes/algebra.h"
+#include "../../src/passes/algebra/algebra.h"
 
 namespace il = xdec::il;
 using xdec::Arch;
