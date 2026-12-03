@@ -340,4 +340,43 @@ TEST_CASE("ImageEval returns top for a transforming loop-counter phi instead of 
   CHECK(eval.eval(f.function.valueRef(counter)).isTop());
 }
 
+TEST_CASE("ImageEval unions multi-caller unescaped stack return slots and ignores non-reaching escapes",
+          "[analysis][image-eval]") {
+  Fixture f;
+  const BlockId b0 = f.block(0x1000);
+  const BlockId sub = f.block(0x1010);
+  const BlockId c1 = f.block(0x1020);
+  const BlockId err = f.block(0x1030);
+
+  const ExprId sp = f.function.entryReg(f.function.registers().find("sp"));
+  const ExprId retSlot = f.function.binary(ExprOp::Add, sp, f.i64(static_cast<uint64_t>(-0x80)));
+  const ExprId x0 = f.function.entryReg(f.function.registers().find("x0"));
+
+  // b0: store retSlot = 0x1020; br sub
+  f.function.appendStore(b0, 0x1000, Type::integer(64), retSlot, f.i64(0x1020));
+  f.function.appendBranch(b0, 0x1004, sub);
+
+  // sub: t = load retSlot; condbr (x0 == 0) ? c1 : err
+  const il::ValueId retVal = f.function.appendLoad(sub, 0x1010, Type::integer(64), retSlot);
+  f.function.appendCondBranch(sub, 0x1014, f.function.binary(ExprOp::CmpEq, x0, f.i64(0)), c1, err);
+
+  // c1: store retSlot = 0x1040; br sub (2nd caller returning through sub)
+  f.function.appendStore(c1, 0x1020, Type::integer(64), retSlot, f.i64(0x1040));
+  f.function.appendBranch(c1, 0x1024, sub);
+
+  // err: non-reaching exit branch with a dynamic sp-derived store (cannot reach sub!)
+  const ExprId dynAddr = f.function.binary(ExprOp::Add, sp, x0);
+  f.function.appendStore(err, 0x1030, Type::integer(64), dynAddr, f.i64(0));
+  f.function.appendReturn(err, 0x1034);
+
+  f.function.rebuildEdges();
+
+  ImageEval eval(f.function, f.image.reader());
+  const ValueSet vs = eval.eval(f.function.valueRef(retVal));
+  REQUIRE(!vs.isTop());
+  REQUIRE(vs.values().size() == 2);
+  CHECK(vs.values()[0] == 0x1020ULL);
+  CHECK(vs.values()[1] == 0x1040ULL);
+}
+
 }  // namespace

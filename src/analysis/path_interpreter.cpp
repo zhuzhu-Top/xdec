@@ -81,7 +81,7 @@ PathOutcome PathInterpreter::stepBlock(il::BlockId blockId, il::BlockId cameFrom
         outcome.va = op.va;
         outcome.op = opId;
         outcome.resolvedTargets = targets;
-        if (targets.empty() && !operands.empty()) {
+        if (!operands.empty()) {
           outcome.indirectTarget = operands[0];
         }
         return outcome;

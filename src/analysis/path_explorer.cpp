@@ -216,21 +216,38 @@ void PathExplorer::explore() {
       }
 
       case PathStop::IndirectBranch: {
+        SymValueSet evaluated = SymValueSet::top();
+        if (outcome.indirectTarget.valid()) {
+          evaluated = state.eval(outcome.indirectTarget);
+          recordIndirectTarget(outcome.va, evaluated);
+        }
         if (!outcome.resolvedTargets.empty()) {
-          // A branch a prior pass this same run already resolved: follow
-          // every one of its targets like any other multi-way edge, rather
-          // than treat it as this walk's own thing to solve.
-          for (std::size_t index = 0; index < outcome.resolvedTargets.size(); ++index) {
-            const il::BlockId target = outcome.resolvedTargets[index];
-            if (index + 1 == outcome.resolvedTargets.size()) {
-              worklist.push_back(Frontier{target, item.block, std::move(state)});
-            } else {
-              PathState branch = state;
-              worklist.push_back(Frontier{target, item.block, std::move(branch)});
+          // If the current path evaluates the indirect target to a single
+          // concrete block in `resolvedTargets`, follow only that exact target
+          // instead of fanning out to sibling callers' return targets.
+          il::BlockId exactTarget;
+          if (!evaluated.isTop() && evaluated.values().size() == 1) {
+            const uint64_t va = evaluated.values()[0];
+            for (const il::BlockId candidate : outcome.resolvedTargets) {
+              if (function_->block(candidate).va == va) {
+                exactTarget = candidate;
+                break;
+              }
             }
           }
-        } else {
-          recordIndirectTarget(outcome.va, state.eval(outcome.indirectTarget));
+          if (exactTarget.valid()) {
+            worklist.push_back(Frontier{exactTarget, item.block, std::move(state)});
+          } else {
+            for (std::size_t index = 0; index < outcome.resolvedTargets.size(); ++index) {
+              const il::BlockId target = outcome.resolvedTargets[index];
+              if (index + 1 == outcome.resolvedTargets.size()) {
+                worklist.push_back(Frontier{target, item.block, std::move(state)});
+              } else {
+                PathState branch = state;
+                worklist.push_back(Frontier{target, item.block, std::move(branch)});
+              }
+            }
+          }
         }
         break;
       }

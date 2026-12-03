@@ -133,6 +133,8 @@ class ResolveIndirect final : public pass::FunctionPass {
               const analysis::ValueSet targetVs = eval.eval(ops[0]);
               if (!targetVs.isTop() && targetVs.values().size() > existing.size()) {
                 fresh = valueSetCandidates(context, *image, eval, ops[0]);
+              } else if (targetVs.isTop()) {
+                fresh = pathEvalCandidates(pathExplorer, terminator.va);
               }
             }
             if (!fresh.empty()) {

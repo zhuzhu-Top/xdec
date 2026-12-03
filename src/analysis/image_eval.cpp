@@ -123,33 +123,35 @@ void ImageEval::ensureStackCache() {
       stackCache_.opIndexInBlock.emplace(oid.index(), idx);
       const il::Op& op = function_.op(oid);
       const auto operands = function_.operands(op);
-      if (!stackCache_.hasDynamicSpEscape) {
-        const auto checkExpr = [&](il::ExprId e) {
-          if (stackCache_.frame->classify(e).kind != AddressKind::Other) {
-            return;
+      const auto checkExpr = [&](il::ExprId e) {
+        if (stackCache_.frame->classify(e).kind != AddressKind::Other) {
+          return;
+        }
+        if (!stackCache_.frame->exactStackPhiDeltas(e).empty()) {
+          return;
+        }
+        if (const auto lb = stackCache_.frame->lowerBoundedStackDelta(e); lb.has_value()) {
+          auto it = stackCache_.blockMinDynDelta.find(bid.index());
+          if (it == stackCache_.blockMinDynDelta.end() || *lb < it->second) {
+            stackCache_.blockMinDynDelta[bid.index()] = *lb;
           }
-          if (!stackCache_.frame->exactStackPhiDeltas(e).empty()) {
-            return;
-          }
-          if (const auto lb = stackCache_.frame->lowerBoundedStackDelta(e); lb.has_value()) {
-            stackCache_.minDynamicDelta =
-                stackCache_.hasDynamicBound ? std::min(stackCache_.minDynamicDelta, *lb) : *lb;
-            stackCache_.hasDynamicBound = true;
-          } else if (stackCache_.frame->mayDeriveSpPointer(e)) {
-            stackCache_.hasDynamicSpEscape = true;
-          }
-        };
-        if (op.code == il::OpCode::Store && !operands.empty()) {
-          checkExpr(operands[0]);
-          if (!stackCache_.hasDynamicSpEscape && operands.size() >= 2 &&
-              function_.expr(operands[1]).type.bits() == 64) {
-            checkExpr(operands[1]);
-          }
-        } else if (op.code == il::OpCode::Call) {
-          for (std::size_t i = 1; i < operands.size() && !stackCache_.hasDynamicSpEscape; ++i) {
-            if (function_.expr(operands[i]).type.bits() == 64) {
-              checkExpr(operands[i]);
-            }
+        } else if (stackCache_.frame->mayDeriveSpPointer(e)) {
+          stackCache_.dynEscapeBlocks.insert(bid.index());
+        }
+      };
+      if (op.code == il::OpCode::Store && !operands.empty()) {
+        checkExpr(operands[0]);
+        const AddressInfo dstInfo = stackCache_.frame->classify(operands[0]);
+        const bool dstUnescapedStack =
+            dstInfo.kind == AddressKind::StackSlot && !stackCache_.escapes->isEscaped(dstInfo.delta);
+        if (!dstUnescapedStack && operands.size() >= 2 &&
+            function_.expr(operands[1]).type.bits() == 64) {
+          checkExpr(operands[1]);
+        }
+      } else if (op.code == il::OpCode::Call) {
+        for (std::size_t i = 1; i < operands.size(); ++i) {
+          if (function_.expr(operands[i]).type.bits() == 64) {
+            checkExpr(operands[i]);
           }
         }
       }
@@ -185,19 +187,6 @@ ValueSet ImageEval::evalUnescapedStackLoad(il::ValueId loadVal, il::OpId loadOp,
       info.delta > -static_cast<int64_t>(size)) {
     return ValueSet::top();
   }
-  // Ensure no byte of [delta, delta + size) falls inside any escaped region
-  // or at/above any lower-bounded dynamic stack address.
-  const int64_t slotEnd = info.delta + static_cast<int64_t>(size);
-  if (stackCache_.hasDynamicBound && slotEnd > stackCache_.minDynamicDelta) {
-    return ValueSet::top();
-  }
-  for (const StackEscapeRegion& reg : stackCache_.escapes->regions()) {
-    const int64_t regEnd = reg.baseDelta + static_cast<int64_t>(reg.sizeBytes);
-    if (info.delta < regEnd && reg.baseDelta < slotEnd) {
-      return ValueSet::top();
-    }
-  }
-
   const il::BlockId loadBlock = function_.value(loadVal).block;
   if (!loadBlock.valid() || !stackCache_.dominators->reachable(loadBlock)) {
     return ValueSet::top();
@@ -207,26 +196,91 @@ ValueSet ImageEval::evalUnescapedStackLoad(il::ValueId loadVal, il::OpId loadOp,
     return ValueSet::top();
   }
 
-  const StackSpillCache::StoreRec* uniqueStore = nullptr;
+  // Flow-sensitive backward reachability from `loadBlock`: only dynamic sp
+  // escapes / lower-bounded dynamic writes in blocks that can reach `loadBlock`
+  // can possibly execute before `loadOp` and alias `[delta, delta + size)`.
+  std::unordered_set<uint32_t> canReachLoad;
+  std::vector<il::BlockId> bwork{loadBlock};
+  canReachLoad.insert(loadBlock.index());
+  while (!bwork.empty()) {
+    const il::BlockId cur = bwork.back();
+    bwork.pop_back();
+    for (const il::BlockId pred : function_.block(cur).predecessors) {
+      if (stackCache_.dominators->reachable(pred) && canReachLoad.insert(pred.index()).second) {
+        bwork.push_back(pred);
+      }
+    }
+  }
+
+  const int64_t slotEnd = info.delta + static_cast<int64_t>(size);
+  for (const uint32_t bIdx : canReachLoad) {
+    if (stackCache_.dynEscapeBlocks.contains(bIdx)) {
+      return ValueSet::top();
+    }
+    if (const auto it = stackCache_.blockMinDynDelta.find(bIdx);
+        it != stackCache_.blockMinDynDelta.end() && slotEnd > it->second) {
+      return ValueSet::top();
+    }
+  }
+  for (const StackEscapeRegion& reg : stackCache_.escapes->regions()) {
+    const int64_t regEnd = reg.baseDelta + static_cast<int64_t>(reg.sizeBytes);
+    if (info.delta < regEnd && reg.baseDelta < slotEnd) {
+      return ValueSet::top();
+    }
+  }
+
+  // Collect all stores to this unescaped slot that can actually reach
+  // `loadOp` (ignoring stores on unreachable/post-exit branches). Requiring
+  // reachability rather than strict static dominance handles local variables
+  // written before jumping through a shared inlined subroutine (`b22 -> memcpy
+  // -> ret_dispatch -> b24`) where the merged return dispatcher breaks strict
+  // static dominance even though every defined runtime execution initializes
+  // the slot via one of its reaching stores.
+  std::vector<const StackSpillCache::StoreRec*> matching;
   for (const auto& store : stackCache_.stores) {
     if (stackCache_.frame->mayAlias(store.addr, store.size, addr, size) == AliasResult::No) {
       continue;
     }
-    if (uniqueStore != nullptr) {
-      return ValueSet::top();  // multiple overlapping stores: stay conservative
+    if (!canReachLoad.contains(store.block.index())) {
+      continue;
     }
-    uniqueStore = &store;
+    if (store.block == loadBlock && store.opIndex >= loadIdxIt->second) {
+      continue;
+    }
+    if (store.delta != info.delta || store.size < size) {
+      return ValueSet::top();  // partial/misaligned overlap: stay conservative
+    }
+    matching.push_back(&store);
+    if (matching.size() > 16) {
+      return ValueSet::top();
+    }
   }
-  if (uniqueStore == nullptr || uniqueStore->delta != info.delta || uniqueStore->size < size) {
+  if (matching.empty()) {
     return ValueSet::top();
   }
-  if (!stackCache_.dominators->dominates(uniqueStore->block, loadBlock)) {
-    return ValueSet::top();
+  if (matching.size() == 1) {
+    return map(eval(matching[0]->data), [](uint64_t v) { return v; }, loadType.bits());
   }
-  if (uniqueStore->block == loadBlock && uniqueStore->opIndex >= loadIdxIt->second) {
-    return ValueSet::top();
+  // Multi-store union over an unescaped slot (e.g. a subroutine return-address
+  // spill written by multiple callers before jumping to a shared helper):
+  // seed `valueMemo_[loadVal] = top()` during recursive evaluation so any
+  // self-referential loop counter (`slot = load(slot) + 1`) immediately yields
+  // `top()`, while `.rodata`-loaded return addresses (`sub(load(const), 8)`)
+  // evaluate cleanly to their exact concrete VAs.
+  valueMemo_.emplace(loadVal, ValueSet::top());
+  ValueSet out = ValueSet::empty();
+  for (const auto* s : matching) {
+    const ValueSet sv = eval(s->data);
+    if (sv.isTop() || sv.values().empty()) {
+      valueMemo_.erase(loadVal);
+      return ValueSet::top();
+    }
+    for (const uint64_t v : sv.values()) {
+      out.insert(maskTo(loadType.bits(), v));
+    }
   }
-  return map(eval(uniqueStore->data), [](uint64_t v) { return v; }, loadType.bits());
+  valueMemo_.erase(loadVal);
+  return out;
 }
 
 ValueSet ImageEval::evalCallSiteFactLoad(il::ValueId loadVal, il::OpId loadOp,

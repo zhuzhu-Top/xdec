@@ -26,6 +26,7 @@
 #include <optional>
 #include <span>
 #include <unordered_map>
+#include <unordered_set>
 #include <vector>
 
 #include "xdec/analysis/callsite_facts.h"
@@ -121,8 +122,8 @@ class ImageEval {
     };
     bool initialized = false;
     bool hasDynamicSpEscape = false;
-    bool hasDynamicBound = false;
-    int64_t minDynamicDelta = 0;
+    std::unordered_set<uint32_t> dynEscapeBlocks;
+    std::unordered_map<uint32_t, int64_t> blockMinDynDelta;
     std::optional<StackFrame> frame;
     std::optional<Dominators> dominators;
     std::optional<StackEscapeMap> escapes;
