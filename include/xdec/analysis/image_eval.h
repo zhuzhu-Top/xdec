@@ -28,6 +28,7 @@
 #include <unordered_map>
 #include <vector>
 
+#include "xdec/analysis/callsite_facts.h"
 #include "xdec/analysis/dominators.h"
 #include "xdec/analysis/entry_reg.h"
 #include "xdec/analysis/stack_escape.h"
@@ -87,11 +88,13 @@ class ImageEval {
   /// every EntryReg leaf top, exactly as before this parameter existed.
   ImageEval(const il::Function& function, ByteReader reader,
             const EntryRegFacts* entryRegs = nullptr,
-            ImmutablePredicate immutable = {})
+            ImmutablePredicate immutable = {},
+            const CallSiteFacts* callSiteFacts = nullptr)
       : function_(function),
         reader_(std::move(reader)),
         entryRegs_(entryRegs),
-        immutable_(std::move(immutable)) {}
+        immutable_(std::move(immutable)),
+        callSiteFacts_(callSiteFacts) {}
 
   /// The values `id` can take, within the set bound. Memoised per call site;
   /// phi cycles contribute the empty set at the re-entry point (the cyclic
@@ -130,6 +133,8 @@ class ImageEval {
   void ensureStackCache();
   [[nodiscard]] ValueSet evalUnescapedStackLoad(il::ValueId loadVal, il::OpId loadOp,
                                                 il::ExprId addr, il::Type loadType);
+  [[nodiscard]] ValueSet evalCallSiteFactLoad(il::ValueId loadVal, il::OpId loadOp,
+                                              il::ExprId addr, il::Type loadType);
   [[nodiscard]] ValueSet evalValue(il::ValueId id);
   [[nodiscard]] ValueSet evalUnary(const il::Expr& expr);
   [[nodiscard]] ValueSet evalBinary(const il::Expr& expr);
@@ -168,6 +173,7 @@ class ImageEval {
   ByteReader reader_;
   const EntryRegFacts* entryRegs_ = nullptr;
   ImmutablePredicate immutable_;
+  const CallSiteFacts* callSiteFacts_ = nullptr;
   std::unordered_map<il::ExprId, uint64_t> exprOverrides_;
   std::unordered_map<il::ExprId, ValueSet> memo_;
   std::unordered_map<il::ValueId, ValueSet> valueMemo_;

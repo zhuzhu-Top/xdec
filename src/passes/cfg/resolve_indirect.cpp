@@ -74,7 +74,7 @@ class ResolveIndirect final : public pass::FunctionPass {
 
     il::Function& function = context.function();
     analysis::ImageEval eval(function, *image, context.entryRegFacts(),
-                             context.memoryFacts().immutable);
+                             context.memoryFacts().immutable, context.callSiteFacts());
     // One tree for the whole pass, matching the edges as they stand now: this
     // pass does not rebuild them until it is done, so the snapshot stays
     // consistent with what every query below sees. Targets set during this run

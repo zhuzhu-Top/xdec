@@ -321,6 +321,17 @@ struct BoolLeafFinder {
         b = function.blockAt(unmasked);
       }
     }
+    for (unsigned hop = 0; hop < 8 && b.valid(); ++hop) {
+      const il::Block& blk = function.block(b);
+      if (blk.ops.size() == 1 && function.op(blk.ops[0]).code == il::OpCode::Branch) {
+        const auto bt = function.targets(function.op(blk.ops[0]));
+        if (!bt.empty() && bt[0] != b) {
+          b = bt[0];
+          continue;
+        }
+      }
+      break;
+    }
     return b;
   };
 
@@ -381,6 +392,20 @@ struct BoolLeafFinder {
       if (decoded != va) {
         b = function.blockAt(decoded);
       }
+    }
+    for (unsigned hop = 0; hop < 8 && b.valid(); ++hop) {
+      if (b == resolvedTargets[0] || b == resolvedTargets[1]) {
+        return b;
+      }
+      const il::Block& blk = function.block(b);
+      if (blk.ops.size() == 1 && function.op(blk.ops[0]).code == il::OpCode::Branch) {
+        const auto bt = function.targets(function.op(blk.ops[0]));
+        if (!bt.empty() && bt[0] != b) {
+          b = bt[0];
+          continue;
+        }
+      }
+      break;
     }
     return b;
   };

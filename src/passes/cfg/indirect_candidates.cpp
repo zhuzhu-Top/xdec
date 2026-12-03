@@ -668,7 +668,7 @@ std::vector<uint64_t> keyedBaseCandidates(
 
       // Probe branch resolution under `K = kVal`.
       analysis::ImageEval probeEval(function, image, context.entryRegFacts(),
-                                    context.memoryFacts().immutable);
+                                    context.memoryFacts().immutable, context.callSiteFacts());
       probeEval.setExprOverride(anchor.keyExpr, kVal);
       std::vector<uint64_t> cands =
           tableCandidates(context, image, probeEval, dominators, blockId, targetExpr);

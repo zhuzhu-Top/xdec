@@ -635,4 +635,33 @@ TEST_CASE("an unescaped dominating stack spill slot forwards across a call",
   CHECK_FALSE(sawLoad);
 }
 
+TEST_CASE("same-block unescaped spill slot forwards across an intra-block call",
+          "[passes][stackprop]") {
+  Builder b;
+  const BlockId entry = b.block(0x1000);
+  const BlockId tail = b.block(0x1020);
+
+  b.prologue(entry);
+  // Store a spill constant at sp+8 (below escaped slot sp+32), call, then reload in the same block.
+  b.function.appendStore(entry, 0x1004, Type::integer(32), b.spPlus(entry, 8, 0x1004),
+                         b.function.constant(Type::integer(32), 0x1d71));
+  b.function.appendWriteReg(entry, 0x1006, b.reg("x0"), b.spPlus(entry, 32, 0x1006));
+  b.function.appendCall(entry, 0x1008, b.i64(0x8000));
+  const ExprId reloaded = b.function.valueRef(
+      b.function.appendLoad(entry, 0x100c, Type::integer(32), b.spPlus(entry, 8, 0x100c)));
+  b.function.appendStore(entry, 0x1010, Type::integer(32), b.i64(0x9000), reloaded);
+  b.function.appendBranch(entry, 0x1014, tail);
+  b.function.appendReturn(tail, 0x1020);
+
+  b.atCfg();
+  runToSsa(b.function);
+  REQUIRE(verifiesCleanAt(b.function, Maturity::Ssa));
+
+  bool sawLoad = false;
+  for (const il::OpId opId : b.function.block(entry).ops) {
+    sawLoad = sawLoad || b.function.op(opId).code == OpCode::Load;
+  }
+  CHECK_FALSE(sawLoad);
+}
+
 }  // namespace

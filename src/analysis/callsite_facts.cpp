@@ -387,7 +387,7 @@ struct ByteRange {
       const int64_t relOff = st.storeDelta - pa.spDelta;
       if (relOff >= 0 && relOff < 0x10000) {
         facts.addMemFact(ArgMemFact{pa.regName, std::nullopt, relOff, st.widthBits, abstracted,
-                                    !isStackRangeEscaped(pa.spDelta)});
+                                    !isStackRangeEscaped(pa.spDelta), {}});
       }
     }
 
@@ -397,7 +397,7 @@ struct ByteRange {
       const int64_t fieldOff = st.storeDelta - nl.targetSubDelta;
       if (fieldOff >= 0 && fieldOff < 0x10000) {
         facts.addMemFact(ArgMemFact{nl.regName, nl.ptrOff, fieldOff, st.widthBits, abstracted,
-                                    nl.isUnescaped});
+                                    nl.isUnescaped, {}});
       }
     }
   }
@@ -533,18 +533,55 @@ CallSiteFacts extractCallSiteFactsForCallee(const il::Function& caller, uint64_t
 }
 
 CallSiteFacts intersectCallSiteFacts(const CallSiteFacts& a, const CallSiteFacts& b) {
+  constexpr std::size_t kMaxValueSetFact = 8;
   CallSiteFacts out(a.arena().arch(), a.arena().registers());
+  const auto extractConstSet = [](const CallSiteFacts& f, const ArgMemFact& mf,
+                                  std::vector<uint64_t>& dst) -> bool {
+    if (!mf.valueSet.empty()) {
+      dst = mf.valueSet;
+      return true;
+    }
+    uint64_t c = 0;
+    if (mf.expr.valid() && f.arena().asConstant(mf.expr, c)) {
+      dst = {c};
+      return true;
+    }
+    return false;
+  };
   for (const ArgMemFact& mf : a.memFacts()) {
     const ArgMemFact* other = b.findMemFact(mf.argRegName, mf.offset, mf.widthBits, mf.derefOffset);
     if (other == nullptr) {
       continue;
     }
-    if (il::printExpr(a.arena(), mf.expr) != il::printExpr(b.arena(), other->expr)) {
+    const bool unescaped = mf.isUnescapedCallerStack && other->isUnescapedCallerStack;
+    if (mf.expr.valid() && other->expr.valid() &&
+        il::printExpr(a.arena(), mf.expr) == il::printExpr(b.arena(), other->expr)) {
+      if (const il::ExprId cloned = a.cloneInto(mf.expr, out.arena()); cloned.valid()) {
+        out.addMemFact(
+            ArgMemFact{mf.argRegName, mf.derefOffset, mf.offset, mf.widthBits, cloned, unescaped, {}});
+      }
       continue;
     }
-    if (const il::ExprId cloned = a.cloneInto(mf.expr, out.arena()); cloned.valid()) {
-      out.addMemFact(ArgMemFact{mf.argRegName, mf.derefOffset, mf.offset, mf.widthBits, cloned,
-                                mf.isUnescapedCallerStack && other->isUnescapedCallerStack});
+    // Sound finite-set join across call sites passing distinct concrete
+    // scalar constants (e.g. a multi-opcode dispatcher).
+    std::vector<uint64_t> sa;
+    std::vector<uint64_t> sb;
+    if (extractConstSet(a, mf, sa) && extractConstSet(b, *other, sb)) {
+      std::vector<uint64_t> merged = std::move(sa);
+      for (const uint64_t v : sb) {
+        if (std::find(merged.begin(), merged.end(), v) == merged.end()) {
+          merged.push_back(v);
+        }
+      }
+      if (merged.size() == 1) {
+        const il::ExprId cExpr = out.arena().constant(il::Type::integer(mf.widthBits), merged[0]);
+        out.addMemFact(
+            ArgMemFact{mf.argRegName, mf.derefOffset, mf.offset, mf.widthBits, cExpr, unescaped, {}});
+      } else if (merged.size() >= 2 && merged.size() <= kMaxValueSetFact) {
+        std::sort(merged.begin(), merged.end());
+        out.addMemFact(ArgMemFact{mf.argRegName, mf.derefOffset, mf.offset, mf.widthBits,
+                                  il::ExprId{}, unescaped, std::move(merged)});
+      }
     }
   }
   for (const ArgRegFact& rf : a.regFacts()) {
@@ -571,10 +608,22 @@ std::string callSiteFactsFingerprint(const CallSiteFacts& facts) {
   for (const ArgMemFact& mf : facts.memFacts()) {
     const std::string derefTag =
         mf.derefOffset.has_value() ? ("*+" + std::to_string(*mf.derefOffset) + "->") : "";
+    std::string valStr;
+    if (mf.expr.valid()) {
+      valStr = il::printExpr(facts.arena(), mf.expr);
+    } else if (!mf.valueSet.empty()) {
+      valStr = "{";
+      for (std::size_t i = 0; i < mf.valueSet.size(); ++i) {
+        if (i > 0) {
+          valStr += ",";
+        }
+        valStr += std::to_string(mf.valueSet[i]);
+      }
+      valStr += "}";
+    }
     parts.push_back("M:" + mf.argRegName + derefTag + "+" + std::to_string(mf.offset) + ":" +
                     std::to_string(mf.widthBits) + ":" +
-                    (mf.isUnescapedCallerStack ? "1" : "0") + "=" +
-                    il::printExpr(facts.arena(), mf.expr));
+                    (mf.isUnescapedCallerStack ? "1" : "0") + "=" + valStr);
   }
   std::sort(parts.begin(), parts.end());
   std::string out;

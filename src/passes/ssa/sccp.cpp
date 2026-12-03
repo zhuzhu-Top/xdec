@@ -745,6 +745,27 @@ class Sccp {
     const auto inTargets = [&](il::BlockId blk) -> bool {
       return blk.valid() && std::find(targets.begin(), targets.end(), blk) != targets.end();
     };
+    // `trampoline-fold` rewires branch targets past 1-op unconditional Branch
+    // trampolines (leaving the trampoline block intact), so chase through any
+    // trampoline block when matching a table entry VA against `targets`.
+    const auto resolveBlock = [&](uint64_t va) -> il::BlockId {
+      il::BlockId blk = function_.blockAt(va);
+      for (unsigned hop = 0; hop < 8 && blk.valid(); ++hop) {
+        if (inTargets(blk)) {
+          return blk;
+        }
+        const il::Block& b = function_.block(blk);
+        if (b.ops.size() == 1 && function_.op(b.ops[0]).code == il::OpCode::Branch) {
+          const auto bt = function_.targets(function_.op(b.ops[0]));
+          if (!bt.empty() && bt[0] != blk) {
+            blk = bt[0];
+            continue;
+          }
+        }
+        break;
+      }
+      return blk;
+    };
 
     // 1. Direct constant resolution (e.g. jump-table with constant index).
     const Cell direct = evaluateTarget(targetExpr, active);
@@ -752,7 +773,7 @@ class Sccp {
       return;  // Wait for Unknown value leaf to settle via ssaWork_.
     }
     if (direct.kind == Cell::Kind::Const) {
-      const il::BlockId blk = function_.blockAt(direct.value);
+      const il::BlockId blk = resolveBlock(direct.value);
       if (inTargets(blk)) {
         // Even when the branch condition currently evaluates to Const (e.g. a
         // counted loop on its first optimistic iteration before the counter Phi
@@ -799,8 +820,8 @@ class Sccp {
         }
         if (cellT.kind == Cell::Kind::Const && cellF.kind == Cell::Kind::Const &&
             cellT.value != cellF.value) {
-          const il::BlockId blkT = function_.blockAt(cellT.value);
-          const il::BlockId blkF = function_.blockAt(cellF.value);
+          const il::BlockId blkT = resolveBlock(cellT.value);
+          const il::BlockId blkF = resolveBlock(cellF.value);
           const bool hasT = inTargets(blkT);
           const bool hasF = inTargets(blkF);
           if (hasT || hasF) {

@@ -260,4 +260,27 @@ TEST_CASE("CallSiteFacts extracts and folds 2-level nested caller stack-struct f
   CHECK(val == 0x1a33ULL);
 }
 
+TEST_CASE("intersectCallSiteFacts joins distinct concrete constant opcodes into a finite valueSet",
+          "[analysis][callsite-facts]") {
+  const auto regs = xdec::test::arm64Registers();
+  const Type u32 = Type::integer(32);
+
+  CallSiteFacts a(Arch::AArch64, regs);
+  a.addMemFact(xdec::analysis::ArgMemFact{"x0", 0, 0, 32, a.arena().constant(u32, 0x1431), true, {}});
+  CallSiteFacts b(Arch::AArch64, regs);
+  b.addMemFact(xdec::analysis::ArgMemFact{"x0", 0, 0, 32, b.arena().constant(u32, 0x1d71), true, {}});
+  CallSiteFacts c(Arch::AArch64, regs);
+  c.addMemFact(xdec::analysis::ArgMemFact{"x0", 0, 0, 32, c.arena().constant(u32, 0x12dd), true, {}});
+
+  const CallSiteFacts ab = xdec::analysis::intersectCallSiteFacts(a, b);
+  const CallSiteFacts abc = xdec::analysis::intersectCallSiteFacts(ab, c);
+  const xdec::analysis::ArgMemFact* mf = abc.findMemFact("x0", 0, 32, /*derefOffset=*/0);
+  REQUIRE(mf != nullptr);
+  CHECK_FALSE(mf->expr.valid());
+  REQUIRE(mf->valueSet.size() == 3);
+  CHECK(mf->valueSet[0] == 0x12ddULL);
+  CHECK(mf->valueSet[1] == 0x1431ULL);
+  CHECK(mf->valueSet[2] == 0x1d71ULL);
+}
+
 }  // namespace

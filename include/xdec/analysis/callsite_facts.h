@@ -44,6 +44,10 @@ struct ArgMemFact {
   /// escape prior to the call site, so sub-calls in the callee that do not
   /// receive a pointer derived from `argRegName` cannot clobber this field.
   bool isUnescapedCallerStack = false;
+  /// When multiple call sites pass a small finite set of concrete scalar
+  /// constants (e.g. a multi-opcode dispatcher called with `{0x1431, 0x1d71, 0x12dd}`),
+  /// `expr` is invalid and `valueSet` stores the deduplicated sorted set (2..8 values).
+  std::vector<uint64_t> valueSet;
 };
 
 /// A provably known scalar argument register value passed at the call site.

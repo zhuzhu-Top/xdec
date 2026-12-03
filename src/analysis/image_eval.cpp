@@ -229,6 +229,112 @@ ValueSet ImageEval::evalUnescapedStackLoad(il::ValueId loadVal, il::OpId loadOp,
   return map(eval(uniqueStore->data), [](uint64_t v) { return v; }, loadType.bits());
 }
 
+ValueSet ImageEval::evalCallSiteFactLoad(il::ValueId loadVal, il::OpId loadOp,
+                                         il::ExprId addr, il::Type loadType) {
+  if (callSiteFacts_ == nullptr || callSiteFacts_->memFacts().empty() ||
+      !loadType.isScalarInteger() || !widthOk(loadType.bits())) {
+    return ValueSet::top();
+  }
+  const il::BlockId loadBlock = function_.value(loadVal).block;
+  if (!loadBlock.valid() || loadBlock != function_.entryBlock()) {
+    return ValueSet::top();
+  }
+  // Sound entry-block guard: no preceding Call, Intrinsic, or non-stack Store
+  // before `loadOp` in the entry block may have overwritten caller memory.
+  ensureStackCache();
+  for (const il::OpId oid : function_.block(loadBlock).ops) {
+    if (oid == loadOp) {
+      break;
+    }
+    const il::Op& op = function_.op(oid);
+    if (op.code == il::OpCode::Call || op.code == il::OpCode::Intrinsic ||
+        op.code == il::OpCode::Unimplemented) {
+      return ValueSet::top();
+    }
+    if (op.code == il::OpCode::Store) {
+      const auto ops = function_.operands(op);
+      if (ops.empty() || !stackCache_.frame.has_value() ||
+          stackCache_.frame->classify(ops[0]).kind != AddressKind::StackSlot) {
+        return ValueSet::top();
+      }
+    }
+  }
+
+  auto matchRegOff = [&](il::ExprId id, il::RegId& outReg, int64_t& outOff) -> bool {
+    const il::Expr& e = function_.expr(id);
+    if (e.op == il::ExprOp::EntryReg) {
+      outReg = il::RegId{static_cast<uint32_t>(e.immediate)};
+      outOff = 0;
+      return outReg.valid();
+    }
+    if ((e.op == il::ExprOp::Add || e.op == il::ExprOp::Sub) && e.operandCount == 2) {
+      uint64_t c = 0;
+      if (function_.asConstant(e.operands[1], c) &&
+          function_.expr(e.operands[0]).op == il::ExprOp::EntryReg) {
+        outReg = il::RegId{static_cast<uint32_t>(function_.expr(e.operands[0]).immediate)};
+        outOff = e.op == il::ExprOp::Add ? static_cast<int64_t>(c) : -static_cast<int64_t>(c);
+        return outReg.valid();
+      }
+      if (e.op == il::ExprOp::Add && function_.asConstant(e.operands[0], c) &&
+          function_.expr(e.operands[1]).op == il::ExprOp::EntryReg) {
+        outReg = il::RegId{static_cast<uint32_t>(function_.expr(e.operands[1]).immediate)};
+        outOff = static_cast<int64_t>(c);
+        return outReg.valid();
+      }
+    }
+    return false;
+  };
+
+  il::RegId baseReg;
+  std::optional<int64_t> derefOff;
+  int64_t loadOff = 0;
+  bool matched = matchRegOff(addr, baseReg, loadOff);
+  if (!matched) {
+    // 2-level dereference: `*(entry(argReg) + ptrOff) + loadOff`.
+    il::ExprId ptrExpr = addr;
+    const il::Expr& ae = function_.expr(addr);
+    if ((ae.op == il::ExprOp::Add || ae.op == il::ExprOp::Sub) && ae.operandCount == 2) {
+      uint64_t c = 0;
+      if (function_.asConstant(ae.operands[1], c)) {
+        ptrExpr = ae.operands[0];
+        loadOff = ae.op == il::ExprOp::Add ? static_cast<int64_t>(c) : -static_cast<int64_t>(c);
+      } else if (ae.op == il::ExprOp::Add && function_.asConstant(ae.operands[0], c)) {
+        ptrExpr = ae.operands[1];
+        loadOff = static_cast<int64_t>(c);
+      }
+    }
+    const il::Expr& pe = function_.expr(ptrExpr);
+    if (pe.op == il::ExprOp::Value) {
+      const il::ValueId vid{static_cast<uint32_t>(pe.immediate)};
+      if (function_.hasValue(vid) && function_.hasOp(function_.value(vid).definition)) {
+        const il::Op& def = function_.op(function_.value(vid).definition);
+        if (def.code == il::OpCode::Load && def.type.bits() == 64) {
+          const auto defOps = function_.operands(def);
+          int64_t pOff = 0;
+          if (!defOps.empty() && matchRegOff(defOps[0], baseReg, pOff)) {
+            derefOff = pOff;
+            matched = true;
+          }
+        }
+      }
+    }
+  }
+  if (!matched || !function_.registers().contains(baseReg)) {
+    return ValueSet::top();
+  }
+  const std::string_view regName = function_.registers().nameOf(baseReg);
+  const ArgMemFact* fact =
+      callSiteFacts_->findMemFact(regName, loadOff, loadType.bits(), derefOff);
+  if (fact == nullptr || fact->valueSet.empty()) {
+    return ValueSet::top();
+  }
+  ValueSet out = ValueSet::empty();
+  for (const uint64_t v : fact->valueSet) {
+    out.insert(maskTo(loadType.bits(), v));
+  }
+  return out;
+}
+
 ValueSet ImageEval::eval(il::ExprId id) {
   if (const auto ov = exprOverrides_.find(id); ov != exprOverrides_.end()) {
     const unsigned width = function_.expr(id).type.bits();
@@ -328,6 +434,9 @@ ValueSet ImageEval::evalValue(il::ValueId id) {
     result = loadFrom(eval(operands[0]), loadType);
     if (result.isTop()) {
       result = evalUnescapedStackLoad(id, info.definition, operands[0], loadType);
+    }
+    if (result.isTop()) {
+      result = evalCallSiteFactLoad(id, info.definition, operands[0], loadType);
     }
   }
   // Call results, register reads, and anything else: top.

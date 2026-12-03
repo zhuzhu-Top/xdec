@@ -207,7 +207,7 @@ class FoldResolvedBranch final : public pass::FunctionPass {
           function.targets(terminator).size() > 1) {
         if (!eval.has_value()) {
           eval.emplace(function, *image, context.entryRegFacts(),
-                       context.memoryFacts().immutable);
+                       context.memoryFacts().immutable, context.callSiteFacts());
         }
         const auto curTargets = function.targets(terminator);
         const std::vector<il::BlockId> oldTargets(curTargets.begin(), curTargets.end());
@@ -236,7 +236,7 @@ class FoldResolvedBranch final : public pass::FunctionPass {
         if (image != nullptr && !function.operands(terminator).empty()) {
           if (!eval.has_value()) {
             eval.emplace(function, *image, context.entryRegFacts(),
-                       context.memoryFacts().immutable);
+                       context.memoryFacts().immutable, context.callSiteFacts());
           }
           const auto singleVal = [&eval](il::ExprId id) -> std::optional<uint64_t> {
             const analysis::ValueSet vs = eval->eval(id);
@@ -276,7 +276,7 @@ class FoldResolvedBranch final : public pass::FunctionPass {
       if (targets.size() == 2 && image != nullptr && !function.operands(terminator).empty()) {
         if (!eval.has_value()) {
           eval.emplace(function, *image, context.entryRegFacts(),
-                       context.memoryFacts().immutable);
+                       context.memoryFacts().immutable, context.callSiteFacts());
         }
         const il::ExprId targetExpr = function.operands(terminator)[0];
         if (const auto folded =

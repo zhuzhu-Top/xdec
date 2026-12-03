@@ -3,21 +3,36 @@
 #include "xdec/passes/stack_prop.h"
 
 #include <algorithm>
+#include <string_view>
 #include <unordered_map>
 #include <unordered_set>
 #include <utility>
 #include <vector>
 
+#include "xdec/analysis/call_abi.h"
 #include "xdec/analysis/dominators.h"
 #include "xdec/analysis/stack_escape.h"
 #include "xdec/analysis/stack_frame.h"
 #include "xdec/il/function.h"
 
+#include "common/call_names.h"
 #include "common/transform.h"
 
 namespace xdec::passes {
 
 namespace {
+
+/// Standard C/POSIX/Darwin/C++ heap allocation functions whose return pointer
+/// is strictly disjoint from the caller's stack frame.
+[[nodiscard]] bool isHeapAllocatorName(std::string_view name) noexcept {
+  if (!name.empty() && name.front() == '_') {
+    name.remove_prefix(1);
+  }
+  return name == "malloc" || name == "calloc" || name == "realloc" || name == "valloc" ||
+         name == "aligned_alloc" || name == "strdup" || name == "strndup" ||
+         name == "malloc_zone_malloc" || name == "malloc_zone_calloc" ||
+         name == "malloc_zone_realloc" || name == "_Znwm" || name == "_Znam";
+}
 
 [[nodiscard]] bool allValuesLiveAndDominate(
     const il::Function& function, il::ExprId root, const analysis::Dominators& dominators,
@@ -65,8 +80,10 @@ struct MemSource {
 
 class StackProp {
  public:
-  explicit StackProp(il::Function& function)
-      : function_(function), frame_(analysis::StackFrame::compute(function)) {
+  explicit StackProp(il::Function& function, analysis::CallNameSources nameSources = {})
+      : function_(function),
+        nameSources_(std::move(nameSources)),
+        frame_(analysis::StackFrame::compute(function)) {
     spLeaf_ = frame_.stackPointer().valid() ? function_.entryReg(frame_.stackPointer())
                                             : il::ExprId{};
   }
@@ -307,6 +324,9 @@ class StackProp {
           const analysis::AddressInfo info = frame_.classify(operands[0]);
           const unsigned size = op.type.bits() / 8;
           if (info.kind == analysis::AddressKind::Other) {
+            if (isProvablyNonStackPointer(operands[0])) {
+              continue;
+            }
             auto phiDeltas = frame_.exactStackPhiDeltas(operands[0]);
             const auto lb =
                 phiDeltas.empty() ? frame_.lowerBoundedStackDelta(operands[0]) : std::nullopt;
@@ -443,21 +463,26 @@ class StackProp {
 
     for (const StackStoreInfo& store : stores) {
       const auto loadIt = loadsByAddr.find(store.address);
-      if (loadIt == loadsByAddr.end() || dominators.children(store.blockId).empty()) {
+      if (loadIt == loadsByAddr.end()) {
         continue;
       }
 
-      // Check whether at least one candidate load is strictly dominated by this
-      // store before running any dataflow.
-      bool anyDominatedLoad = false;
+      // Check whether at least one candidate load is in the same block after
+      // `store` (e.g. an unescaped spill read after an intervening call that
+      // `walkBlock` conservatively dropped) or strictly dominated by `store`.
+      bool anySameBlockLoad = false;
+      bool anyCrossBlockLoad = false;
       for (const StackLoadInfo& load : loadIt->second) {
-        if (!pendingRemoved.contains(load.result) &&
-            dominators.strictlyDominates(store.blockId, load.blockId)) {
-          anyDominatedLoad = true;
-          break;
+        if (pendingRemoved.contains(load.result)) {
+          continue;
+        }
+        if (load.blockId == store.blockId && load.opIndex > store.opIndex) {
+          anySameBlockLoad = true;
+        } else if (dominators.strictlyDominates(store.blockId, load.blockId)) {
+          anyCrossBlockLoad = true;
         }
       }
-      if (!anyDominatedLoad) {
+      if (!anySameBlockLoad && !anyCrossBlockLoad) {
         continue;
       }
 
@@ -468,6 +493,45 @@ class StackProp {
 
       const bool spareOtherStores =
           isUnescapedSpillSlot(store.blockId, store.opIndex, store.delta, store.size);
+      const il::Type sourceType = function_.expr(store.data).type;
+
+      // Forward same-block loads strictly after `store` when no intervening
+      // event in `store.blockId` clobbers the slot (allows unescaped spills to
+      // survive intra-block calls).
+      if (anySameBlockLoad) {
+        for (const StackLoadInfo& load : loadIt->second) {
+          if (pendingRemoved.contains(load.result) || load.blockId != store.blockId ||
+              load.opIndex <= store.opIndex) {
+            continue;
+          }
+          bool killed = false;
+          for (const MemEvent& ev : blockEvents[store.blockId.index()]) {
+            if (ev.opIndex > store.opIndex && ev.opIndex < load.opIndex &&
+                eventClobbers(ev, store.address, store.delta, store.size, spareOtherStores)) {
+              killed = true;
+              break;
+            }
+          }
+          if (killed) {
+            continue;
+          }
+          if (sourceType == load.type) {
+            domSubst.set(load.result, store.data);
+          } else if (sourceType.isScalarInteger() && load.type.isScalarInteger() &&
+                     sourceType.bits() > load.type.bits()) {
+            domSubst.set(load.result,
+                         function_.cast(il::ExprOp::Trunc, load.type, store.data));
+          } else {
+            continue;
+          }
+          pendingRemoved.insert(load.result);
+          domForwarded.push_back({load.blockId, load.opId});
+        }
+      }
+
+      if (!anyCrossBlockLoad || dominators.children(store.blockId).empty()) {
+        continue;
+      }
 
       // The store must survive to the end of its own block.
       bool killedAfterStore = false;
@@ -524,7 +588,6 @@ class StackProp {
         }
       }
 
-      const il::Type sourceType = function_.expr(store.data).type;
       for (const StackLoadInfo& load : loadIt->second) {
         if (pendingRemoved.contains(load.result) ||
             !dominators.strictlyDominates(store.blockId, load.blockId)) {
@@ -676,7 +739,65 @@ class StackProp {
     return true;
   }
 
+  /// True when `addr` is provably a heap allocation or null/global pointer
+  /// (and therefore cannot alias any local stack slot in the caller's frame).
+  [[nodiscard]] bool isProvablyNonStackPointer(il::ExprId addr) const {
+    std::unordered_set<uint32_t> active;
+    return isProvablyNonStackPointerRec(addr, active, 0);
+  }
+
+  [[nodiscard]] bool isProvablyNonStackPointerRec(il::ExprId addr,
+                                                  std::unordered_set<uint32_t>& active,
+                                                  unsigned depth) const {
+    if (!addr.valid() || depth > 12 || !active.insert(addr.index()).second) {
+      return false;
+    }
+    const il::Expr& expr = function_.expr(addr);
+    bool ok = false;
+    if (expr.op == il::ExprOp::Const) {
+      ok = true;
+    } else if (expr.op == il::ExprOp::Value) {
+      const il::ValueId vid{static_cast<uint32_t>(expr.immediate)};
+      if (function_.hasValue(vid) && function_.hasOp(function_.value(vid).definition)) {
+        const il::Op& def = function_.op(function_.value(vid).definition);
+        if (def.code == il::OpCode::Call) {
+          const auto ops = function_.operands(def);
+          if (!ops.empty()) {
+            const auto name = analysis::callTargetName(function_, ops[0], nameSources_);
+            ok = name.has_value() && isHeapAllocatorName(*name);
+          }
+        } else if (def.code == il::OpCode::Phi) {
+          const auto ops = function_.operands(def);
+          bool anyArm = false;
+          bool allNonStack = true;
+          for (const il::ExprId arm : ops) {
+            if (arm == addr) {
+              continue;
+            }
+            anyArm = true;
+            if (!isProvablyNonStackPointerRec(arm, active, depth + 1)) {
+              allNonStack = false;
+              break;
+            }
+          }
+          ok = anyArm && allNonStack;
+        }
+      }
+    } else if ((expr.op == il::ExprOp::Add || expr.op == il::ExprOp::Sub) &&
+               expr.operandCount == 2 && !frame_.mayDeriveSpPointer(addr)) {
+      if (isProvablyNonStackPointerRec(expr.operands[0], active, depth + 1)) {
+        ok = true;
+      } else if (expr.op == il::ExprOp::Add &&
+                 isProvablyNonStackPointerRec(expr.operands[1], active, depth + 1)) {
+        ok = true;
+      }
+    }
+    active.erase(addr.index());
+    return ok;
+  }
+
   il::Function& function_;
+  analysis::CallNameSources nameSources_;
   analysis::StackFrame frame_;
   il::ExprId spLeaf_;
   ValueSubst subst_;
@@ -697,7 +818,7 @@ class StackPropPass final : public pass::FunctionPass {
         }()) {}
 
   Result<bool> run(pass::Context& context) override {
-    return StackProp(context.function()).run();
+    return StackProp(context.function(), callNameSources(context)).run();
   }
 };
 
