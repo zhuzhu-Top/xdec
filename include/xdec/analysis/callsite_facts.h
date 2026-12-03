@@ -36,6 +36,10 @@ struct ArgMemFact {
   int64_t offset = 0;
   unsigned widthBits = 0;
   il::ExprId expr;
+  /// True when the backing buffer is a caller-allocated stack slot that did not
+  /// escape prior to the call site, so sub-calls in the callee that do not
+  /// receive a pointer derived from `argRegName` cannot clobber this field.
+  bool isUnescapedCallerStack = false;
 };
 
 /// A provably known scalar argument register value passed at the call site.
@@ -89,5 +93,14 @@ class CallSiteFacts {
 [[nodiscard]] CallSiteFacts extractCallSiteFactsForCallee(const il::Function& caller,
                                                           uint64_t calleeVa,
                                                           const AbiSpec* explicitAbi = nullptr);
+
+/// Sound lattice meet: keeps only register and memory facts provably present
+/// with structurally identical expressions in both `a` and `b`.
+[[nodiscard]] CallSiteFacts intersectCallSiteFacts(const CallSiteFacts& a,
+                                                   const CallSiteFacts& b);
+
+/// Canonical string fingerprint of `facts`, used for fixed-point convergence
+/// checks in whole-program worklist iteration.
+[[nodiscard]] std::string callSiteFactsFingerprint(const CallSiteFacts& facts);
 
 }  // namespace xdec::analysis

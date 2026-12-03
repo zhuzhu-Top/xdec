@@ -150,8 +150,10 @@ TEST_CASE("CallSiteFacts respects clobbering stores and ordinary calls in callee
   const Type u64 = Type::integer(64);
   const ExprId x0 = callee.entryReg(callee.registers().find("x0"));
 
-  // An ordinary call clobbers caller-allocated buffer memory before the load.
-  callee.appendCall(b0, 0x2000, callee.constant(u64, 0x7777), Type::voidType());
+  // An ordinary call receiving `x0` clobbers caller-allocated buffer memory before the load.
+  const OpId callOp = callee.appendCall(b0, 0x2000, callee.constant(u64, 0x7777), Type::voidType());
+  const std::array<ExprId, 2> callArgs = {callee.constant(u64, 0x7777), x0};
+  callee.setOperands(callOp, callArgs);
   const ValueId afterCall = callee.appendLoad(
       b0, 0x2004, u32, callee.binary(ExprOp::Add, x0, callee.constant(u64, 0x14)));
   const OpId retOp = callee.appendReturn(b0, 0x2008);
@@ -170,6 +172,46 @@ TEST_CASE("CallSiteFacts respects clobbering stores and ordinary calls in callee
   REQUIRE(retOps.size() == 1);
   uint64_t c = 0;
   CHECK_FALSE(callee.asConstant(retOps[0], c));
+}
+
+TEST_CASE("CallSiteFacts survives sub-call that does not receive caller stack pointer",
+          "[analysis][callsite_facts]") {
+  const Function caller = buildMixAddressCaller();
+  const CallSiteFacts facts = extractCallSiteFacts(caller, 0x1020);
+  const auto* f14 = facts.findMemFact("x0", 0x14, 32);
+  REQUIRE(f14 != nullptr);
+  CHECK(f14->isUnescapedCallerStack);
+
+  Function callee(Arch::AArch64, xdec::test::arm64Registers(), 0x2000);
+  const BlockId b0 = callee.createBlock(0x2000);
+  const Type u32 = Type::integer(32);
+  const Type u64 = Type::integer(64);
+  const ExprId x0 = callee.entryReg(callee.registers().find("x0"));
+  const ExprId sp = callee.entryReg(callee.registers().find("sp"));
+
+  // Sub-call only receives a callee-local stack pointer (never `x0`).
+  const OpId callOp = callee.appendCall(b0, 0x2000, callee.constant(u64, 0x8888), Type::voidType());
+  const std::array<ExprId, 2> callArgs = {
+      callee.constant(u64, 0x8888), callee.binary(ExprOp::Sub, sp, callee.constant(u64, 0x40))};
+  callee.setOperands(callOp, callArgs);
+  const ValueId afterCall = callee.appendLoad(
+      b0, 0x2004, u32, callee.binary(ExprOp::Add, x0, callee.constant(u64, 0x14)));
+  const OpId retOp = callee.appendReturn(b0, 0x2008);
+  const std::array<ExprId, 1> retArgs = {callee.valueRef(afterCall)};
+  callee.setOperands(retOp, retArgs);
+  callee.setMaturity(Maturity::Ssa);
+
+  xdec::pass::Manager manager;
+  manager.setCallSiteFacts(&facts);
+  auto cfm = xdec::passes::makeConstFoldMemoryPass();
+  xdec::pass::Pass* pipeline[] = {cfm.get()};
+  REQUIRE(manager.run(callee, pipeline).hasValue());
+
+  const auto retOps = callee.operands(callee.op(retOp));
+  REQUIRE(retOps.size() == 1);
+  uint64_t c = 0;
+  REQUIRE(callee.asConstant(retOps[0], c));
+  CHECK(c == 0x2222ULL);
 }
 
 }  // namespace

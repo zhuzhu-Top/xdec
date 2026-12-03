@@ -17,6 +17,7 @@
 #include "xdec/api.h"
 #include "xdec/binary/image.h"
 #include "xdec/binary/macho_metadata.h"
+#include "xdec/decompile/program_analyzer.h"
 #include "xdec/passes/builtin.h"
 #include "xdec/spec/compile.h"
 #include "xdec/spec/engine.h"
@@ -229,7 +230,116 @@ PyDecompileResult PyImage::decompile(
   return pyRes;
 }
 
+std::shared_ptr<xdec::decompile::ProgramAnalysisResult> PyImage::analyzeProgram(
+    const std::vector<uint64_t>& roots, std::size_t maxFunctions, unsigned maxDepth,
+    unsigned perFunctionRounds) {
+  if (!engine_) {
+    engine_ = loadDefaultEngine();
+  }
+  xdec::pass::Registry registry;
+  xdec::passes::registerBuiltinPasses(registry);
+
+  const xdec::binary::BinaryImage& img = *image_;
+  const auto* machoMeta =
+      dynamic_cast<const xdec::binary::MachOMetadata*>(img.formatMetadata());
+  xdec::ByteReader reader = [&img](uint64_t va, std::span<std::byte> out) {
+    return img.read(va, out);
+  };
+  xdec::MemoryFacts facts;
+  facts.immutable = [&img](uint64_t va, uint64_t sz) { return img.isImmutable(va, sz); };
+  facts.executable = [&img](uint64_t va) { return img.isExecutable(va); };
+  facts.loader = [&img](uint64_t va) {
+    xdec::LoaderValue out;
+    if (const auto* reloc = img.relocationAt(va)) {
+      if (reloc->hasValue) {
+        out.address = reloc->value;
+        out.hasAddress = true;
+      }
+      if (const auto imp = img.importNameAt(va)) {
+        out.importName = std::string{*imp};
+        out.addend = reloc->addend;
+      }
+    }
+    return out;
+  };
+
+  xdec::decompile::ProgramAnalysisOptions opts;
+  opts.driver.memory = facts;
+  opts.driver.names = [&img, machoMeta](uint64_t va) {
+    xdec::pass::SymbolName out;
+    if (const auto* sym = img.symbolAt(va)) {
+      out.name = sym->name;
+      out.isFunction = sym->kind == xdec::binary::SymbolKind::Function;
+      return out;
+    }
+    if (machoMeta != nullptr && img.isExecutable(va)) {
+      if (const auto m = machoMeta->objcMethodAt(img, va)) {
+        out.name = m->cName;
+        out.isFunction = true;
+        return out;
+      }
+    }
+    return out;
+  };
+  opts.maxFunctions = maxFunctions;
+  opts.maxDepth = maxDepth;
+  opts.perFunctionRounds = perFunctionRounds;
+
+  auto res = unwrap(xdec::decompile::analyzeProgram(*engine_, reader, registry, roots, opts));
+  return std::make_shared<xdec::decompile::ProgramAnalysisResult>(std::move(res));
+}
+
 void bindImage(py::module_& m) {
+  py::class_<xdec::decompile::CallEdge>(m, "CallEdge")
+      .def_readonly("caller_va", &xdec::decompile::CallEdge::callerVa)
+      .def_readonly("call_site_va", &xdec::decompile::CallEdge::callSiteVa)
+      .def_readonly("callee_va", &xdec::decompile::CallEdge::calleeVa);
+
+  py::class_<xdec::decompile::FunctionSummary>(m, "FunctionSummary")
+      .def_readonly("entry_va", &xdec::decompile::FunctionSummary::entryVa)
+      .def_readonly("min_depth", &xdec::decompile::FunctionSummary::minDepth)
+      .def_readonly("visits", &xdec::decompile::FunctionSummary::visits)
+      .def_readonly("block_count", &xdec::decompile::FunctionSummary::blockCount)
+      .def_readonly("unresolved_branches", &xdec::decompile::FunctionSummary::unresolvedBranches)
+      .def_readonly("converged", &xdec::decompile::FunctionSummary::converged)
+      .def_readonly("outgoing_calls", &xdec::decompile::FunctionSummary::outgoingCalls)
+      .def_readonly("imported_calls", &xdec::decompile::FunctionSummary::importedCalls)
+      .def_readonly("incoming_facts", &xdec::decompile::FunctionSummary::incomingFacts);
+
+  py::class_<xdec::decompile::ProgramAnalysisResult,
+             std::shared_ptr<xdec::decompile::ProgramAnalysisResult>>(m, "ProgramAnalysisResult")
+      .def_readonly("edges", &xdec::decompile::ProgramAnalysisResult::edges)
+      .def_readonly("iterations", &xdec::decompile::ProgramAnalysisResult::iterations)
+      .def_property_readonly("function_vas",
+                             [](const xdec::decompile::ProgramAnalysisResult& r) {
+                               std::vector<uint64_t> vas;
+                               vas.reserve(r.functions.size());
+                               for (const auto& [va, _] : r.functions) {
+                                 vas.push_back(va);
+                               }
+                               return vas;
+                             })
+      .def(
+          "summary",
+          [](const xdec::decompile::ProgramAnalysisResult& r, uint64_t va)
+              -> std::optional<xdec::decompile::FunctionSummary> {
+            if (const auto* s = r.find(va)) {
+              return *s;
+            }
+            return std::nullopt;
+          },
+          py::arg("va"))
+      .def(
+          "facts_for",
+          [](const xdec::decompile::ProgramAnalysisResult& r,
+             uint64_t va) -> std::shared_ptr<xdec::analysis::CallSiteFacts> {
+            if (const auto* s = r.find(va)) {
+              return s->incomingFacts;
+            }
+            return nullptr;
+          },
+          py::arg("va"));
+
   py::class_<PyDecompileResult>(m, "DecompileResult")
       .def_readonly("c_text", &PyDecompileResult::cText)
       .def_readonly("ast", &PyDecompileResult::ast)
@@ -248,7 +358,10 @@ void bindImage(py::module_& m) {
       .def("decompile", &PyImage::decompile, py::arg("entry"),
            py::arg("structured_exprs") = true, py::arg("allow_unresolved") = true,
            py::arg("max_rounds") = 8, py::arg("max_span") = 0, py::arg("capture_ast") = true,
-           py::arg("callsite_facts") = std::shared_ptr<xdec::analysis::CallSiteFacts>{});
+           py::arg("callsite_facts") = std::shared_ptr<xdec::analysis::CallSiteFacts>{})
+      .def("analyze_program", &PyImage::analyzeProgram, py::arg("roots"),
+           py::arg("max_functions") = 128, py::arg("max_depth") = 6,
+           py::arg("per_function_rounds") = 4);
 
   m.def(
       "decompile_from_il",

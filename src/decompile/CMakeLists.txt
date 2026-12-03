@@ -12,6 +12,7 @@ xdec_add_library(xdec_decompile
     driver.cpp
     emit.cpp
     from_il.cpp
+    program_analyzer.cpp
   DEPS
     xdec_analysis
     xdec_devirt

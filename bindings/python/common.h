@@ -31,6 +31,10 @@ namespace xdec::analysis {
 class CallSiteFacts;
 }
 
+namespace xdec::decompile {
+struct ProgramAnalysisResult;
+}
+
 namespace xdec::pybind {
 
 namespace py = pybind11;
@@ -140,6 +144,9 @@ class PyImage {
       uint64_t entryVa, bool structuredExprs = true, bool allowUnresolved = true,
       unsigned maxRounds = 8, uint64_t maxSpan = 0, bool captureAst = true,
       const std::shared_ptr<xdec::analysis::CallSiteFacts>& callsiteFacts = nullptr);
+  [[nodiscard]] std::shared_ptr<xdec::decompile::ProgramAnalysisResult> analyzeProgram(
+      const std::vector<uint64_t>& roots, std::size_t maxFunctions = 128, unsigned maxDepth = 6,
+      unsigned perFunctionRounds = 4);
 
  private:
   std::shared_ptr<xdec::binary::BinaryImage> image_;

@@ -64,6 +64,7 @@ add_executable(xdec_tests
   decompile/test_decompile_to_c.cpp
   decompile/test_from_il.cpp
   decompile/test_api.cpp
+  decompile/test_program_analyzer.cpp
   decompile/test_analysis_cache_observer.cpp
   devirt/test_devirt.cpp
   emit/test_structure.cpp

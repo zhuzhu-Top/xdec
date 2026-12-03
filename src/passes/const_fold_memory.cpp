@@ -58,6 +58,59 @@ namespace {
   return false;
 }
 
+/// True when `root` may compute a pointer derived from `targetReg` (through
+/// pointer-preserving ops: Add/Sub/Bitwise-mask/Casts/Select/Phi).
+[[nodiscard]] bool exprMayDerivePointer(const il::Function& function, il::ExprId root,
+                                        il::RegId targetReg) {
+  if (!root.valid() || !targetReg.valid()) {
+    return false;
+  }
+  std::vector<il::ExprId> work{root};
+  std::unordered_set<uint32_t> seen;
+  while (!work.empty()) {
+    const il::ExprId id = work.back();
+    work.pop_back();
+    if (!id.valid() || !seen.insert(id.index()).second) {
+      continue;
+    }
+    const il::Expr& expr = function.expr(id);
+    if (expr.op == il::ExprOp::EntryReg &&
+        il::RegId{static_cast<uint32_t>(expr.immediate)} == targetReg) {
+      return true;
+    }
+    if (expr.op == il::ExprOp::Value) {
+      const il::ValueId vid{static_cast<uint32_t>(expr.immediate)};
+      if (function.hasValue(vid)) {
+        const il::OpId defId = function.value(vid).definition;
+        if (defId.valid() && function.hasOp(defId) &&
+            function.op(defId).code == il::OpCode::Phi) {
+          for (const il::ExprId arm : function.operands(function.op(defId))) {
+            work.push_back(arm);
+          }
+        }
+      }
+      continue;
+    }
+    switch (expr.op) {
+      case il::ExprOp::Add:
+      case il::ExprOp::Sub:
+      case il::ExprOp::And:
+      case il::ExprOp::Or:
+      case il::ExprOp::ZExt:
+      case il::ExprOp::SExt:
+      case il::ExprOp::Bitcast:
+      case il::ExprOp::Select:
+        for (unsigned i = 0; i < expr.operandCount; ++i) {
+          work.push_back(expr.operands[i]);
+        }
+        break;
+      default:
+        break;
+    }
+  }
+  return false;
+}
+
 /// Replaces `EntryReg` leaves matching `regMap` bottom-up inside `root`.
 [[nodiscard]] il::ExprId substituteEntryRegs(
     il::Function& fn, il::ExprId root,
@@ -92,29 +145,13 @@ namespace {
     memo[root.index()] = root;
     return root;
   }
-  il::ExprId rebuilt = root;
-  if (e.operandCount == 1) {
-    switch (e.op) {
-      case il::ExprOp::ZExt:
-      case il::ExprOp::SExt:
-      case il::ExprOp::Trunc:
-      case il::ExprOp::Bitcast:
-        rebuilt = fn.cast(e.op, e.type, ops[0]);
-        break;
-      case il::ExprOp::Extract:
-        rebuilt = fn.extract(e.type, ops[0], static_cast<unsigned>(e.immediate));
-        break;
-      default:
-        rebuilt = fn.unary(e.op, ops[0]);
-        break;
-    }
-  } else if (e.operandCount == 2) {
-    rebuilt = fn.binary(e.op, ops[0], ops[1]);
-  } else if (e.operandCount == 3 && e.op == il::ExprOp::Select) {
-    rebuilt = fn.select(ops[0], ops[1], ops[2]);
+  il::Expr rebuilt = e;
+  for (unsigned i = 0; i < e.operandCount; ++i) {
+    rebuilt.operands[i] = ops[i];
   }
-  memo[root.index()] = rebuilt;
-  return rebuilt;
+  const il::ExprId interned = fn.intern(rebuilt);
+  memo[root.index()] = interned;
+  return interned;
 }
 
 class ConstFoldMemory final : public pass::FunctionPass {
@@ -192,26 +229,49 @@ class ConstFoldMemory final : public pass::FunctionPass {
     nameSources.memory = &facts;
     nameSources.symbolAt = [&context](uint64_t va) { return context.nameAt(va).name; };
 
-    const auto opMayClobberMemFact = [&](const il::Op& op, il::RegId argReg, int64_t factOff,
-                                         int64_t factBytes) -> bool {
+    // Flow-sensitive clobber & escape analysis per ArgMemFact.
+    const auto advanceFactState = [&](const il::Op& op, il::RegId argReg, int64_t factOff,
+                                      int64_t factBytes, bool isUnescapedStack, bool& clobbered,
+                                      bool& escaped) {
+      if (clobbered) {
+        return;
+      }
       if (op.code == il::OpCode::Intrinsic) {
-        return true;
+        clobbered = true;
+        return;
       }
       if (op.code == il::OpCode::Call) {
         const auto ops = function.operands(op);
         if (!ops.empty()) {
           if (const auto name = analysis::callTargetName(function, ops[0], nameSources)) {
             if (analysis::isRegisterPreservingHelper(*name)) {
-              return false;
+              return;
+            }
+          }
+          if (isUnescapedStack && !escaped) {
+            bool passedArgPtr = false;
+            for (std::size_t ai = 1; ai < ops.size(); ++ai) {
+              if (exprMayDerivePointer(function, ops[ai], argReg)) {
+                passedArgPtr = true;
+                break;
+              }
+            }
+            if (!passedArgPtr) {
+              return;
             }
           }
         }
-        return true;
+        clobbered = true;
+        return;
       }
       if (op.code == il::OpCode::Store) {
         const auto ops = function.operands(op);
         if (ops.size() < 2) {
-          return true;
+          clobbered = true;
+          return;
+        }
+        if (isUnescapedStack && !escaped && exprMayDerivePointer(function, ops[1], argReg)) {
+          escaped = true;
         }
         il::RegId baseReg;
         int64_t storeOff = 0;
@@ -219,7 +279,7 @@ class ConstFoldMemory final : public pass::FunctionPass {
           // Callee's own local stack frame (`entry(sp) - delta`) cannot alias
           // a caller-allocated struct passed via an argument pointer.
           if (spReg.valid() && baseReg == spReg && storeOff < 0) {
-            return false;
+            return;
           }
           if (baseReg == argReg) {
             const il::Type valTy = function.expr(ops[1]).type;
@@ -227,23 +287,23 @@ class ConstFoldMemory final : public pass::FunctionPass {
                 (valTy.isScalarInteger() && valTy.bits() > 0 && valTy.bits() % 8 == 0)
                     ? static_cast<int64_t>(valTy.bits() / 8)
                     : 16;
-            const bool overlaps =
-                storeOff < factOff + factBytes && factOff < storeOff + storeBytes;
-            return overlaps;
+            if (storeOff < factOff + factBytes && factOff < storeOff + storeBytes) {
+              clobbered = true;
+            }
+            return;
           }
         }
-        return true;
+        clobbered = true;
       }
-      return false;
     };
 
-    // Map (argReg.index(), factIndex) -> set of block indices where fact may
-    // already be clobbered on block entry.
-    std::vector<std::unordered_set<uint32_t>> factClobberedOnEntry;
+    // Per-fact flow-sensitive entry state across blocks: bit 0 = clobbered,
+    // bit 1 = argReg escaped. Monotone join = bitwise OR.
+    std::vector<std::unordered_map<uint32_t, uint8_t>> factStateOnEntry;
     std::vector<il::RegId> factArgRegs;
     if (callSite != nullptr && !callSite->memFacts().empty()) {
       const auto memFacts = callSite->memFacts();
-      factClobberedOnEntry.resize(memFacts.size());
+      factStateOnEntry.resize(memFacts.size());
       factArgRegs.resize(memFacts.size());
       for (std::size_t fi = 0; fi < memFacts.size(); ++fi) {
         const analysis::ArgMemFact& mf = memFacts[fi];
@@ -253,27 +313,28 @@ class ConstFoldMemory final : public pass::FunctionPass {
           continue;
         }
         const int64_t factBytes = static_cast<int64_t>(mf.widthBits / 8);
-        std::unordered_set<uint32_t> blockGenClobber;
-        for (const il::BlockId bid : function.blockHandles()) {
-          for (const il::OpId oid : function.block(bid).ops) {
-            if (opMayClobberMemFact(function.op(oid), argReg, mf.offset, factBytes)) {
-              blockGenClobber.insert(bid.index());
-              break;
-            }
-          }
-        }
-        auto& inClob = factClobberedOnEntry[fi];
+        auto& inState = factStateOnEntry[fi];
         bool changed = true;
         while (changed) {
           changed = false;
           for (const il::BlockId bid : function.blockHandles()) {
-            const bool outClob =
-                inClob.contains(bid.index()) || blockGenClobber.contains(bid.index());
-            if (!outClob) {
+            const uint8_t entryBits = inState[bid.index()];
+            bool clob = (entryBits & 1u) != 0;
+            bool esc = (entryBits & 2u) != 0;
+            for (const il::OpId oid : function.block(bid).ops) {
+              advanceFactState(function.op(oid), argReg, mf.offset, factBytes,
+                               mf.isUnescapedCallerStack, clob, esc);
+            }
+            const uint8_t outBits =
+                static_cast<uint8_t>((clob ? 1u : 0u) | (esc ? 2u : 0u));
+            if (outBits == 0) {
               continue;
             }
             for (const il::BlockId succ : function.block(bid).successors) {
-              if (inClob.insert(succ.index()).second) {
+              uint8_t& succBits = inState[succ.index()];
+              const uint8_t merged = static_cast<uint8_t>(succBits | outBits);
+              if (merged != succBits) {
+                succBits = merged;
                 changed = true;
               }
             }
@@ -284,10 +345,16 @@ class ConstFoldMemory final : public pass::FunctionPass {
 
     for (const il::BlockId blockId : function.blockHandles()) {
       std::vector<bool> factClobbered;
+      std::vector<bool> factEscaped;
       if (callSite != nullptr && !callSite->memFacts().empty()) {
         factClobbered.resize(callSite->memFacts().size(), false);
+        factEscaped.resize(callSite->memFacts().size(), false);
         for (std::size_t fi = 0; fi < factClobbered.size(); ++fi) {
-          factClobbered[fi] = factClobberedOnEntry[fi].contains(blockId.index());
+          const auto it = factStateOnEntry[fi].find(blockId.index());
+          if (it != factStateOnEntry[fi].end()) {
+            factClobbered[fi] = (it->second & 1u) != 0;
+            factEscaped[fi] = (it->second & 2u) != 0;
+          }
         }
       }
 
@@ -325,13 +392,17 @@ class ConstFoldMemory final : public pass::FunctionPass {
             }
           }
 
-          // Advance per-fact clobber flags for subsequent ops in this block.
+          // Advance per-fact flow-sensitive state for subsequent ops in this block.
           const auto memFacts = callSite->memFacts();
           for (std::size_t fi = 0; fi < memFacts.size(); ++fi) {
-            if (!factClobbered[fi] && factArgRegs[fi].valid() &&
-                opMayClobberMemFact(op, factArgRegs[fi], memFacts[fi].offset,
-                                    static_cast<int64_t>(memFacts[fi].widthBits / 8))) {
-              factClobbered[fi] = true;
+            if (!factClobbered[fi] && factArgRegs[fi].valid()) {
+              bool clob = factClobbered[fi];
+              bool esc = factEscaped[fi];
+              advanceFactState(op, factArgRegs[fi], memFacts[fi].offset,
+                               static_cast<int64_t>(memFacts[fi].widthBits / 8),
+                               memFacts[fi].isUnescapedCallerStack, clob, esc);
+              factClobbered[fi] = clob;
+              factEscaped[fi] = esc;
             }
           }
         }

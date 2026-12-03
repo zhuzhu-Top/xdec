@@ -35,6 +35,7 @@
 #include "xdec/binary/macho_metadata.h"
 #include "xdec/decompile/driver.h"
 #include "xdec/decompile/emit.h"
+#include "xdec/decompile/program_analyzer.h"
 #include "xdec/il/printer.h"
 #include "xdec/pass/observe.h"
 #include "xdec/pass/registry.h"
@@ -350,6 +351,10 @@ int commandDecompile(std::string_view path, std::span<const std::string_view> op
     std::optional<uint64_t> callVa;
   };
   std::vector<CallerSpec> callerChain;
+  std::vector<uint64_t> ipaRoots;
+  bool ipaFromEntry = false;
+  unsigned ipaDepth = 6;
+  std::size_t ipaMaxFuncs = 128;
   for (std::size_t i = 0; i < options.size(); ++i) {
     const std::string_view option = options[i];
     const auto value = [&]() -> std::string_view {
@@ -504,6 +509,46 @@ int commandDecompile(std::string_view path, std::span<const std::string_view> op
         }
         start = comma + 1;
       }
+    } else if (option == "--ipa") {
+      ipaFromEntry = true;
+    } else if (option == "--ipa-root") {
+      const std::string_view list = value();
+      if (list.empty()) {
+        printError("'--ipa-root' expects <va>[,<va2>...]");
+        return 1;
+      }
+      std::size_t start = 0;
+      while (start <= list.size()) {
+        const std::size_t comma = list.find(',', start);
+        const std::string_view item =
+            comma == std::string_view::npos ? list.substr(start) : list.substr(start, comma - start);
+        if (!item.empty()) {
+          uint64_t rootVa = 0;
+          if (!parseNumber(item, rootVa)) {
+            printError("invalid root address '{}' in '--ipa-root'", item);
+            return 1;
+          }
+          ipaRoots.push_back(rootVa);
+        }
+        if (comma == std::string_view::npos) {
+          break;
+        }
+        start = comma + 1;
+      }
+    } else if (option == "--ipa-depth") {
+      uint64_t n = 0;
+      if (!parseNumber(value(), n) || n == 0 || n > 32) {
+        printError("'--ipa-depth' expects an integer in 1..32");
+        return 1;
+      }
+      ipaDepth = static_cast<unsigned>(n);
+    } else if (option == "--ipa-max-funcs") {
+      uint64_t n = 0;
+      if (!parseNumber(value(), n) || n == 0 || n > 4096) {
+        printError("'--ipa-max-funcs' expects an integer in 1..4096");
+        return 1;
+      }
+      ipaMaxFuncs = static_cast<std::size_t>(n);
     } else {
       printError("unknown decompile option '{}'", option);
       return 1;
@@ -781,6 +826,28 @@ int commandDecompile(std::string_view path, std::span<const std::string_view> op
     const uint64_t address = targetAddresses[0];
     std::optional<xdec::analysis::ExecutionCoverage> executionCoverage;
     std::optional<xdec::analysis::CallSiteFacts> callSiteFacts;
+    std::optional<xdec::decompile::ProgramAnalysisResult> wpaResult;
+    if (ipaFromEntry && ipaRoots.empty() && image.entryPoint() != 0) {
+      ipaRoots.push_back(image.entryPoint());
+    }
+    if (!ipaRoots.empty()) {
+      xdec::decompile::ProgramAnalysisOptions wpaOpts;
+      wpaOpts.driver = session->driverOptions();
+      wpaOpts.driver.pathExplore = pathExplore;
+      wpaOpts.maxDepth = ipaDepth;
+      wpaOpts.maxFunctions = ipaMaxFuncs;
+      wpaOpts.perFunctionRounds = std::min(roundCap.value, 4u);
+      auto wpa = xdec::decompile::analyzeProgram(engine, reader, registry, ipaRoots, wpaOpts);
+      if (!wpa) {
+        return reportError(wpa.error());
+      }
+      const xdec::analysis::CallSiteFacts* targetFacts = wpa->factsFor(address);
+      note("wpa: analyzed {} function(s), {} call edge(s), {} iteration(s); target {:#x} facts: {} mem, {} reg",
+           wpa->functions.size(), wpa->edges.size(), wpa->iterations, address,
+           targetFacts != nullptr ? targetFacts->memFacts().size() : 0,
+           targetFacts != nullptr ? targetFacts->regFacts().size() : 0);
+      wpaResult.emplace(std::move(*wpa));
+    }
     if (!callerChain.empty()) {
       for (std::size_t ci = 0; ci < callerChain.size(); ++ci) {
         const CallerSpec& cs = callerChain[ci];
@@ -816,6 +883,10 @@ int commandDecompile(std::string_view path, std::span<const std::string_view> op
     }
     if (callSiteFacts.has_value() && !callSiteFacts->empty()) {
       toCOptions.driver.callSiteFacts = &*callSiteFacts;
+    } else if (wpaResult.has_value()) {
+      if (const xdec::analysis::CallSiteFacts* f = wpaResult->factsFor(address); f != nullptr) {
+        toCOptions.driver.callSiteFacts = f;
+      }
     }
     auto result = xdec::decompile::decompileToC(engine, reader, address, registry, toCOptions);
     if (!result) {

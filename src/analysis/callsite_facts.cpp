@@ -296,11 +296,12 @@ struct ByteRange {
                                     &subWidth) &&
                 subWidth > 0 && subWidth <= 64) {
               const uint64_t mask = subWidth >= 64 ? ~uint64_t{0} : lowMask(subWidth);
+              const il::Type dstTy = caller.expr(subId).type;
               for (const PtrArg& pa : ptrArgs) {
-                if ((static_cast<uint64_t>(subDelta) & mask) ==
-                    (static_cast<uint64_t>(pa.spDelta) & mask)) {
-                  const il::ExprId regLeaf = facts.arena().entryReg(pa.arenaReg);
-                  const il::Type dstTy = caller.expr(subId).type;
+                const il::ExprId regLeaf = facts.arena().entryReg(pa.arenaReg);
+                const uint64_t diff =
+                    (static_cast<uint64_t>(subDelta) - static_cast<uint64_t>(pa.spDelta)) & mask;
+                if (diff == 0) {
                   if (dstTy == facts.arena().expr(regLeaf).type) {
                     return regLeaf;
                   }
@@ -308,6 +309,15 @@ struct ByteRange {
                       dstTy.bits() < facts.arena().expr(regLeaf).type.bits()) {
                     return facts.arena().cast(il::ExprOp::Trunc, dstTy, regLeaf);
                   }
+                } else if (dstTy.isScalarInteger() &&
+                           dstTy.bits() < facts.arena().expr(regLeaf).type.bits()) {
+                  // Narrowed stack-pointer arithmetic whose constant stack
+                  // offset was folded into an outer add/sub:
+                  //   trunc_N(sp) + subDelta == trunc_N(arg) + (subDelta - spDelta).
+                  const il::ExprId narrowArg =
+                      facts.arena().cast(il::ExprOp::Trunc, dstTy, regLeaf);
+                  return facts.arena().binary(il::ExprOp::Add, narrowArg,
+                                              facts.arena().constant(dstTy, diff));
                 }
               }
             }
@@ -323,7 +333,31 @@ struct ByteRange {
         // caller-allocated structs passed by pointer live at non-negative
         // offsets from the passed base pointer within a sane struct bound.
         if (relOff >= 0 && relOff < 0x10000) {
-          facts.addMemFact(ArgMemFact{pa.regName, relOff, valType.bits(), abstracted});
+          // Verify whether `pa.spDelta` escaped via any prior store in the
+          // caller (specifically, a store writing `entry(sp) + d` with
+          // `d >= pa.spDelta` into memory). If not, the caller's struct lives
+          // strictly in unescaped caller stack storage.
+          bool escaped = false;
+          for (const il::BlockId bid : caller.blockHandles()) {
+            for (const il::OpId oid : caller.block(bid).ops) {
+              const il::Op& sop = caller.op(oid);
+              if (sop.code == il::OpCode::Store) {
+                const auto sops = caller.operands(sop);
+                int64_t valDelta = 0;
+                if (sops.size() >= 2 &&
+                    matchEntryRegOffset(caller, sops[1], spReg, valDelta, false) &&
+                    valDelta >= pa.spDelta && valDelta < pa.spDelta + 0x10000) {
+                  escaped = true;
+                  break;
+                }
+              }
+            }
+            if (escaped) {
+              break;
+            }
+          }
+          facts.addMemFact(
+              ArgMemFact{pa.regName, relOff, valType.bits(), abstracted, !escaped});
         }
       }
     }
@@ -439,46 +473,13 @@ CallSiteFacts extractCallSiteFactsForCallee(const il::Function& caller, uint64_t
   }
   if (directMatches.size() > 1) {
     // Intersect facts across all direct call sites targeting `calleeVa`.
-    CallSiteFacts base = extractFromOp(caller, directMatches[0].first, directMatches[0].second, abi);
-    std::vector<CallSiteFacts> others;
-    others.reserve(directMatches.size() - 1);
-    for (std::size_t i = 1; i < directMatches.size(); ++i) {
-      others.push_back(extractFromOp(caller, directMatches[i].first, directMatches[i].second, abi));
+    CallSiteFacts acc = extractFromOp(caller, directMatches[0].first, directMatches[0].second, abi);
+    for (std::size_t i = 1; i < directMatches.size() && !acc.empty(); ++i) {
+      const CallSiteFacts next =
+          extractFromOp(caller, directMatches[i].first, directMatches[i].second, abi);
+      acc = intersectCallSiteFacts(acc, next);
     }
-    CallSiteFacts intersected(caller.arch(), caller.registers());
-    for (const ArgMemFact& f : base.memFacts()) {
-      const std::string repr = il::printExpr(base.arena(), f.expr);
-      bool allAgree = true;
-      for (const CallSiteFacts& other : others) {
-        const ArgMemFact* of = other.findMemFact(f.argRegName, f.offset, f.widthBits);
-        if (of == nullptr || il::printExpr(other.arena(), of->expr) != repr) {
-          allAgree = false;
-          break;
-        }
-      }
-      if (allAgree) {
-        if (const il::ExprId cloned = base.cloneInto(f.expr, intersected.arena()); cloned.valid()) {
-          intersected.addMemFact(ArgMemFact{f.argRegName, f.offset, f.widthBits, cloned});
-        }
-      }
-    }
-    for (const ArgRegFact& f : base.regFacts()) {
-      const std::string repr = il::printExpr(base.arena(), f.expr);
-      bool allAgree = true;
-      for (const CallSiteFacts& other : others) {
-        const ArgRegFact* of = other.findRegFact(f.argRegName);
-        if (of == nullptr || il::printExpr(other.arena(), of->expr) != repr) {
-          allAgree = false;
-          break;
-        }
-      }
-      if (allAgree) {
-        if (const il::ExprId cloned = base.cloneInto(f.expr, intersected.arena()); cloned.valid()) {
-          intersected.addRegFact(ArgRegFact{f.argRegName, cloned});
-        }
-      }
-    }
-    return intersected;
+    return acc;
   }
 
   // No resolved direct call targets `calleeVa`: check indirect calls that pass
@@ -497,6 +498,57 @@ CallSiteFacts extractCallSiteFactsForCallee(const il::Function& caller, uint64_t
     return std::move(*uniqueIndirect);
   }
   return CallSiteFacts(caller.arch(), caller.registers());
+}
+
+CallSiteFacts intersectCallSiteFacts(const CallSiteFacts& a, const CallSiteFacts& b) {
+  CallSiteFacts out(a.arena().arch(), a.arena().registers());
+  for (const ArgMemFact& mf : a.memFacts()) {
+    const ArgMemFact* other = b.findMemFact(mf.argRegName, mf.offset, mf.widthBits);
+    if (other == nullptr) {
+      continue;
+    }
+    if (il::printExpr(a.arena(), mf.expr) != il::printExpr(b.arena(), other->expr)) {
+      continue;
+    }
+    if (const il::ExprId cloned = a.cloneInto(mf.expr, out.arena()); cloned.valid()) {
+      out.addMemFact(ArgMemFact{mf.argRegName, mf.offset, mf.widthBits, cloned,
+                                mf.isUnescapedCallerStack && other->isUnescapedCallerStack});
+    }
+  }
+  for (const ArgRegFact& rf : a.regFacts()) {
+    const ArgRegFact* other = b.findRegFact(rf.argRegName);
+    if (other == nullptr) {
+      continue;
+    }
+    if (il::printExpr(a.arena(), rf.expr) != il::printExpr(b.arena(), other->expr)) {
+      continue;
+    }
+    if (const il::ExprId cloned = a.cloneInto(rf.expr, out.arena()); cloned.valid()) {
+      out.addRegFact(ArgRegFact{rf.argRegName, cloned});
+    }
+  }
+  return out;
+}
+
+std::string callSiteFactsFingerprint(const CallSiteFacts& facts) {
+  std::vector<std::string> parts;
+  parts.reserve(facts.regFacts().size() + facts.memFacts().size());
+  for (const ArgRegFact& rf : facts.regFacts()) {
+    parts.push_back("R:" + rf.argRegName + "=" + il::printExpr(facts.arena(), rf.expr));
+  }
+  for (const ArgMemFact& mf : facts.memFacts()) {
+    parts.push_back("M:" + mf.argRegName + "+" + std::to_string(mf.offset) + ":" +
+                    std::to_string(mf.widthBits) + ":" +
+                    (mf.isUnescapedCallerStack ? "1" : "0") + "=" +
+                    il::printExpr(facts.arena(), mf.expr));
+  }
+  std::sort(parts.begin(), parts.end());
+  std::string out;
+  for (const std::string& p : parts) {
+    out += p;
+    out.push_back('\n');
+  }
+  return out;
 }
 
 }  // namespace xdec::analysis
