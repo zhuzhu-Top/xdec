@@ -117,6 +117,8 @@ class ImageEval {
     };
     bool initialized = false;
     bool hasDynamicSpEscape = false;
+    bool hasDynamicBound = false;
+    int64_t minDynamicDelta = 0;
     std::optional<StackFrame> frame;
     std::optional<Dominators> dominators;
     std::optional<StackEscapeMap> escapes;

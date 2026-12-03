@@ -19,48 +19,6 @@ namespace xdec::passes {
 
 namespace {
 
-/// True when `root` may compute a pointer derived from `targetReg` through
-/// pointer-preserving ops (Add/Sub/And/Or/ZExt/SExt/Bitcast/Select). Pure
-/// integer hashes such as `Mul`/`Xor`/`Trunc`/`ShrU` (e.g. MixAddress) cannot
-/// manufacture a valid stack pointer into the current frame.
-[[nodiscard]] bool exprMayDeriveSpPointer(const il::Function& function, il::ExprId root,
-                                          il::RegId targetReg) {
-  if (!root.valid() || !targetReg.valid()) {
-    return false;
-  }
-  std::vector<il::ExprId> work{root};
-  std::unordered_set<uint32_t> seen;
-  while (!work.empty()) {
-    const il::ExprId id = work.back();
-    work.pop_back();
-    if (!id.valid() || !seen.insert(id.index()).second) {
-      continue;
-    }
-    const il::Expr& expr = function.expr(id);
-    if (expr.op == il::ExprOp::EntryReg &&
-        il::RegId{static_cast<uint32_t>(expr.immediate)} == targetReg) {
-      return true;
-    }
-    switch (expr.op) {
-      case il::ExprOp::Add:
-      case il::ExprOp::Sub:
-      case il::ExprOp::And:
-      case il::ExprOp::Or:
-      case il::ExprOp::ZExt:
-      case il::ExprOp::SExt:
-      case il::ExprOp::Bitcast:
-      case il::ExprOp::Select:
-        for (unsigned i = 0; i < expr.operandCount; ++i) {
-          work.push_back(expr.operands[i]);
-        }
-        break;
-      default:
-        break;
-    }
-  }
-  return false;
-}
-
 [[nodiscard]] bool allValuesLiveAndDominate(
     const il::Function& function, il::ExprId root, const analysis::Dominators& dominators,
     il::BlockId targetBlock, const std::unordered_set<il::ValueId>& removedValues) {
@@ -289,7 +247,8 @@ class StackProp {
     std::vector<StackStoreInfo> stores;
     std::unordered_map<il::ExprId, std::vector<StackLoadInfo>> loadsByAddr;
     bool hasDynamicSpEscape = false;
-    const il::RegId spRoot = frame_.stackPointer();
+    bool hasDynamicBound = false;
+    int64_t minDynamicDelta = 0;
 
     for (const il::BlockId blockId : rpo) {
       const auto& ops = function_.block(blockId).ops;
@@ -307,7 +266,10 @@ class StackProp {
             }
             if (op.code == il::OpCode::Phi ||
                 frame_.classify(operands[i]).kind == analysis::AddressKind::Other) {
-              if (exprMayDeriveSpPointer(function_, operands[i], spRoot)) {
+              if (const auto lb = frame_.lowerBoundedStackDelta(operands[i]); lb.has_value()) {
+                minDynamicDelta = hasDynamicBound ? std::min(minDynamicDelta, *lb) : *lb;
+                hasDynamicBound = true;
+              } else if (frame_.mayDeriveSpPointer(operands[i])) {
                 hasDynamicSpEscape = true;
                 break;
               }
@@ -348,13 +310,17 @@ class StackProp {
 
     const analysis::StackEscapeMap escapes =
         analysis::StackEscapeMap::compute(function_, frame_);
-    const bool hasEscapes = !escapes.regions().empty();
+    bool hasEscapes = !escapes.regions().empty();
     int64_t minEscapedDelta = 0;
     if (hasEscapes) {
       minEscapedDelta = escapes.regions().front().baseDelta;
       for (const analysis::StackEscapeRegion& r : escapes.regions()) {
         minEscapedDelta = std::min(minEscapedDelta, r.baseDelta);
       }
+    }
+    if (hasDynamicBound) {
+      minEscapedDelta = hasEscapes ? std::min(minEscapedDelta, minDynamicDelta) : minDynamicDelta;
+      hasEscapes = true;
     }
 
     // A local spill slot strictly inside this function's own frame (`delta < 0`,

@@ -20,48 +20,6 @@ namespace {
   return width >= 64 ? value : value & ((uint64_t{1} << width) - 1);
 }
 
-/// True when `root` may compute a pointer derived from `targetReg` (only
-/// pointer-preserving ops: Add/Sub/Bitwise-mask/Casts/Select; arithmetic
-/// hashes such as `Mul`/`MulHiU`/`ShrU`/`Trunc` cannot produce a valid stack
-/// pointer into the current frame).
-[[nodiscard]] bool exprMayDeriveSpPointer(const il::Function& function, il::ExprId root,
-                                          il::RegId targetReg) {
-  if (!root.valid() || !targetReg.valid()) {
-    return false;
-  }
-  std::vector<il::ExprId> work{root};
-  std::unordered_set<uint32_t> seen;
-  while (!work.empty()) {
-    const il::ExprId id = work.back();
-    work.pop_back();
-    if (!id.valid() || !seen.insert(id.index()).second) {
-      continue;
-    }
-    const il::Expr& expr = function.expr(id);
-    if (expr.op == il::ExprOp::EntryReg &&
-        il::RegId{static_cast<uint32_t>(expr.immediate)} == targetReg) {
-      return true;
-    }
-    switch (expr.op) {
-      case il::ExprOp::Add:
-      case il::ExprOp::Sub:
-      case il::ExprOp::And:
-      case il::ExprOp::Or:
-      case il::ExprOp::ZExt:
-      case il::ExprOp::SExt:
-      case il::ExprOp::Bitcast:
-      case il::ExprOp::Select:
-        for (unsigned i = 0; i < expr.operandCount; ++i) {
-          work.push_back(expr.operands[i]);
-        }
-        break;
-      default:
-        break;
-    }
-  }
-  return false;
-}
-
 }  // namespace
 
 void ValueSet::insert(uint64_t value) {
@@ -159,23 +117,28 @@ void ImageEval::ensureStackCache() {
       const il::Op& op = function_.op(oid);
       const auto operands = function_.operands(op);
       if (!stackCache_.hasDynamicSpEscape) {
-        if (op.code == il::OpCode::Store && !operands.empty()) {
-          if (stackCache_.frame->classify(operands[0]).kind == AddressKind::Other &&
-              exprMayDeriveSpPointer(function_, operands[0], spRoot)) {
-            stackCache_.hasDynamicSpEscape = true;
-          } else if (operands.size() >= 2 &&
-                     stackCache_.frame->classify(operands[1]).kind == AddressKind::Other &&
-                     function_.expr(operands[1]).type.bits() == 64 &&
-                     exprMayDeriveSpPointer(function_, operands[1], spRoot)) {
+        const auto checkExpr = [&](il::ExprId e) {
+          if (stackCache_.frame->classify(e).kind != AddressKind::Other) {
+            return;
+          }
+          if (const auto lb = stackCache_.frame->lowerBoundedStackDelta(e); lb.has_value()) {
+            stackCache_.minDynamicDelta =
+                stackCache_.hasDynamicBound ? std::min(stackCache_.minDynamicDelta, *lb) : *lb;
+            stackCache_.hasDynamicBound = true;
+          } else if (stackCache_.frame->mayDeriveSpPointer(e)) {
             stackCache_.hasDynamicSpEscape = true;
           }
+        };
+        if (op.code == il::OpCode::Store && !operands.empty()) {
+          checkExpr(operands[0]);
+          if (!stackCache_.hasDynamicSpEscape && operands.size() >= 2 &&
+              function_.expr(operands[1]).type.bits() == 64) {
+            checkExpr(operands[1]);
+          }
         } else if (op.code == il::OpCode::Call) {
-          for (std::size_t i = 1; i < operands.size(); ++i) {
-            if (stackCache_.frame->classify(operands[i]).kind == AddressKind::Other &&
-                function_.expr(operands[i]).type.bits() == 64 &&
-                exprMayDeriveSpPointer(function_, operands[i], spRoot)) {
-              stackCache_.hasDynamicSpEscape = true;
-              break;
+          for (std::size_t i = 1; i < operands.size() && !stackCache_.hasDynamicSpEscape; ++i) {
+            if (function_.expr(operands[i]).type.bits() == 64) {
+              checkExpr(operands[i]);
             }
           }
         }
@@ -212,8 +175,12 @@ ValueSet ImageEval::evalUnescapedStackLoad(il::ValueId loadVal, il::OpId loadOp,
       info.delta > -static_cast<int64_t>(size)) {
     return ValueSet::top();
   }
-  // Ensure no byte of [delta, delta + size) falls inside any escaped region.
+  // Ensure no byte of [delta, delta + size) falls inside any escaped region
+  // or at/above any lower-bounded dynamic stack address.
   const int64_t slotEnd = info.delta + static_cast<int64_t>(size);
+  if (stackCache_.hasDynamicBound && slotEnd > stackCache_.minDynamicDelta) {
+    return ValueSet::top();
+  }
   for (const StackEscapeRegion& reg : stackCache_.escapes->regions()) {
     const int64_t regEnd = reg.baseDelta + static_cast<int64_t>(reg.sizeBytes);
     if (info.delta < regEnd && reg.baseDelta < slotEnd) {

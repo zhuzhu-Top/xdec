@@ -1,4 +1,7 @@
 // StackFrame: address classification and the alias oracle (see the header).
+#include <unordered_set>
+#include <vector>
+
 #include "xdec/analysis/stack_frame.h"
 
 #include <algorithm>
@@ -139,6 +142,130 @@ AliasResult StackFrame::mayAlias(il::ExprId addressA, unsigned sizeA, il::ExprId
     return AliasResult::Must;
   }
   return AliasResult::May;
+}
+
+bool StackFrame::mayDeriveSpPointer(il::ExprId root) const {
+  if (!root.valid() || !spRoot_.valid()) {
+    return false;
+  }
+  std::vector<il::ExprId> work{root};
+  std::unordered_set<uint32_t> seen;
+  while (!work.empty() && seen.size() < 256) {
+    const il::ExprId id = work.back();
+    work.pop_back();
+    if (!id.valid() || !seen.insert(id.index()).second) {
+      continue;
+    }
+    const il::Expr& expr = function_->expr(id);
+    if (expr.op == il::ExprOp::EntryReg &&
+        il::RegId{static_cast<uint32_t>(expr.immediate)} == spRoot_) {
+      return true;
+    }
+    switch (expr.op) {
+      case il::ExprOp::Add:
+      case il::ExprOp::Sub:
+      case il::ExprOp::And:
+      case il::ExprOp::Or:
+      case il::ExprOp::ZExt:
+      case il::ExprOp::SExt:
+      case il::ExprOp::Bitcast:
+      case il::ExprOp::Select:
+        for (unsigned i = 0; i < expr.operandCount; ++i) {
+          work.push_back(expr.operands[i]);
+        }
+        break;
+      default:
+        break;
+    }
+  }
+  return false;
+}
+
+std::optional<int64_t> StackFrame::lowerBoundedStackDelta(il::ExprId address) const {
+  if (!address.valid() || !spRoot_.valid()) {
+    return std::nullopt;
+  }
+  if (const auto exact = frameDelta(address)) {
+    return exact;
+  }
+  const il::Expr& expr = function_->expr(address);
+  if (expr.operandCount != 2 || expr.type != il::Type::integer(64)) {
+    return std::nullopt;
+  }
+
+  // Alignment round-down: `x & -(2^k)` clears only the low `k` bits, so it
+  // lowers `x` by at most `(2^k - 1)` with zero wrap-around.
+  if (expr.op == il::ExprOp::And) {
+    for (const int arm : {0, 1}) {
+      uint64_t mask = 0;
+      if (function_->asConstant(expr.operands[arm], mask)) {
+        const uint64_t cleared = ~mask;
+        if (cleared > 0 && cleared <= 0xFFFu && (cleared & (cleared + 1)) == 0) {
+          if (const auto inner = lowerBoundedStackDelta(expr.operands[arm ^ 1]);
+              inner.has_value() && *inner < 0) {
+            return *inner - static_cast<int64_t>(cleared);
+          }
+        }
+      }
+    }
+    return std::nullopt;
+  }
+
+  // `a | b >= a` unconditionally for all unsigned 64-bit integers (zero wrap).
+  if (expr.op == il::ExprOp::Or) {
+    for (const int arm : {0, 1}) {
+      if (const auto base = lowerBoundedStackDelta(expr.operands[arm]);
+          base.has_value() && *base < 0) {
+        if (!mayDeriveSpPointer(expr.operands[arm ^ 1])) {
+          return base;
+        }
+      }
+    }
+    return std::nullopt;
+  }
+
+  // `base + off >= base` when `off` is provably in [0, 2^36) (cannot wrap
+  // 64-bit user-space stack addresses below `base`).
+  auto isBoundedNonNegativeOffset = [&](il::ExprId offId) -> bool {
+    const il::Expr& off = function_->expr(offId);
+    uint64_t c = 0;
+    if (function_->asConstant(offId, c)) {
+      return c <= (uint64_t{1} << 36);
+    }
+    if (off.op == il::ExprOp::ZExt && off.operandCount == 1) {
+      const il::Type srcTy = function_->expr(off.operands[0]).type;
+      return srcTy.isScalarInteger() && srcTy.bits() <= 32;
+    }
+    if (off.op == il::ExprOp::Shl && off.operandCount == 2 &&
+        function_->asConstant(off.operands[1], c) && c <= 4) {
+      const il::Expr& inner = function_->expr(off.operands[0]);
+      if (inner.op == il::ExprOp::ZExt && inner.operandCount == 1) {
+        const il::Type srcTy = function_->expr(inner.operands[0]).type;
+        return srcTy.isScalarInteger() && srcTy.bits() <= 32;
+      }
+    }
+    if (off.op == il::ExprOp::And && off.operandCount == 2) {
+      for (const int k : {0, 1}) {
+        if (function_->asConstant(off.operands[k], c) && c <= 0xFFFFFFFFULL) {
+          return true;
+        }
+      }
+    }
+    return false;
+  };
+
+  if (expr.op == il::ExprOp::Add) {
+    for (const int arm : {0, 1}) {
+      if (const auto base = lowerBoundedStackDelta(expr.operands[arm]);
+          base.has_value() && *base < 0) {
+        if (!mayDeriveSpPointer(expr.operands[arm ^ 1]) &&
+            isBoundedNonNegativeOffset(expr.operands[arm ^ 1])) {
+          return base;
+        }
+      }
+    }
+  }
+  return std::nullopt;
 }
 
 }  // namespace xdec::analysis

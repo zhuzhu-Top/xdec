@@ -66,6 +66,16 @@ class StackFrame {
 
   [[nodiscard]] il::RegId stackPointer() const noexcept { return spRoot_; }
 
+  /// True when `expr` may derive a stack pointer from `entry(sp)` through
+  /// pointer-preserving operations (Add/Sub/And/Or/Select/ZExt/SExt/Bitcast).
+  [[nodiscard]] bool mayDeriveSpPointer(il::ExprId expr) const;
+
+  /// When `address` is a dynamic stack address provably bounded below by
+  /// `entry(sp) + baseDelta` (e.g. `or(entry(sp) + baseDelta, offset)` or
+  /// `add(entry(sp) + baseDelta, boundedNonNegativeOffset)`), returns
+  /// `baseDelta`. Slots strictly below `baseDelta` cannot be aliased by it.
+  [[nodiscard]] std::optional<int64_t> lowerBoundedStackDelta(il::ExprId address) const;
+
  private:
   explicit StackFrame(const il::Function& function, il::RegId spRoot)
       : function_(&function), spRoot_(spRoot) {}

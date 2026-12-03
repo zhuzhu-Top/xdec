@@ -107,4 +107,37 @@ TEST_CASE("the alias oracle is three-valued and frame-image disjoint", "[analysi
   CHECK(frame.mayAlias(neg4, 4, entrySp, 4) == AliasResult::No);
 }
 
+TEST_CASE("lowerBoundedStackDelta bounds indexed, bitwise-OR, and alignment-masked stack addresses",
+          "[analysis][stack]") {
+  Fixture f;
+  const ExprId entrySp = f.function.entryReg(f.reg("sp"));
+  const ExprId x0 = f.function.entryReg(f.reg("x0"));
+  const ExprId idx32 = f.function.cast(ExprOp::ZExt, Type::integer(64),
+                                       f.function.cast(ExprOp::Trunc, Type::integer(32), x0));
+  const ExprId slot = f.function.binary(ExprOp::Add, entrySp, f.i64(static_cast<uint64_t>(-0x1d0)));
+  const StackFrame frame = StackFrame::compute(f.function);
+
+  // `or(sp - 0x1d0, zext(i32))` >= sp - 0x1d0 unconditionally.
+  const ExprId orAddr = f.function.binary(ExprOp::Or, slot, idx32);
+  REQUIRE(frame.lowerBoundedStackDelta(orAddr).has_value());
+  CHECK(*frame.lowerBoundedStackDelta(orAddr) == -0x1d0);
+
+  // `or((sp - 0x1d0) & -4, idx)` >= sp - 0x1d3.
+  const ExprId aligned =
+      f.function.binary(ExprOp::And, slot, f.i64(static_cast<uint64_t>(-4)));
+  const ExprId alignedOr = f.function.binary(ExprOp::Or, aligned, idx32);
+  REQUIRE(frame.lowerBoundedStackDelta(alignedOr).has_value());
+  CHECK(*frame.lowerBoundedStackDelta(alignedOr) == -0x1d3);
+
+  // `add(sp - 0x1d0, zext(i32))` >= sp - 0x1d0.
+  const ExprId addAddr = f.function.binary(ExprOp::Add, slot, idx32);
+  REQUIRE(frame.lowerBoundedStackDelta(addAddr).has_value());
+  CHECK(*frame.lowerBoundedStackDelta(addAddr) == -0x1d0);
+
+  // Unbounded 64-bit dynamic offset (can be negative!) must NOT return a lower bound.
+  const ExprId unbounded = f.function.binary(ExprOp::Add, slot, x0);
+  CHECK(!frame.lowerBoundedStackDelta(unbounded).has_value());
+  CHECK(frame.mayDeriveSpPointer(unbounded));
+}
+
 }  // namespace
