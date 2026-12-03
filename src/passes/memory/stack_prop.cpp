@@ -34,6 +34,23 @@ namespace {
          name == "malloc_zone_realloc" || name == "_Znwm" || name == "_Znam";
 }
 
+/// Standard C/POSIX/Darwin library calls whose ABI contract guarantees they
+/// never write to the caller's stack frame (heap allocators/deallocators, pure
+/// OS queries, and read-only string/memory comparisons).
+[[nodiscard]] bool isStackPreservingLibcName(std::string_view name) noexcept {
+  if (isHeapAllocatorName(name)) {
+    return true;
+  }
+  if (!name.empty() && name.front() == '_') {
+    name.remove_prefix(1);
+  }
+  return name == "free" || name == "malloc_zone_free" || name == "_ZdlPv" || name == "_ZdaPv" ||
+         name == "arc4random" || name == "arc4random_uniform" || name == "getpid" ||
+         name == "getuid" || name == "geteuid" || name == "mach_absolute_time" ||
+         name == "strlen" || name == "strnlen" || name == "strcmp" || name == "strncmp" ||
+         name == "memcmp" || name == "bcmp";
+}
+
 [[nodiscard]] bool allValuesLiveAndDominate(
     const il::Function& function, il::ExprId root, const analysis::Dominators& dominators,
     il::BlockId targetBlock, const std::unordered_set<il::ValueId>& removedValues) {
@@ -364,12 +381,12 @@ class StackProp {
         }
 
         if (op.code == il::OpCode::Call) {
-          bool isAllocator = false;
+          bool preservesStack = false;
           if (!operands.empty()) {
             const auto calleeName = analysis::callTargetName(function_, operands[0], nameSources_);
-            isAllocator = calleeName.has_value() && isHeapAllocatorName(*calleeName);
+            preservesStack = calleeName.has_value() && isStackPreservingLibcName(*calleeName);
           }
-          if (!isAllocator) {
+          if (!preservesStack) {
             events.push_back({opIdx, /*isCall=*/true, /*isOpaque=*/false, false, false, il::ExprId{},
                               0, function_.callSpDelta(opId), std::nullopt, {}, std::nullopt});
           }
@@ -380,7 +397,7 @@ class StackProp {
           const analysis::AddressInfo info = frame_.classify(operands[0]);
           const unsigned size = op.type.bits() / 8;
           if (info.kind == analysis::AddressKind::Other) {
-            if (isProvablyNonStackPointer(operands[0])) {
+            if (isProvablyNonStackPointer(operands[0], escapes)) {
               continue;
             }
             auto phiDeltas = frame_.exactStackPhiDeltas(operands[0]);
@@ -821,12 +838,14 @@ class StackProp {
 
   /// True when `addr` is provably a heap allocation or null/global pointer
   /// (and therefore cannot alias any local stack slot in the caller's frame).
-  [[nodiscard]] bool isProvablyNonStackPointer(il::ExprId addr) const {
+  [[nodiscard]] bool isProvablyNonStackPointer(il::ExprId addr,
+                                               const analysis::StackEscapeMap& escapes) const {
     std::unordered_set<uint32_t> active;
-    return isProvablyNonStackPointerRec(addr, active, 0);
+    return isProvablyNonStackPointerRec(addr, escapes, active, 0);
   }
 
   [[nodiscard]] bool isProvablyNonStackPointerRec(il::ExprId addr,
+                                                  const analysis::StackEscapeMap& escapes,
                                                   std::unordered_set<uint32_t>& active,
                                                   unsigned depth) const {
     if (!addr.valid() || depth > 12 || !active.insert(addr.index()).second) {
@@ -846,6 +865,49 @@ class StackProp {
             const auto name = analysis::callTargetName(function_, ops[0], nameSources_);
             ok = name.has_value() && isHeapAllocatorName(*name);
           }
+        } else if (def.code == il::OpCode::Load) {
+          // A load from an unescaped local stack slot whose every store in the
+          // function writes a provably non-stack pointer (e.g. a spilled
+          // `malloc` return pointer / null) is itself a non-stack pointer.
+          const auto ops = function_.operands(def);
+          if (!ops.empty()) {
+            const analysis::AddressInfo loadInfo = frame_.classify(ops[0]);
+            if (loadInfo.kind == analysis::AddressKind::StackSlot &&
+                !escapes.isEscaped(loadInfo.delta)) {
+              bool sawStore = false;
+              bool allNonStack = true;
+              const int64_t loadEnd = loadInfo.delta + static_cast<int64_t>(def.type.bits() / 8);
+              for (const il::BlockId bid : function_.blockHandles()) {
+                for (const il::OpId oid : function_.block(bid).ops) {
+                  const il::Op& sop = function_.op(oid);
+                  if (sop.code != il::OpCode::Store) {
+                    continue;
+                  }
+                  const auto sops = function_.operands(sop);
+                  if (sops.size() < 2) {
+                    continue;
+                  }
+                  const analysis::AddressInfo sInfo = frame_.classify(sops[0]);
+                  if (sInfo.kind != analysis::AddressKind::StackSlot) {
+                    continue;
+                  }
+                  const int64_t sEnd = sInfo.delta + static_cast<int64_t>(sop.type.bits() / 8);
+                  if (loadInfo.delta < sEnd && sInfo.delta < loadEnd) {
+                    sawStore = true;
+                    if (sInfo.delta != loadInfo.delta || sop.type != def.type ||
+                        !isProvablyNonStackPointerRec(sops[1], escapes, active, depth + 1)) {
+                      allNonStack = false;
+                      break;
+                    }
+                  }
+                }
+                if (!allNonStack) {
+                  break;
+                }
+              }
+              ok = sawStore && allNonStack;
+            }
+          }
         } else if (def.code == il::OpCode::Phi) {
           const auto ops = function_.operands(def);
           bool anyArm = false;
@@ -855,7 +917,7 @@ class StackProp {
               continue;
             }
             anyArm = true;
-            if (!isProvablyNonStackPointerRec(arm, active, depth + 1)) {
+            if (!isProvablyNonStackPointerRec(arm, escapes, active, depth + 1)) {
               allNonStack = false;
               break;
             }
@@ -865,10 +927,10 @@ class StackProp {
       }
     } else if ((expr.op == il::ExprOp::Add || expr.op == il::ExprOp::Sub) &&
                expr.operandCount == 2 && !frame_.mayDeriveSpPointer(addr)) {
-      if (isProvablyNonStackPointerRec(expr.operands[0], active, depth + 1)) {
+      if (isProvablyNonStackPointerRec(expr.operands[0], escapes, active, depth + 1)) {
         ok = true;
       } else if (expr.op == il::ExprOp::Add &&
-                 isProvablyNonStackPointerRec(expr.operands[1], active, depth + 1)) {
+                 isProvablyNonStackPointerRec(expr.operands[1], escapes, active, depth + 1)) {
         ok = true;
       }
     }

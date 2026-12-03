@@ -10,6 +10,7 @@
 #include <vector>
 
 #include "common/expr_rewrite.h"
+#include "xdec/analysis/known_bits.h"
 #include "xdec/analysis/predicate.h"
 #include "xdec/il/ceval.h"
 #include "xdec/il/function.h"
@@ -91,10 +92,10 @@ class Sccp {
       return out;
     }
     // Sign-bit extraction `shr.u(x:iW, W - 1)` is a 1-bit boolean predicate
-    // equivalent to `x <s 0`: normalize to `cmp.lts(x, 0)` so all implied
-    // sign-bit and comparison facts are collected uniformly.
+    // equivalent to `x <s 0`; any other provably {0, 1} integer value (such as
+    // a Phi of `zext(i1)` values or `x & 1`) is equivalent to `cond != 0`.
     il::ExprId pred = cond;
-    const il::Expr& condExpr = function_.expr(cond);
+    const il::Expr condExpr = function_.expr(cond);
     if (condExpr.op == il::ExprOp::ShrU && condExpr.operandCount == 2 &&
         condExpr.type.isScalarInteger() && condExpr.type.bits() > 1 &&
         condExpr.type.bits() <= 64) {
@@ -103,6 +104,11 @@ class Sccp {
         pred = function_.binary(il::ExprOp::CmpLtS, condExpr.operands[0],
                                 function_.constant(condExpr.type, 0));
       }
+    } else if (condExpr.type.isScalarInteger() && condExpr.type.bits() > 1 &&
+               condExpr.type.bits() <= 64 &&
+               analysis::computeKnownBits(function_, cond, 8).possibleOnes() == 1ULL) {
+      out.emplace(cond.index(), truth ? 1ULL : 0ULL);
+      pred = function_.binary(il::ExprOp::CmpNe, cond, function_.constant(condExpr.type, 0));
     }
     std::unordered_map<uint32_t, il::ExprId> implied;
     analysis::collectImpliedPredicateFacts(function_, pred, truth, implied);
@@ -235,7 +241,7 @@ class Sccp {
           // For IndirectBranch, jump-table indices live inside the Load's
           // address operand; trace through up to 2 nested Loads so changes to
           // any Phi feeding the table index re-enqueue the branch terminator.
-          if (traceThroughLoads && loadDepth < 2 && function_.hasValue(val)) {
+          if (traceThroughLoads && loadDepth < 4 && function_.hasValue(val)) {
             const il::OpId defId = function_.value(val).definition;
             if (defId.valid() && function_.hasOp(defId) &&
                 function_.op(defId).code == il::OpCode::Load) {
@@ -422,7 +428,7 @@ class Sccp {
       if (c.kind != Cell::Kind::Overdefined) {
         return c;
       }
-      if (image_ != nullptr && loadDepth < 2 && function_.hasValue(val)) {
+      if (image_ != nullptr && loadDepth < 4 && function_.hasValue(val)) {
         const il::OpId defId = function_.value(val).definition;
         if (defId.valid() && function_.hasOp(defId)) {
           const il::Op& defOp = function_.op(defId);
@@ -507,14 +513,14 @@ class Sccp {
     std::vector<Frame> work{{root, 0}};
     std::unordered_set<uint32_t> seen;
     unsigned visited = 0;
-    while (!work.empty() && visited < 64) {
+    while (!work.empty() && visited < 128) {
       const auto [id, loadDepth] = work.back();
       work.pop_back();
       if (!id.valid() || !seen.insert(id.index()).second) {
         continue;
       }
       ++visited;
-      const il::Expr& expr = function_.expr(id);
+      const il::Expr expr = function_.expr(id);
       if (expr.type == il::Type::boolean() && expr.op != il::ExprOp::Const) {
         const Cell c = evaluate(id, activeFacts);
         if (c.kind == Cell::Kind::Overdefined ||
@@ -537,7 +543,18 @@ class Sccp {
           continue;
         }
       }
-      if (expr.op == il::ExprOp::Value && loadDepth < 2) {
+      // Any provably {0, 1} integer value (e.g. a Phi merging `zext(i1)` arms
+      // or a 1-bit mask) acts as a 1-bit governing predicate.
+      if (expr.op == il::ExprOp::Value && expr.type.isScalarInteger() && expr.type.bits() > 1 &&
+          expr.type.bits() <= 64 &&
+          analysis::computeKnownBits(function_, id, 8).possibleOnes() == 1ULL) {
+        const Cell c = evaluate(id, activeFacts);
+        if (c.kind == Cell::Kind::Overdefined ||
+            (allowConstPred && c.kind == Cell::Kind::Const)) {
+          return id;
+        }
+      }
+      if (expr.op == il::ExprOp::Value && loadDepth < 4) {
         const il::ValueId val{static_cast<uint32_t>(expr.immediate)};
         if (function_.hasValue(val)) {
           const il::OpId defId = function_.value(val).definition;

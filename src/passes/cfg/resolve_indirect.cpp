@@ -114,15 +114,22 @@ class ResolveIndirect final : public pass::FunctionPass {
         const auto ops = function.operands(terminator);
         if (!ops.empty()) {
           const auto existing = function.targets(terminator);
-          if (!context.sealUnresolvedBranches() && existing.size() == 1) {
+          if (!context.sealUnresolvedBranches()) {
             std::vector<uint64_t> fresh;
             const auto tbl = analysis::matchJumpTable(function, ops[0], singleValue(eval));
             if (tbl.has_value() && tbl->index.valid()) {
-              const analysis::ValueSet idxVs = eval.eval(tbl->index);
-              if (idxVs.isTop() || idxVs.values().size() > existing.size()) {
-                fresh = tableCandidates(context, *image, eval, dominators, blockId, ops[0]);
+              // Only widen 1-target jump tables (higher-arity tables may have
+              // been intentionally tightened by SCCP in `fold-resolved-branch`).
+              if (existing.size() == 1) {
+                const analysis::ValueSet idxVs = eval.eval(tbl->index);
+                if (idxVs.isTop() || idxVs.values().size() > existing.size()) {
+                  fresh = tableCandidates(context, *image, eval, dominators, blockId, ops[0]);
+                }
               }
             } else {
+              // Direct computed targets (e.g. a shared subroutine return slot
+              // `br var_ret`) can legitimately gain a 3rd+ caller on later
+              // rounds without colliding with jump-table tightening.
               const analysis::ValueSet targetVs = eval.eval(ops[0]);
               if (!targetVs.isTop() && targetVs.values().size() > existing.size()) {
                 fresh = valueSetCandidates(context, *image, eval, ops[0]);
@@ -179,7 +186,49 @@ class ResolveIndirect final : public pass::FunctionPass {
       changed |= resolved;
     }
     if (changed) {
+      // Snapshot each block's predecessors before `rebuildEdges()` so that if
+      // an in-place resolution added a new edge into a block that already has
+      // SSA Phis, we insert `undef` at the new predecessor index to preserve
+      // SSA Phi arity (full re-lift on discovery handles new blocks; this
+      // protects the final pass when resolving to already-lifted blocks).
+      std::unordered_map<uint32_t, std::vector<il::BlockId>> oldPreds;
+      for (const il::BlockId bid : function.blockHandles()) {
+        const auto& b = function.block(bid);
+        if (!b.ops.empty() && function.op(b.ops.front()).code == il::OpCode::Phi) {
+          oldPreds.emplace(bid.index(), b.predecessors);
+        }
+      }
       function.rebuildEdges();
+      for (const auto& [bIdx, prevPreds] : oldPreds) {
+        const il::BlockId bid{bIdx};
+        const auto& newPreds = function.block(bid).predecessors;
+        if (newPreds.size() == prevPreds.size() &&
+            std::equal(newPreds.begin(), newPreds.end(), prevPreds.begin())) {
+          continue;
+        }
+        std::vector<il::ExprId> rebuilt;
+        for (const il::OpId oid : function.block(bid).ops) {
+          const il::Op& op = function.op(oid);
+          if (op.code != il::OpCode::Phi) {
+            break;
+          }
+          const auto oldOps = function.operands(op);
+          if (oldOps.size() != prevPreds.size()) {
+            continue;
+          }
+          rebuilt.clear();
+          rebuilt.reserve(newPreds.size());
+          for (const il::BlockId p : newPreds) {
+            const auto it = std::find(prevPreds.begin(), prevPreds.end(), p);
+            if (it != prevPreds.end()) {
+              rebuilt.push_back(oldOps[static_cast<std::size_t>(it - prevPreds.begin())]);
+            } else {
+              rebuilt.push_back(function.undefined(op.type));
+            }
+          }
+          function.setOperands(oid, rebuilt);
+        }
+      }
     }
     if (context.sealUnresolvedBranches()) {
       // After rebuildEdges, so reachability reflects everything just resolved:

@@ -185,8 +185,9 @@ struct Probe {
   /// DriverOptions::maxDiscoveryPerBranch), counted so the round can say so.
   std::size_t declined = 0;
 
-  Result<bool> run(il::Function& function, const ByteReader& reader,
-                   const DriverOptions& options) {
+  Result<bool> run(il::Function& function, const spec::SpecEngine& engine,
+                   const ByteReader& reader, pass::Registry& registry,
+                   const DriverOptions& options, LeafHelperCache& leafCache) {
     std::unique_ptr<pass::Pass> pass = passes::makeResolveIndirectPass();
     pass::Context context(function);
     context.setImage(reader);
@@ -237,12 +238,27 @@ struct Probe {
     const Resolutions preFold = harvest(function);
     std::unique_ptr<pass::Pass> foldPass = passes::makeFoldResolvedBranchPass();
     bool foldedAny = false;
-    for (unsigned iter = 0; iter < 32; ++iter) {
-      XDEC_TRY(const bool step, foldPass->run(context));
-      if (!step) {
-        break;
+    auto runFoldBurst = [&]() -> Result<void> {
+      for (unsigned iter = 0; iter < 32; ++iter) {
+        XDEC_TRY(const bool step, foldPass->run(context));
+        if (!step) {
+          break;
+        }
+        foldedAny = true;
       }
+      return ok();
+    };
+    XDEC_TRY_VOID(runFoldBurst());
+
+    // 1b. Now that SCCP inside fold-resolved-branch has folded indirect call
+    //     targets to constants, retry on-demand single-block leaf helper
+    //     inlining if unresolved indirect branches remain.
+    if (tryInlineLeafHelpers(function, engine, reader, registry, options, leafCache)) {
       foldedAny = true;
+      pass::Manager ssaMgr(options.discoveryObserver);
+      configure(ssaMgr, reader, options);
+      XDEC_TRY_VOID(ssaMgr.runTo(function, registry, il::Maturity::Ssa));
+      XDEC_TRY_VOID(runFoldBurst());
     }
     if (foldedAny) {
       for (const il::BlockId bid : function.blockHandles()) {
@@ -519,6 +535,26 @@ Result<DriverResult> decompileImpl(const spec::SpecEngine& engine, const ByteRea
         if (tryInlineLeafHelpers(*finalFn, engine, reader, registry, options, leafCache)) {
           XDEC_TRY_VOID(manager.runTo(*finalFn, registry, il::Maturity::Ssa));
         }
+        // Mirror Probe's post-fold leaf inlining so SCCP-resolved leaf helpers
+        // are also inlined during the final observed pass.
+        if (hasUnresolvedIndirectBranch(*finalFn)) {
+          pass::Context foldCtx(*finalFn);
+          foldCtx.setImage(reader);
+          foldCtx.setMemoryFacts(options.memory);
+          foldCtx.setEntryRegFacts(options.entryRegs);
+          foldCtx.setCallSiteFacts(options.callSiteFacts);
+          foldCtx.setPathExploreOptions(&options.pathExplore);
+          auto foldPass = passes::makeFoldResolvedBranchPass();
+          for (unsigned iter = 0; iter < 32; ++iter) {
+            XDEC_TRY(const bool step, foldPass->run(foldCtx));
+            if (!step) {
+              break;
+            }
+          }
+          if (tryInlineLeafHelpers(*finalFn, engine, reader, registry, options, leafCache)) {
+            XDEC_TRY_VOID(manager.runTo(*finalFn, registry, il::Maturity::Ssa));
+          }
+        }
       }
       XDEC_TRY_VOID(manager.runTo(*finalFn, registry, options.target));
     }
@@ -664,7 +700,8 @@ Result<DriverResult> decompileImpl(const spec::SpecEngine& engine, const ByteRea
       bool probeChanged = false;
       {
         XDEC_SPAN(probeSpan, "driver", "probe");
-        XDEC_TRY(const bool mutated, probe.run(*lifted->function, reader, options));
+        XDEC_TRY(const bool mutated,
+                 probe.run(*lifted->function, engine, reader, registry, options, leafCache));
         probeChanged = mutated;
         probeSpan.set("discoveries", probe.discoveries.size());
       }
@@ -689,6 +726,12 @@ Result<DriverResult> decompileImpl(const spec::SpecEngine& engine, const ByteRea
       passEdges += absorb(resolved, probe.pending);
       for (const auto& [branchVa, tightVas] : probe.tightened) {
         resolved[branchVa] = tightVas;
+      }
+      if (!probe.tightened.empty()) {
+        // Tightening pruned bogus jump-table edges; re-lift on the next round
+        // so downstream SSA/SCCP sees the cleaner CFG and can resolve newly
+        // exposed constants.
+        foundEdges += probe.tightened.size();
       }
       resolvedEdges += passEdges;
       foundEdges += passEdges;

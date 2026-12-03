@@ -10,6 +10,7 @@
 #include "xdec/analysis/abi.h"
 #include "xdec/analysis/call_abi.h"
 #include "xdec/analysis/dominators.h"
+#include "xdec/analysis/image_eval.h"
 #include "xdec/analysis/plt_stub.h"
 #include "xdec/analysis/reachability.h"
 #include "xdec/il/expr.h"
@@ -254,8 +255,29 @@ bool tryInlineLeafHelpers(il::Function& function, const spec::SpecEngine& engine
     return false;
   }
 
-  const analysis::Dominators dom = analysis::Dominators::compute(function);
   const analysis::AbiSpec abi = analysis::AbiSpec::defaultFor(function);
+
+  // Backward reachability from unresolved indirect branches: any small leaf
+  // helper on a path reaching an unresolved branch can obscure both its return
+  // value and its exact memory footprint (blocking StackProp forwarding of
+  // return-address slots across an intervening branch).
+  std::unordered_set<uint32_t> canReachUnresolved;
+  std::vector<il::BlockId> bwork = unresolvedBlocks;
+  for (const il::BlockId ub : unresolvedBlocks) {
+    canReachUnresolved.insert(ub.index());
+  }
+  while (!bwork.empty()) {
+    const il::BlockId cur = bwork.back();
+    bwork.pop_back();
+    for (const il::BlockId pred : function.block(cur).predecessors) {
+      if (reachable.contains(pred) && canReachUnresolved.insert(pred.index()).second) {
+        bwork.push_back(pred);
+      }
+    }
+  }
+
+  analysis::ImageEval targetEval(function, reader, options.entryRegs, options.memory.immutable,
+                                 options.callSiteFacts);
 
   struct CallSite {
     il::BlockId block;
@@ -264,14 +286,7 @@ bool tryInlineLeafHelpers(il::Function& function, const spec::SpecEngine& engine
   };
   std::vector<CallSite> sites;
   for (const il::BlockId bid : reachable) {
-    bool feedsUnresolved = false;
-    for (const il::BlockId ub : unresolvedBlocks) {
-      if (bid == ub || dom.dominates(bid, ub)) {
-        feedsUnresolved = true;
-        break;
-      }
-    }
-    if (!feedsUnresolved) {
+    if (!canReachUnresolved.contains(bid.index())) {
       continue;
     }
     for (const il::OpId oid : function.block(bid).ops) {
@@ -284,8 +299,13 @@ bool tryInlineLeafHelpers(il::Function& function, const spec::SpecEngine& engine
         continue;
       }
       uint64_t calleeVa = 0;
-      if (!function.asConstant(ops[0], calleeVa) || calleeVa == 0 ||
-          calleeVa == function.entryVa()) {
+      if (!function.asConstant(ops[0], calleeVa)) {
+        const analysis::ValueSet vs = targetEval.eval(ops[0]);
+        if (!vs.isTop() && vs.values().size() == 1) {
+          calleeVa = vs.values().front();
+        }
+      }
+      if (calleeVa == 0 || calleeVa == function.entryVa()) {
         continue;
       }
       if (!options.memory.isExecutable(calleeVa)) {

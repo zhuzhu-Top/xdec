@@ -319,6 +319,135 @@ std::optional<int64_t> StackFrame::lowerBoundedStackDelta(il::ExprId address) co
     return false;
   };
 
+  if (expr.op == il::ExprOp::Add || expr.op == il::ExprOp::Sub) {
+    // Flatten additive chains `(sp + c1 + off1) + c2 - c3` so complementary
+    // pointer-masking constants (e.g. `c1 + c2 == -0x1880 mod 2^64`) cancel
+    // before checking the resulting negative stack delta and non-negative
+    // offsets.
+    bool sawSp = false;
+    uint64_t totalConst = 0;
+    std::vector<il::ExprId> extraTerms;
+    bool validFlat = true;
+    auto flatten = [&](auto& self, il::ExprId cur, bool neg, unsigned depth) -> void {
+      if (!validFlat || !cur.valid() || depth > 8) {
+        validFlat = false;
+        return;
+      }
+      uint64_t k = 0;
+      if (function_->asConstant(cur, k)) {
+        totalConst = neg ? (totalConst - k) : (totalConst + k);
+        return;
+      }
+      const il::Expr& ce = function_->expr(cur);
+      if (ce.op == il::ExprOp::EntryReg &&
+          il::RegId{static_cast<uint32_t>(ce.immediate)} == spRoot_) {
+        if (neg || sawSp) {
+          validFlat = false;
+          return;
+        }
+        sawSp = true;
+        return;
+      }
+      if (!neg && ce.op == il::ExprOp::Add && ce.operandCount == 2) {
+        self(self, ce.operands[0], false, depth + 1);
+        self(self, ce.operands[1], false, depth + 1);
+        return;
+      }
+      if (!neg && ce.op == il::ExprOp::Sub && ce.operandCount == 2) {
+        self(self, ce.operands[0], false, depth + 1);
+        self(self, ce.operands[1], true, depth + 1);
+        return;
+      }
+      if (neg) {
+        validFlat = false;
+        return;
+      }
+      // Look through a single-value Phi of a constant (common when a masked
+      // offset constant is carried into a block).
+      if (ce.op == il::ExprOp::Value) {
+        const il::ValueId vid{static_cast<uint32_t>(ce.immediate)};
+        if (function_->hasValue(vid) && function_->hasOp(function_->value(vid).definition)) {
+          const il::Op& def = function_->op(function_->value(vid).definition);
+          if (def.code == il::OpCode::Phi) {
+            std::optional<uint64_t> commonC;
+            bool allSameConst = true;
+            for (const il::ExprId arm : function_->operands(def)) {
+              if (arm == cur) {
+                continue;
+              }
+              uint64_t ac = 0;
+              if (!function_->asConstant(arm, ac)) {
+                allSameConst = false;
+                break;
+              }
+              if (!commonC.has_value()) {
+                commonC = ac;
+              } else if (*commonC != ac) {
+                allSameConst = false;
+                break;
+              }
+            }
+            if (allSameConst && commonC.has_value()) {
+              totalConst += *commonC;
+              return;
+            }
+          }
+        }
+      }
+      extraTerms.push_back(cur);
+    };
+    flatten(flatten, address, false, 0);
+    if (validFlat && sawSp) {
+      int64_t minDelta = static_cast<int64_t>(totalConst);
+      bool deltaOk = (minDelta <= 0 && minDelta >= -(int64_t{1} << 28));
+      std::size_t consumedIdx = extraTerms.size();
+      if (!deltaOk && !extraTerms.empty()) {
+        // Check if one term cancels the huge pointer-masking constant into a
+        // small negative stack delta (e.g. `t62 + 0x8a7af74d5d94d635 ∈ {-0x18a0, -0x1890, -0x1880}`).
+        for (std::size_t i = 0; i < extraTerms.size(); ++i) {
+          if (mayDeriveSpPointer(extraTerms[i])) {
+            continue;
+          }
+          const auto vals = enumerateSmallDomainValues(*function_, extraTerms[i], 8, 96, 32);
+          if (!vals.has_value() || vals->empty()) {
+            continue;
+          }
+          int64_t lo = 0;
+          bool allValid = true;
+          for (const uint64_t v : *vals) {
+            const int64_t d = static_cast<int64_t>(totalConst + v);
+            if (d > 0 || d < -(int64_t{1} << 28)) {
+              allValid = false;
+              break;
+            }
+            lo = std::min(lo, d);
+          }
+          if (allValid) {
+            minDelta = lo;
+            deltaOk = true;
+            consumedIdx = i;
+            break;
+          }
+        }
+      }
+      if (deltaOk) {
+        bool allBounded = true;
+        for (std::size_t i = 0; i < extraTerms.size(); ++i) {
+          if (i == consumedIdx) {
+            continue;
+          }
+          if (mayDeriveSpPointer(extraTerms[i]) ||
+              !isBoundedNonNegativeOffset(isBoundedNonNegativeOffset, extraTerms[i], 0)) {
+            allBounded = false;
+            break;
+          }
+        }
+        if (allBounded) {
+          return minDelta;
+        }
+      }
+    }
+  }
   if (expr.op == il::ExprOp::Add) {
     for (const int arm : {0, 1}) {
       if (const auto base = lowerBoundedStackDelta(expr.operands[arm]);

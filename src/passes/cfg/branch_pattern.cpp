@@ -10,6 +10,7 @@
 #include "xdec/analysis/image_eval.h"
 #include "xdec/analysis/index_bound.h"
 #include "xdec/analysis/jump_table.h"
+#include "xdec/analysis/known_bits.h"
 #include "xdec/binary/cache_pointer.h"
 #include "xdec/il/function.h"
 #include "xdec/support/bits.h"
@@ -99,6 +100,13 @@ struct BoolLeafFinder {
         }
         return;
       case il::ExprOp::Value: {
+        // A value whose known bits prove it lies strictly in {0, 1} (e.g. a
+        // Phi merging `zext(i1)` arms) is a genuine 2-way boolean selector.
+        if (e.type.isScalarInteger() && e.type.bits() > 1 && e.type.bits() <= 64 &&
+            analysis::computeKnownBits(fn, id, 8).possibleOnes() == 1ULL) {
+          recordBool(id, true);
+          return;
+        }
         const analysis::ValueSet vs = eval.eval(id);
         if (!vs.isTop() && vs.values().size() >= 2 && vs.values().size() <= 8) {
           recordAux(id);
@@ -471,10 +479,14 @@ struct BoolLeafFinder {
 
   il::ExprId cond = finder.found;
   if (finder.isMsbShift) {
-    // `shr.u(x, w-1) == 1`  <=>  `x <s 0`.
     const il::Expr e = function.expr(finder.found);
-    const il::ExprId src = e.operands[0];
-    cond = function.binary(il::ExprOp::CmpLtS, src, function.constant(e.type, 0));
+    if (e.op == il::ExprOp::ShrU && e.operandCount == 2) {
+      // `shr.u(x, w-1) == 1`  <=>  `x <s 0`.
+      cond = function.binary(il::ExprOp::CmpLtS, e.operands[0], function.constant(e.type, 0));
+    } else {
+      // Provably {0, 1} integer value: `v == 1` <=> `v != 0`.
+      cond = function.binary(il::ExprOp::CmpNe, finder.found, function.constant(e.type, 0));
+    }
   }
   // Canonicalise `not(inner)` by flipping the two branch targets so emitted C
   // reads `if (a == b)` instead of `if (!(a == b))`.

@@ -387,6 +387,14 @@ il::ExprId simplifySelectExpr(il::Function& function, const il::Expr& expr, il::
     }
     // Boolean select collapsing to `cond`, `!cond`, `And`, or `Or`.
     if (expr.type.bits() == 1 && function.expr(cond).type == expr.type) {
+      if (tVal == cond) {
+        // select(c, c, d) -> c | d
+        return function.binary(il::ExprOp::Or, cond, fVal);
+      }
+      if (fVal == cond) {
+        // select(c, d, c) -> c & d
+        return function.binary(il::ExprOp::And, cond, tVal);
+      }
       const bool hasT = function.asConstant(tVal, kt);
       const bool hasF = function.asConstant(fVal, kf);
       if (hasT && hasF) {

@@ -1197,6 +1197,24 @@ TEST_CASE("cmn signed flag lowering, SExt range bounds, and reassociated BoolVal
       ExprOp::Add, y32,
       f.function.select(np, f.function.constant(u32, 0x24u), f.function.constant(u32, 0xfffffff8u)));
   CHECK(simplified == expected);
+
+  // 4. Boolean select idempotence: select(c, c, d) -> c | d, select(c, d, c) -> c & d
+  const ExprId d = f.function.binary(ExprOp::CmpLtU, y32, f.function.constant(u32, 5));
+  CHECK(xdec::passes::simplifyAlgebra(f.function, f.function.select(p, p, d)) ==
+        f.function.binary(ExprOp::Or, p, d));
+  CHECK(xdec::passes::simplifyAlgebra(f.function, f.function.select(p, d, p)) ==
+        f.function.binary(ExprOp::And, p, d));
+
+  // 5. Demanded-bits opaque Mul & Mask constant folding:
+  //    ((((x << 3) | 0xa6) & 0xffffffe7) * 0x3f) & 0xb0 === 0x90 for all x.
+  const ExprId shl3 = f.function.binary(ExprOp::Shl, x32, f.function.constant(u32, 3));
+  const ExprId masked = f.function.binary(
+      ExprOp::And, f.function.binary(ExprOp::Or, shl3, f.function.constant(u32, 0xa6u)),
+      f.function.constant(u32, 0xffffffe7u));
+  const ExprId opaque = f.function.binary(
+      ExprOp::And, f.function.binary(ExprOp::Mul, masked, f.function.constant(u32, 0x3fu)),
+      f.function.constant(u32, 0xb0u));
+  CHECK(xdec::passes::simplifyAlgebra(f.function, opaque) == f.function.constant(u32, 0x90u));
 }
 
 }  // namespace

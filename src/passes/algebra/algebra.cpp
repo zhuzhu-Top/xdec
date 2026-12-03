@@ -13,6 +13,7 @@
 #include <utility>
 #include <vector>
 
+#include "xdec/analysis/known_bits.h"
 #include "xdec/analysis/predicate.h"
 #include "xdec/il/ceval.h"
 #include "xdec/obs/log.h"
@@ -352,6 +353,55 @@ class Algebra {
     }
     if (const il::ExprId carry = matchCarryCompare(function_, expr); carry.valid()) {
       return carry;
+    }
+    // Demanded-bits constant folding for masked expressions:
+    //   (a * b) & M  only depends on bits [0..bit_width(M)-1] of `a` and `b`.
+    // Use `KnownBits` on `a` and `b` restricted to `lowMask(bit_width(M))`:
+    // when the remaining unknown bits across both operands total <= 6,
+    // exhaustively test all submasks and fold to `Const(c)` if invariant.
+    if (pred_.constant(y, k2) && k2 != 0 && expr.type.isScalarInteger() &&
+        expr.type.bits() <= 64) {
+      const unsigned w = expr.type.bits();
+      const unsigned topBits = static_cast<unsigned>(std::bit_width(k2));
+      if (topBits < w && function_.expr(x).op == il::ExprOp::Mul &&
+          function_.expr(x).operandCount == 2) {
+        const uint64_t demMask = lowMask(topBits);
+        const il::Expr mulE = function_.expr(x);
+        const analysis::KnownBits kbA = analysis::computeKnownBits(function_, mulE.operands[0], 12);
+        const analysis::KnownBits kbB = analysis::computeKnownBits(function_, mulE.operands[1], 12);
+        const uint64_t oneA = kbA.one & demMask;
+        const uint64_t oneB = kbB.one & demMask;
+        const uint64_t unkA = (~(kbA.one | kbA.zero)) & demMask;
+        const uint64_t unkB = (~(kbB.one | kbB.zero)) & demMask;
+        if (std::popcount(unkA) + std::popcount(unkB) <= 6) {
+          const uint64_t first = (oneA * oneB) & k2;
+          bool allSame = true;
+          for (uint64_t subA = unkA;; subA = (subA - 1) & unkA) {
+            const uint64_t av = oneA | subA;
+            for (uint64_t subB = unkB;; subB = (subB - 1) & unkB) {
+              const uint64_t bv = oneB | subB;
+              if (((av * bv) & k2) != first) {
+                allSame = false;
+                break;
+              }
+              if (subB == 0) {
+                break;
+              }
+            }
+            if (!allSame || subA == 0) {
+              break;
+            }
+          }
+          if (allSame) {
+            return function_.constant(expr.type, first);
+          }
+        }
+      }
+      const il::ExprId curId = unchanged(expr);
+      if (const auto vals = analysis::enumerateSmallDomainValues(function_, curId, 8, 64, 2);
+          vals.has_value() && vals->size() == 1) {
+        return function_.constant(expr.type, (*vals)[0]);
+      }
     }
     return unchanged(expr);
   }
