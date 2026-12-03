@@ -89,6 +89,7 @@ xdec::Result<xdec::types::TypeDatabase> loadTypes(std::span<const std::string> s
     }
     if (const auto imported = image.importNameAt(va)) {
       out.importName = std::string{*imported};
+      out.addend = relocation->addend;
     }
     return out;
   };

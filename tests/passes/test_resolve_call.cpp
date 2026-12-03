@@ -10,6 +10,7 @@
 #include <vector>
 
 #include "il/il_test_support.h"
+#include "xdec/analysis/import_callee.h"
 #include "xdec/binary/cache_pointer.h"
 #include "xdec/il/function.h"
 #include "xdec/il/verify.h"
@@ -500,4 +501,45 @@ TEST_CASE("a GOT-indirect call to a known noreturn import seals its fallthrough"
   REQUIRE(termId.valid());
   CHECK(b.function.op(termId).code == OpCode::Unreachable);
   CHECK(b.function.block(next).predecessors.empty());
+}
+
+TEST_CASE("biased import slot (load(slot) - addend) resolves import name and noreturn",
+          "[passes][resolve-call]") {
+  Space space;
+  xdec::MemoryFacts facts = Space::facts();
+  const uint64_t slot = Space::kData + 0x88;
+  facts.loader = [slot](uint64_t va) {
+    xdec::LoaderValue value;
+    if (va == slot) {
+      value.importName = "_abort";
+      value.addend = 2;
+    }
+    return value;
+  };
+
+  Builder b;
+  const BlockId entry = b.block(0x1000);
+  const BlockId next = b.block(0x2000);
+  const il::ValueId ptr = b.function.appendLoad(entry, 0x1000, Type::integer(64), b.i64(slot));
+  const il::ExprId unbiased =
+      b.function.binary(ExprOp::Sub, b.function.valueRef(ptr), b.i64(2));
+  const il::OpId callOp = b.function.appendCall(entry, 0x1004, unbiased, Type::integer(64));
+  b.function.appendBranch(entry, 0x1008, next);
+  b.function.appendReturn(next, 0x2000);
+  b.atCfg();
+
+  xdec::pass::Registry registry;
+  xdec::passes::registerBuiltinPasses(registry);
+  xdec::pass::Manager manager;
+  manager.setImage(space.reader());
+  manager.setMemoryFacts(facts);
+  REQUIRE(manager.runTo(b.function, registry, Maturity::Ssa));
+
+  const auto imported = xdec::analysis::importNameThroughSlot(
+      b.function, facts, b.function.operands(b.function.op(callOp))[0]);
+  REQUIRE(imported.has_value());
+  CHECK(*imported == "_abort");
+  const il::OpId termId = b.function.block(entry).terminator();
+  REQUIRE(termId.valid());
+  CHECK(b.function.op(termId).code == OpCode::Unreachable);
 }

@@ -1247,16 +1247,9 @@ class AstLowerer {
       const bool isTailCall = opNote.find("tail call") != std::string_view::npos;
       bool readOnlyGot = false;
       if (ctx_.options.addresses) {
-        const il::Expr& e = ctx_.function.expr(operands[0]);
-        if (e.op == il::ExprOp::Value) {
-          const il::OpId defId =
-              ctx_.function.value(il::ValueId{static_cast<uint32_t>(e.immediate)}).definition;
-          uint64_t slot = 0;
-          if (defId.valid() && ctx_.function.op(defId).code == il::OpCode::Load &&
-              ctx_.function.asConstantThroughCasts(
-                  ctx_.function.operands(ctx_.function.op(defId))[0], slot)) {
-            readOnlyGot = !ctx_.options.addresses(slot).writable;
-          }
+        if (const auto slotInfo =
+                analysis::importSlotFromTarget(ctx_.function, operands[0])) {
+          readOnlyGot = !ctx_.options.addresses(slotInfo->first).writable;
         }
       }
       if (isTailCall || readOnlyGot) {

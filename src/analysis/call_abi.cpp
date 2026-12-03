@@ -84,7 +84,21 @@ std::optional<std::string> callTargetName(const il::Function& function, il::Expr
   if (sources.memory == nullptr) {
     return std::nullopt;
   }
-  const il::Expr& expr = function.expr(resolved);
+  il::ExprId inner = resolved;
+  int64_t bias = 0;
+  const il::Expr& top = function.expr(resolved);
+  if ((top.op == il::ExprOp::Add || top.op == il::ExprOp::Sub) && top.operandCount == 2) {
+    uint64_t c = 0;
+    if (foldAddress(function, top.operands[1], c, 0)) {
+      inner = top.operands[0];
+      bias = top.op == il::ExprOp::Add ? static_cast<int64_t>(c)
+                                       : static_cast<int64_t>(0ULL - c);
+    } else if (top.op == il::ExprOp::Add && foldAddress(function, top.operands[0], c, 0)) {
+      inner = top.operands[1];
+      bias = static_cast<int64_t>(c);
+    }
+  }
+  const il::Expr& expr = function.expr(inner);
   if (expr.op != il::ExprOp::Value) {
     return std::nullopt;
   }
@@ -102,11 +116,12 @@ std::optional<std::string> callTargetName(const il::Function& function, il::Expr
       !foldAddress(function, rewritten(sources, operands[0]), slot, 0)) {
     return std::nullopt;
   }
-  std::string name = sources.memory->loaderValueAt(slot).importName;
-  if (name.empty()) {
+  const LoaderValue bound = sources.memory->loaderValueAt(slot);
+  if (bound.importName.empty() ||
+      static_cast<uint64_t>(bound.addend) + static_cast<uint64_t>(bias) != 0ULL) {
     return std::nullopt;
   }
-  return name;
+  return bound.importName;
 }
 
 }  // namespace xdec::analysis

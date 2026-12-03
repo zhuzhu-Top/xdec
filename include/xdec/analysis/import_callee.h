@@ -35,6 +35,11 @@ namespace xdec::analysis {
 /// `profile` aliases the result the same way `calleeThroughImportSlot` does;
 /// nullopt for anything that is not this shape, or whose slot the loader has
 /// not resolved to a name.
+/// If `target` is `load(slot)` or `load(slot) +/- bias` for a constant slot
+/// address, returns `{slot, signed_bias}`.
+[[nodiscard]] std::optional<std::pair<uint64_t, int64_t>> importSlotFromTarget(
+    const il::Function& function, il::ExprId target);
+
 [[nodiscard]] std::optional<std::string> importNameThroughSlot(
     const il::Function& function, const MemoryFacts& memory, il::ExprId target,
     const binary::TargetProfile* profile = nullptr);

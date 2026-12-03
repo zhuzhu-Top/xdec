@@ -847,8 +847,9 @@ class MachOLoader {
     // Shared by both formats this loader decodes: ordinal:24, addend:8,
     // reserved:19, next:12, bind:1 (already known to be 1 here).
     const auto ordinal = static_cast<uint32_t>(word & 0xffffffu);   // 24 bits
-    const auto addend = static_cast<int64_t>((word >> 24) & 0xffu);  // 8 bits, unsigned per spec
-    const std::string name = resolveChainedImportName(ordinal);
+    const auto inlineAddend = static_cast<int64_t>((word >> 24) & 0xffu);  // 8 bits, unsigned per spec
+    int64_t tableAddend = 0;
+    const std::string name = resolveChainedImport(ordinal, tableAddend);
     if (name.empty()) {
       return;  // Ordinal out of range or the import table could not be read.
     }
@@ -856,12 +857,13 @@ class MachOLoader {
     relocation.va = va;
     relocation.kind = RelocKind::GotSlot;
     relocation.width = kPointerSize;
-    relocation.addend = addend;
+    relocation.addend = tableAddend + inlineAddend;
     relocation.symbolIndex = importSymbolIndex(name);
     relocations_.push_back(relocation);
   }
 
-  std::string resolveChainedImportName(uint32_t ordinal) {
+  std::string resolveChainedImport(uint32_t ordinal, int64_t& outAddend) {
+    outAddend = 0;
     if (ordinal >= imports_.count) {
       return {};
     }
@@ -880,6 +882,9 @@ class MachOLoader {
         const auto word = static_cast<uint32_t>(reader_.u32(imports_.header + entry));
         nameOffset =
             (word >> kChainedImportNameOffsetShift) & kChainedImportNameOffsetMask;
+        if (imports_.format == kChainedImportFormatAddend) {
+          outAddend = static_cast<int32_t>(reader_.u32(imports_.header + entry + 4));
+        }
         break;
       }
       case kChainedImportFormatAddend64: {
@@ -887,6 +892,7 @@ class MachOLoader {
         const uint64_t entry = imports_.importsOffset + uint64_t{ordinal} * entrySize;
         const uint64_t word = reader_.u64(imports_.header + entry);
         nameOffset = static_cast<uint32_t>(word >> kChainedImport64NameOffsetShift);
+        outAddend = static_cast<int64_t>(reader_.u64(imports_.header + entry + 8));
         break;
       }
       default:

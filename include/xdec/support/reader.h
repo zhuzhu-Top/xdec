@@ -49,6 +49,11 @@ struct LoaderValue {
   /// from one. There is no address to give — which module wins is a run-time
   /// question — but the name is the more useful half anyway.
   std::string importName;
+  /// Signed relocation addend applied by the loader to the imported symbol
+  /// (e.g. Mach-O `BIND_OPCODE_SET_ADDEND_SLEB` or `DYLD_CHAINED_IMPORT_ADDEND`).
+  /// A call targeting `load(slot) + bias` resolves to `importName` when
+  /// `addend + bias == 0`.
+  int64_t addend = 0;
 
   [[nodiscard]] bool known() const noexcept { return hasAddress || !importName.empty(); }
 };

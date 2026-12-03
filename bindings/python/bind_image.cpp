@@ -153,6 +153,7 @@ PyDecompileResult PyImage::decompile(uint64_t entryVa, bool structuredExprs,
       }
       if (const auto imp = img.importNameAt(va)) {
         out.importName = std::string{*imp};
+        out.addend = reloc->addend;
       }
     }
     return out;

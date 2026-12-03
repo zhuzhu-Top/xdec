@@ -1,16 +1,273 @@
 // fold-resolved-branch (see the header for the contract).
 #include "xdec/passes/fold_resolved_branch.h"
 
+#include <array>
+#include <optional>
 #include <set>
+#include <span>
 #include <utility>
 #include <vector>
 
+#include "xdec/analysis/image_eval.h"
+#include "xdec/analysis/jump_table.h"
+#include "xdec/binary/cache_pointer.h"
 #include "xdec/il/expr_roots.h"
 #include "xdec/il/function.h"
+#include "xdec/support/bits.h"
 
 namespace xdec::passes {
 
 namespace {
+
+constexpr uint64_t kNoTarget = ~uint64_t{0};
+
+[[nodiscard]] uint64_t maskWidth(uint64_t v, unsigned bits) noexcept {
+  return bits >= 64 ? v : zeroExtend(v, bits);
+}
+
+[[nodiscard]] uint64_t tableEntryTarget(const ByteReader& image,
+                                        const analysis::JumpTable& table, uint64_t index) {
+  const uint64_t slot = table.base + index * table.stride;
+  std::array<std::byte, 8> bytes{};
+  const std::size_t width = table.entryBits / 8;
+  if (width == 0 || width > 8 || !image(slot, std::span<std::byte>(bytes).subspan(0, width))) {
+    return kNoTarget;
+  }
+  uint64_t entry = 0;
+  for (std::size_t at = 0; at < width; ++at) {
+    entry |= static_cast<uint64_t>(bytes[at]) << (at * 8);
+  }
+  const uint64_t offset =
+      (table.signedOffsets ? static_cast<uint64_t>(signExtend(entry, table.entryBits)) : entry)
+      << table.offsetShift;
+  return table.relative ? (table.anchor + offset) : (entry + table.entryBias);
+}
+
+/// Finds a single 1-bit boolean expression governing `id` (either an `i1`
+/// expression or an MSB shift `shr.u(x, w-1)`), returning false when `id`
+/// depends on zero or >= 2 independent non-constant leaves.
+struct BoolLeafFinder {
+  const il::Function& fn;
+  analysis::ImageEval& eval;
+  il::ExprId found;
+  bool isMsbShift = false;
+  bool failed = false;
+
+  [[nodiscard]] bool isConst(il::ExprId id) const {
+    uint64_t c = 0;
+    if (fn.asConstant(id, c)) {
+      return true;
+    }
+    const analysis::ValueSet vs = eval.eval(id);
+    return !vs.isTop() && vs.values().size() == 1;
+  }
+
+  void recordBool(il::ExprId b, bool msbShift) {
+    if (!found.valid()) {
+      found = b;
+      isMsbShift = msbShift;
+    } else if (found != b || isMsbShift != msbShift) {
+      failed = true;
+    }
+  }
+
+  void walk(il::ExprId id, unsigned depth = 0) {
+    if (failed || depth > 16 || !id.valid() || isConst(id)) {
+      return;
+    }
+    const il::Expr& e = fn.expr(id);
+    if (e.type.isBoolean()) {
+      if (e.op == il::ExprOp::Not && e.operandCount == 1) {
+        walk(e.operands[0], depth + 1);
+        return;
+      }
+      recordBool(id, false);
+      return;
+    }
+    // Single-bit MSB extraction: `shr.u(x, width - 1)` takes values in {0, 1}.
+    if (e.op == il::ExprOp::ShrU && e.operandCount == 2 && e.type.isScalarInteger()) {
+      uint64_t amt = 0;
+      if (fn.asConstant(e.operands[1], amt) && amt + 1 == e.type.bits()) {
+        recordBool(id, true);
+        return;
+      }
+    }
+    switch (e.op) {
+      case il::ExprOp::ZExt:
+      case il::ExprOp::SExt:
+      case il::ExprOp::Trunc:
+      case il::ExprOp::Not:
+      case il::ExprOp::Neg:
+      case il::ExprOp::Add:
+      case il::ExprOp::Sub:
+      case il::ExprOp::Mul:
+      case il::ExprOp::Shl:
+      case il::ExprOp::And:
+      case il::ExprOp::Or:
+      case il::ExprOp::Xor:
+      case il::ExprOp::Select:
+        for (unsigned i = 0; i < e.operandCount; ++i) {
+          walk(e.operands[i], depth + 1);
+        }
+        return;
+      default:
+        failed = true;
+        return;
+    }
+  }
+};
+
+/// Evaluates `id` concretely assuming `boolLeaf` evaluates to `boolVal` (0 or 1).
+[[nodiscard]] std::optional<uint64_t> evalWithSingleBool(const il::Function& fn,
+                                                         analysis::ImageEval& eval,
+                                                         il::ExprId id, il::ExprId boolLeaf,
+                                                         uint64_t boolVal, unsigned depth = 0) {
+  if (depth > 20 || !id.valid()) {
+    return std::nullopt;
+  }
+  const il::Expr& e = fn.expr(id);
+  const unsigned bits = e.type.bits();
+  if (id == boolLeaf) {
+    return boolVal & 1ULL;
+  }
+  uint64_t c = 0;
+  if (fn.asConstant(id, c)) {
+    return maskWidth(c, bits);
+  }
+  {
+    const analysis::ValueSet vs = eval.eval(id);
+    if (!vs.isTop() && vs.values().size() == 1) {
+      return maskWidth(vs.values()[0], bits);
+    }
+  }
+  if (e.operandCount == 1) {
+    const auto a = evalWithSingleBool(fn, eval, e.operands[0], boolLeaf, boolVal, depth + 1);
+    if (!a.has_value()) {
+      return std::nullopt;
+    }
+    const unsigned srcBits = fn.expr(e.operands[0]).type.bits();
+    switch (e.op) {
+      case il::ExprOp::ZExt:
+      case il::ExprOp::Trunc:
+        return maskWidth(*a, bits);
+      case il::ExprOp::SExt:
+        return maskWidth(static_cast<uint64_t>(signExtend(*a, srcBits)), bits);
+      case il::ExprOp::Not:
+        return maskWidth(~*a, bits);
+      case il::ExprOp::Neg:
+        return maskWidth(0ULL - *a, bits);
+      default:
+        return std::nullopt;
+    }
+  }
+  if (e.operandCount == 2) {
+    const auto a = evalWithSingleBool(fn, eval, e.operands[0], boolLeaf, boolVal, depth + 1);
+    const auto b = evalWithSingleBool(fn, eval, e.operands[1], boolLeaf, boolVal, depth + 1);
+    if (!a.has_value() || !b.has_value()) {
+      return std::nullopt;
+    }
+    switch (e.op) {
+      case il::ExprOp::Add: return maskWidth(*a + *b, bits);
+      case il::ExprOp::Sub: return maskWidth(*a - *b, bits);
+      case il::ExprOp::Mul: return maskWidth(*a * *b, bits);
+      case il::ExprOp::Shl: return (*b >= bits) ? 0ULL : maskWidth(*a << *b, bits);
+      case il::ExprOp::And: return maskWidth(*a & *b, bits);
+      case il::ExprOp::Or: return maskWidth(*a | *b, bits);
+      case il::ExprOp::Xor: return maskWidth(*a ^ *b, bits);
+      default: return std::nullopt;
+    }
+  }
+  if (e.op == il::ExprOp::Select && e.operandCount == 3) {
+    const auto cond = evalWithSingleBool(fn, eval, e.operands[0], boolLeaf, boolVal, depth + 1);
+    if (!cond.has_value()) {
+      return std::nullopt;
+    }
+    return evalWithSingleBool(fn, eval, (*cond & 1ULL) ? e.operands[1] : e.operands[2], boolLeaf,
+                              boolVal, depth + 1);
+  }
+  return std::nullopt;
+}
+
+/// Attempts to collapse a 2-target resolved IndirectBranch whose jump-table
+/// index is driven by a single boolean condition into a direct CondBranch.
+struct TwoWayCond {
+  il::ExprId cond;
+  il::BlockId trueTarget;
+  il::BlockId falseTarget;
+};
+
+[[nodiscard]] std::optional<TwoWayCond> matchTwoWayBooleanBranch(
+    il::Function& function, const ByteReader& image, analysis::ImageEval& eval,
+    il::ExprId targetExpr, std::span<const il::BlockId> resolvedTargets) {
+  if (resolvedTargets.size() != 2 || resolvedTargets[0] == resolvedTargets[1]) {
+    return std::nullopt;
+  }
+  const auto singleVal = [&eval](il::ExprId id) -> std::optional<uint64_t> {
+    const analysis::ValueSet vs = eval.eval(id);
+    return (!vs.isTop() && vs.values().size() == 1) ? std::optional<uint64_t>{vs.values()[0]}
+                                                     : std::nullopt;
+  };
+  const auto table = analysis::matchJumpTable(function, targetExpr, singleVal);
+  if (!table || table->stride == 0 || !table->index.valid()) {
+    return std::nullopt;
+  }
+
+  BoolLeafFinder finder{function, eval, {}, false, false};
+  finder.walk(table->index);
+  if (finder.failed || !finder.found.valid()) {
+    return std::nullopt;
+  }
+
+  const auto idxT = evalWithSingleBool(function, eval, table->index, finder.found, 1);
+  const auto idxF = evalWithSingleBool(function, eval, table->index, finder.found, 0);
+  if (!idxT.has_value() || !idxF.has_value()) {
+    return std::nullopt;
+  }
+
+  const auto resolveBlock = [&](uint64_t idx) -> il::BlockId {
+    uint64_t va = tableEntryTarget(image, *table, idx);
+    if (va == kNoTarget) {
+      return {};
+    }
+    il::BlockId b = function.blockAt(va);
+    if (!b.valid()) {
+      static constexpr binary::CachePointerDecoder kCachePointer;
+      const uint64_t decoded = kCachePointer.decode(va);
+      if (decoded != va) {
+        b = function.blockAt(decoded);
+      }
+    }
+    return b;
+  };
+
+  il::BlockId bT = resolveBlock(*idxT);
+  il::BlockId bF = resolveBlock(*idxF);
+  if (!bT.valid() || !bF.valid() || bT == bF) {
+    return std::nullopt;
+  }
+  const bool exactMatch =
+      (bT == resolvedTargets[0] && bF == resolvedTargets[1]) ||
+      (bT == resolvedTargets[1] && bF == resolvedTargets[0]);
+  if (!exactMatch) {
+    return std::nullopt;
+  }
+
+  il::ExprId cond = finder.found;
+  if (finder.isMsbShift) {
+    // `shr.u(x, w-1) == 1`  <=>  `x <s 0`.
+    const il::Expr e = function.expr(finder.found);
+    const il::ExprId src = e.operands[0];
+    cond = function.binary(il::ExprOp::CmpLtS, src, function.constant(e.type, 0));
+  }
+  // Canonicalise `not(inner)` by flipping the two branch targets so emitted C
+  // reads `if (a == b)` instead of `if (!(a == b))`.
+  while (function.expr(cond).op == il::ExprOp::Not &&
+         function.expr(cond).operandCount == 1) {
+    cond = function.expr(cond).operands[0];
+    std::swap(bT, bF);
+  }
+  return TwoWayCond{cond, bT, bF};
+}
 
 /// A resolved branch's discarded target expression may have been the last
 /// reader of the load(s) that computed it -- the jump-table fetch itself,
@@ -81,6 +338,8 @@ class FoldResolvedBranch final : public pass::FunctionPass {
 
   Result<bool> run(pass::Context& context) override {
     il::Function& function = context.function();
+    const ByteReader* image = context.image();
+    std::optional<analysis::ImageEval> eval;
     bool changed = false;
     std::vector<il::ExprId> discardedTargets;
     for (const il::BlockId blockId : function.blockHandles()) {
@@ -90,16 +349,34 @@ class FoldResolvedBranch final : public pass::FunctionPass {
       }
       const il::OpId terminatorId = block.ops.back();
       il::Op& terminator = function.op(terminatorId);
-      if (terminator.code != il::OpCode::IndirectBranch ||
-          function.targets(terminator).size() != 1) {
+      if (terminator.code != il::OpCode::IndirectBranch) {
         continue;
       }
-      const il::BlockId target = function.targets(terminator)[0];
-      discardedTargets.push_back(function.operands(terminator)[0]);
-      terminator.code = il::OpCode::Branch;
-      function.setOperands(terminatorId, {});
-      function.setTargets(terminatorId, std::vector<il::BlockId>{target});
-      changed = true;
+      const auto targets = function.targets(terminator);
+      if (targets.size() == 1) {
+        const il::BlockId target = targets[0];
+        discardedTargets.push_back(function.operands(terminator)[0]);
+        terminator.code = il::OpCode::Branch;
+        function.setOperands(terminatorId, {});
+        function.setTargets(terminatorId, std::vector<il::BlockId>{target});
+        changed = true;
+        continue;
+      }
+      if (targets.size() == 2 && image != nullptr && !function.operands(terminator).empty()) {
+        if (!eval.has_value()) {
+          eval.emplace(function, *image, context.entryRegFacts());
+        }
+        const il::ExprId targetExpr = function.operands(terminator)[0];
+        if (const auto folded =
+                matchTwoWayBooleanBranch(function, *image, *eval, targetExpr, targets)) {
+          discardedTargets.push_back(targetExpr);
+          terminator.code = il::OpCode::CondBranch;
+          function.setOperands(terminatorId, std::vector<il::ExprId>{folded->cond});
+          function.setTargets(
+              terminatorId, std::vector<il::BlockId>{folded->trueTarget, folded->falseTarget});
+          changed = true;
+        }
+      }
     }
     if (changed) {
       function.rebuildEdges();

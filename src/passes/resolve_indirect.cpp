@@ -25,7 +25,10 @@
 #include "xdec/obs/log.h"
 #include "xdec/obs/metrics.h"
 #include "xdec/obs/span.h"
+#include "xdec/passes/const_fold_memory.h"
 #include "xdec/support/bits.h"
+
+#include "transform.h"
 
 namespace xdec::passes {
 
@@ -92,8 +95,21 @@ class ResolveIndirect final : public pass::FunctionPass {
       }
       const il::OpId terminatorId = block.ops.back();
       const il::Op& terminator = function.op(terminatorId);
-      if (terminator.code != il::OpCode::IndirectBranch ||
-          !function.targets(terminator).empty()) {
+      if (terminator.code != il::OpCode::IndirectBranch) {
+        continue;
+      }
+      if (!function.targets(terminator).empty()) {
+        // Already resolved on an earlier driver round; if the target still
+        // depends on a keyed opaque base (lost when the driver re-lifted fresh
+        // IL), re-materialise the unique proven key so downstream const-fold,
+        // import naming, and 2-way branch folding fire on the final round too.
+        const auto ops = function.operands(terminator);
+        if (!ops.empty() &&
+            !analysis::matchJumpTable(function, ops[0], singleValue(eval)).has_value() &&
+            eval.eval(ops[0]).isTop()) {
+          const auto skipNone = [](uint64_t) { return false; };
+          (void)keyedBaseCandidates(context, *image, eval, dominators, blockId, ops[0], skipNone);
+        }
         continue;
       }
       obs::checkpoint("resolve-indirect");
@@ -903,6 +919,63 @@ class ResolveIndirect final : public pass::FunctionPass {
       if (solutions.size() == 1) {
         const uint64_t solvedK = solutions[0].first;
         eval.setExprOverride(anchor.keyExpr, solvedK);
+        // Materialise the uniquely proven key constant directly in the IL so
+        // downstream passes (const-fold-memory, resolve-call, apply-types,
+        // fold-resolved-branch) fold every table load & hidden import in the
+        // function, not just this single indirect branch.
+        il::Function& mutFn = context.function();
+        const il::ExprId kConst = mutFn.constant(mutFn.expr(anchor.keyExpr).type, solvedK);
+        std::unordered_map<uint32_t, il::ExprId> replMemo;
+        auto replaceExpr = [&](auto& self, il::ExprId cur) -> il::ExprId {
+          if (!cur.valid()) {
+            return cur;
+          }
+          if (cur == anchor.keyExpr) {
+            return kConst;
+          }
+          if (const auto it = replMemo.find(cur.index()); it != replMemo.end()) {
+            return it->second;
+          }
+          const il::Expr e = mutFn.expr(cur);
+          if (e.operandCount == 0) {
+            replMemo.emplace(cur.index(), cur);
+            return cur;
+          }
+          il::Expr rebuilt = e;
+          bool any = false;
+          for (unsigned i = 0; i < e.operandCount; ++i) {
+            const il::ExprId next = self(self, e.operands[i]);
+            any |= (next != e.operands[i]);
+            rebuilt.operands[i] = next;
+          }
+          const il::ExprId out = any ? mutFn.intern(rebuilt) : cur;
+          replMemo.emplace(cur.index(), out);
+          return out;
+        };
+        for (const il::BlockId bid : mutFn.blockHandles()) {
+          for (const il::OpId oid : mutFn.block(bid).ops) {
+            const auto ops = mutFn.operands(mutFn.op(oid));
+            if (ops.empty()) {
+              continue;
+            }
+            std::vector<il::ExprId> rewritten(ops.begin(), ops.end());
+            bool touched = false;
+            for (il::ExprId& arg : rewritten) {
+              const il::ExprId next = replaceExpr(replaceExpr, arg);
+              touched |= (next != arg);
+              arg = next;
+            }
+            if (touched) {
+              mutFn.setOperands(oid, rewritten);
+            }
+          }
+        }
+        (void)foldConstants(mutFn);
+        if (auto cfm = makeConstFoldMemoryPass()) {
+          (void)cfm->run(context);
+          (void)foldConstants(mutFn);
+        }
+        eval.clearExprOverrides();
         XDEC_LOG_DEBUG(resolveLog(),
                        "keyed base {} uniquely solved to {:#x} across {} immutable table "
                        "constraints ({} branch target(s))",

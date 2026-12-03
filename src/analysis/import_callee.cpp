@@ -24,10 +24,23 @@ int calleeArgumentIndex(const il::Function& function, il::RegId root) {
   return -1;
 }
 
-std::optional<std::string> importNameThroughSlot(const il::Function& function,
-                                                  const MemoryFacts& memory, il::ExprId target,
-                                                  const binary::TargetProfile* profile) {
-  const il::Expr& expr = function.expr(target);
+std::optional<std::pair<uint64_t, int64_t>> importSlotFromTarget(const il::Function& function,
+                                                                 il::ExprId target) {
+  il::ExprId inner = target;
+  int64_t bias = 0;
+  const il::Expr& top = function.expr(target);
+  if ((top.op == il::ExprOp::Add || top.op == il::ExprOp::Sub) && top.operandCount == 2) {
+    uint64_t c = 0;
+    if (function.asConstant(top.operands[1], c)) {
+      inner = top.operands[0];
+      bias = top.op == il::ExprOp::Add ? static_cast<int64_t>(c)
+                                       : static_cast<int64_t>(0ULL - c);
+    } else if (top.op == il::ExprOp::Add && function.asConstant(top.operands[0], c)) {
+      inner = top.operands[1];
+      bias = static_cast<int64_t>(c);
+    }
+  }
+  const il::Expr& expr = function.expr(inner);
   if (expr.op != il::ExprOp::Value) {
     return std::nullopt;
   }
@@ -44,8 +57,22 @@ std::optional<std::string> importNameThroughSlot(const il::Function& function,
   if (address.empty() || !function.asConstantThroughCasts(address[0], slot)) {
     return std::nullopt;
   }
+  return std::pair{slot, bias};
+}
+
+std::optional<std::string> importNameThroughSlot(const il::Function& function,
+                                                  const MemoryFacts& memory, il::ExprId target,
+                                                  const binary::TargetProfile* profile) {
+  const auto slotInfo = importSlotFromTarget(function, target);
+  if (!slotInfo.has_value()) {
+    return std::nullopt;
+  }
+  const auto [slot, bias] = *slotInfo;
   const LoaderValue bound = memory.loaderValueAt(slot);
   if (bound.importName.empty()) {
+    return std::nullopt;
+  }
+  if (static_cast<uint64_t>(bound.addend) + static_cast<uint64_t>(bias) != 0ULL) {
     return std::nullopt;
   }
   return aliasOf(bound.importName, profile);

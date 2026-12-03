@@ -13,6 +13,7 @@
 
 #include "xdec/analysis/call_target.h"
 #include "xdec/analysis/image_eval.h"
+#include "xdec/analysis/import_callee.h"
 #include "xdec/analysis/noreturn.h"
 #include "xdec/binary/cache_pointer.h"
 #include "xdec/il/function.h"
@@ -196,8 +197,12 @@ class ResolveCall final : public pass::FunctionPass {
     const analysis::CallTargetShape shape = analysis::describeCallTarget(function, target);
     const analysis::TargetSlotFacts slot = slotFacts(facts, shape);
     describe(function, opId, analysis::describeShape(shape, slot));
-    const bool noreturn = !slot.loader.importName.empty() &&
-                          analysis::isKnownNoreturnSymbol(slot.loader.importName);
+    const std::optional<std::string> importedName =
+        analysis::importNameThroughSlot(function, facts, target);
+    const bool noreturn =
+        (importedName.has_value() && analysis::isKnownNoreturnSymbol(*importedName)) ||
+        (!slot.loader.importName.empty() &&
+         analysis::isKnownNoreturnSymbol(slot.loader.importName));
     return {false, noreturn};
   }
 
