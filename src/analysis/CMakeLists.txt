@@ -29,6 +29,7 @@ xdec_add_library(xdec_analysis
     path_explorer.cpp
     path_interpreter.cpp
     path_state.cpp
+    predicate.cpp
     profile.cpp
     reachability.cpp
     scc.cpp

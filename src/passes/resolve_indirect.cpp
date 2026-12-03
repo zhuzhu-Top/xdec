@@ -110,40 +110,47 @@ class ResolveIndirect final : public pass::FunctionPass {
         if (!ops.empty()) {
           const auto existing = function.targets(terminator);
           if (!context.sealUnresolvedBranches() && existing.size() == 1) {
+            std::vector<uint64_t> fresh;
             const auto tbl = analysis::matchJumpTable(function, ops[0], singleValue(eval));
             if (tbl.has_value() && tbl->index.valid()) {
               const analysis::ValueSet idxVs = eval.eval(tbl->index);
               if (!idxVs.isTop() && idxVs.values().size() > existing.size()) {
-                std::vector<uint64_t> fresh =
-                    tableCandidates(context, *image, eval, dominators, blockId, ops[0]);
-                std::set<uint64_t> mergedVas;
-                for (const il::BlockId eb : existing) {
-                  mergedVas.insert(function.block(eb).va);
-                }
-                std::vector<uint64_t> missing;
-                bool added = false;
-                for (const uint64_t va : fresh) {
-                  if (mergedVas.insert(va).second) {
-                    added = true;
-                    if (!function.blockAt(va).valid()) {
-                      missing.push_back(va);
-                    }
+                fresh = tableCandidates(context, *image, eval, dominators, blockId, ops[0]);
+              }
+            } else {
+              const analysis::ValueSet targetVs = eval.eval(ops[0]);
+              if (!targetVs.isTop() && targetVs.values().size() > existing.size()) {
+                fresh = valueSetCandidates(*image, eval, ops[0]);
+              }
+            }
+            if (!fresh.empty()) {
+              std::set<uint64_t> mergedVas;
+              for (const il::BlockId eb : existing) {
+                mergedVas.insert(function.block(eb).va);
+              }
+              std::vector<uint64_t> missing;
+              bool added = false;
+              for (const uint64_t va : fresh) {
+                if (mergedVas.insert(va).second) {
+                  added = true;
+                  if (!function.blockAt(va).valid()) {
+                    missing.push_back(va);
                   }
                 }
-                if (added) {
-                  std::vector<uint64_t> allTargets(mergedVas.begin(), mergedVas.end());
-                  if (!missing.empty()) {
-                    context.reportDiscovery(
-                        pass::Discovery{terminator.va, std::move(allTargets), std::move(missing)});
-                  } else {
-                    std::vector<il::BlockId> blocks;
-                    blocks.reserve(allTargets.size());
-                    for (const uint64_t va : allTargets) {
-                      blocks.push_back(function.blockAt(va));
-                    }
-                    function.setTargets(terminatorId, std::move(blocks));
-                    changed = true;
+              }
+              if (added) {
+                std::vector<uint64_t> allTargets(mergedVas.begin(), mergedVas.end());
+                if (!missing.empty()) {
+                  context.reportDiscovery(
+                      pass::Discovery{terminator.va, std::move(allTargets), std::move(missing)});
+                } else {
+                  std::vector<il::BlockId> blocks;
+                  blocks.reserve(allTargets.size());
+                  for (const uint64_t va : allTargets) {
+                    blocks.push_back(function.blockAt(va));
                   }
+                  function.setTargets(terminatorId, std::move(blocks));
+                  changed = true;
                 }
               }
             }

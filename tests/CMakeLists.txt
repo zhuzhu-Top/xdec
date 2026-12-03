@@ -48,6 +48,7 @@ add_executable(xdec_tests
   analysis/test_path_explorer.cpp
   analysis/test_path_interpreter.cpp
   analysis/test_plt_stub.cpp
+  analysis/test_predicate.cpp
   analysis/test_profile.cpp
   analysis/test_stack_escape.cpp
   analysis/test_stack_canary.cpp

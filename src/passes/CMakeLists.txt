@@ -1,10 +1,13 @@
 xdec_add_library(xdec_passes
   SOURCES
     algebra.cpp
+    algebra_bitwise.cpp
+    algebra_bool_select.cpp
+    algebra_compare.cpp
+    algebra_idioms.cpp
     algebra_rules.cpp
     annotate_stack_canary.cpp
     apply_types.cpp
-    algebra_idioms.cpp
     builtin.cpp
     cfg_finalize.cpp
     const_fold_memory.cpp

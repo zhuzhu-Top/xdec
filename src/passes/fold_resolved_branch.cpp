@@ -230,11 +230,162 @@ struct TwoWayCond {
   il::BlockId falseTarget;
 };
 
+[[nodiscard]] std::optional<TwoWayCond> matchSelectLoadBranch(
+    il::Function& function, const ByteReader& image, analysis::ImageEval& eval,
+    il::ExprId targetExpr) {
+  const auto singleVal = [&eval, &function](il::ExprId id) -> std::optional<uint64_t> {
+    uint64_t c = 0;
+    if (function.asConstant(id, c)) {
+      return c;
+    }
+    const analysis::ValueSet vs = eval.eval(id);
+    return (!vs.isTop() && vs.values().size() == 1) ? std::optional<uint64_t>{vs.values()[0]}
+                                                     : std::nullopt;
+  };
+
+  bool relative = false;
+  uint64_t anchor = 0;
+  uint64_t entryBias = 0;
+  bool signedOff = false;
+  uint32_t shift = 0;
+  il::ExprId loadExpr = targetExpr;
+
+  const il::Expr root = function.expr(targetExpr);
+  if (root.op == il::ExprOp::Add && root.operandCount == 2) {
+    for (const int arm : {0, 1}) {
+      if (const auto a = singleVal(root.operands[arm])) {
+        const il::ExprId other = root.operands[arm ^ 1];
+        const il::Expr oe = function.expr(other);
+        if (oe.op == il::ExprOp::SExt && oe.operandCount == 1) {
+          relative = true;
+          anchor = *a;
+          signedOff = true;
+          loadExpr = oe.operands[0];
+          break;
+        }
+        if (oe.op == il::ExprOp::Shl && oe.operandCount == 2) {
+          uint64_t s = 0;
+          if (function.asConstant(oe.operands[1], s) && s <= 4) {
+            relative = true;
+            anchor = *a;
+            shift = static_cast<uint32_t>(s);
+            const il::Expr inner = function.expr(oe.operands[0]);
+            if (inner.op == il::ExprOp::SExt || inner.op == il::ExprOp::ZExt) {
+              signedOff = inner.op == il::ExprOp::SExt;
+              loadExpr = inner.operands[0];
+            } else {
+              loadExpr = oe.operands[0];
+            }
+            break;
+          }
+        }
+        // Biased 64-bit pointer load: `load64(select(...)) + bias`.
+        entryBias = *a;
+        loadExpr = other;
+        break;
+      }
+    }
+  } else if (root.op == il::ExprOp::Sub && root.operandCount == 2) {
+    if (const auto b = singleVal(root.operands[1])) {
+      entryBias = static_cast<uint64_t>(0ULL - *b);
+      loadExpr = root.operands[0];
+    }
+  }
+
+  // Unwrap additive bias inside relative `sext(load32(...) ± bias)`.
+  if (relative) {
+    const il::Expr le = function.expr(loadExpr);
+    if ((le.op == il::ExprOp::Add || le.op == il::ExprOp::Sub) && le.operandCount == 2) {
+      if (const auto b = singleVal(le.operands[1])) {
+        entryBias = le.op == il::ExprOp::Add ? *b : static_cast<uint64_t>(0ULL - *b);
+        loadExpr = le.operands[0];
+      }
+    }
+  }
+
+  const il::Expr le = function.expr(loadExpr);
+  if (le.op != il::ExprOp::Value) {
+    return std::nullopt;
+  }
+  const il::ValueId vid{static_cast<uint32_t>(le.immediate)};
+  if (!function.hasValue(vid) || !function.hasOp(function.value(vid).definition)) {
+    return std::nullopt;
+  }
+  const il::Op& loadOp = function.op(function.value(vid).definition);
+  if (loadOp.code != il::OpCode::Load || !loadOp.type.isScalarInteger() ||
+      loadOp.type.bits() == 0 || loadOp.type.bits() > 64 || loadOp.type.bits() % 8 != 0) {
+    return std::nullopt;
+  }
+  const auto loadOps = function.operands(loadOp);
+  if (loadOps.empty()) {
+    return std::nullopt;
+  }
+  const il::Expr addrExpr = function.expr(loadOps[0]);
+  if (addrExpr.op != il::ExprOp::Select || addrExpr.operandCount != 3) {
+    return std::nullopt;
+  }
+  const auto addrT = singleVal(addrExpr.operands[1]);
+  const auto addrF = singleVal(addrExpr.operands[2]);
+  if (!addrT.has_value() || !addrF.has_value()) {
+    return std::nullopt;
+  }
+
+  const unsigned entryBits = loadOp.type.bits();
+  const std::size_t width = entryBits / 8;
+  const auto evalSlot = [&](uint64_t slot) -> il::BlockId {
+    std::array<std::byte, 8> bytes{};
+    if (!image(slot, std::span<std::byte>(bytes).subspan(0, width))) {
+      return {};
+    }
+    uint64_t entry = 0;
+    for (std::size_t i = 0; i < width; ++i) {
+      entry |= static_cast<uint64_t>(bytes[i]) << (i * 8);
+    }
+    const uint64_t decoded = entry + entryBias;
+    const uint64_t off =
+        (signedOff ? static_cast<uint64_t>(signExtend(decoded, entryBits))
+                   : zeroExtend(decoded, entryBits))
+        << shift;
+    uint64_t va = relative ? (anchor + off) : decoded;
+    il::BlockId b = function.blockAt(va);
+    if (!b.valid()) {
+      static constexpr binary::CachePointerDecoder kCachePointer;
+      const uint64_t unmasked = kCachePointer.decode(va);
+      if (unmasked != va) {
+        b = function.blockAt(unmasked);
+      }
+    }
+    return b;
+  };
+
+  il::BlockId bT = evalSlot(*addrT);
+  il::BlockId bF = evalSlot(*addrF);
+  if (!bT.valid() || !bF.valid() || bT == bF) {
+    return std::nullopt;
+  }
+  il::ExprId cond = addrExpr.operands[0];
+  while (function.expr(cond).op == il::ExprOp::Not && function.expr(cond).operandCount == 1) {
+    cond = function.expr(cond).operands[0];
+    std::swap(bT, bF);
+  }
+  return TwoWayCond{cond, bT, bF};
+}
+
 [[nodiscard]] std::optional<TwoWayCond> matchTwoWayBooleanBranch(
     il::Function& function, const ByteReader& image, analysis::ImageEval& eval,
     il::ExprId targetExpr, std::span<const il::BlockId> resolvedTargets) {
   if (resolvedTargets.size() != 2 || resolvedTargets[0] == resolvedTargets[1]) {
     return std::nullopt;
+  }
+  // Fast path: when BoolVal algebra has already folded the jump-table address
+  // itself into `load(select(cond, addrT, addrF))`.
+  if (const auto direct = matchSelectLoadBranch(function, image, eval, targetExpr)) {
+    const bool exactMatch =
+        (direct->trueTarget == resolvedTargets[0] && direct->falseTarget == resolvedTargets[1]) ||
+        (direct->trueTarget == resolvedTargets[1] && direct->falseTarget == resolvedTargets[0]);
+    if (exactMatch) {
+      return direct;
+    }
   }
   const auto singleVal = [&eval](il::ExprId id) -> std::optional<uint64_t> {
     const analysis::ValueSet vs = eval.eval(id);
@@ -541,10 +692,23 @@ bool simplifyTrivialPhis(il::Function& function) {
 /// conditions have narrowed its jump-table index set below the stale target
 /// set carried from earlier discovery rounds.
 [[nodiscard]] std::optional<std::vector<il::BlockId>> tightenJumpTableTargets(
-    const il::Function& function, const ByteReader& image, analysis::ImageEval& eval,
+    il::Function& function, const ByteReader& image, analysis::ImageEval& eval,
     il::ExprId targetExpr, std::span<const il::BlockId> existingTargets) {
   if (existingTargets.size() <= 1) {
     return std::nullopt;
+  }
+  if (existingTargets.size() > 2) {
+    if (const auto direct = matchSelectLoadBranch(function, image, eval, targetExpr)) {
+      const bool hasT =
+          std::find(existingTargets.begin(), existingTargets.end(), direct->trueTarget) !=
+          existingTargets.end();
+      const bool hasF =
+          std::find(existingTargets.begin(), existingTargets.end(), direct->falseTarget) !=
+          existingTargets.end();
+      if (hasT && hasF) {
+        return std::vector<il::BlockId>{direct->trueTarget, direct->falseTarget};
+      }
+    }
   }
   const auto resolveConst = [&eval](il::ExprId id) -> std::optional<uint64_t> {
     const analysis::ValueSet vs = eval.eval(id);
@@ -688,6 +852,10 @@ class FoldResolvedBranch final : public pass::FunctionPass {
                 (idxVs.isTop() && !context.sealUnresolvedBranches())) {
               indexWidened = true;
             }
+          } else if (matchSelectLoadBranch(function, *image, *eval,
+                                           function.operands(terminator)[0])
+                         .has_value()) {
+            indexWidened = true;
           }
         }
         if (indexWidened) {

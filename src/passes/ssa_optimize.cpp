@@ -14,6 +14,7 @@
 #include "xdec/analysis/call_abi.h"
 #include "xdec/analysis/dominators.h"
 #include "xdec/analysis/known_bits.h"
+#include "xdec/analysis/predicate.h"
 #include "xdec/il/ceval.h"
 #include "xdec/il/function.h"
 #include "xdec/obs/log.h"
@@ -1787,71 +1788,6 @@ bool propagateDominatingConditions(il::Function& function) {
   };
   std::vector<EdgeFacts> edges;
 
-  const il::ExprId trueConst = function.constant(il::Type::integer(1), 1);
-  const il::ExprId falseConst = function.constant(il::Type::integer(1), 0);
-
-  const auto addImpliedFacts = [&](il::ExprId condId, bool isTrue,
-                                   std::unordered_map<uint32_t, il::ExprId>& map) {
-    map[condId.index()] = isTrue ? trueConst : falseConst;
-    const il::Expr cond = function.expr(condId);
-    if (cond.op == il::ExprOp::Not && cond.operandCount == 1) {
-      map[cond.operands[0].index()] = isTrue ? falseConst : trueConst;
-      return;
-    }
-    if (cond.operandCount != 2) {
-      return;
-    }
-    const il::ExprId lhs = cond.operands[0];
-    const il::ExprId rhs = cond.operands[1];
-    if (cond.op == il::ExprOp::CmpEq || cond.op == il::ExprOp::CmpNe) {
-      const bool impliesEqual = (cond.op == il::ExprOp::CmpEq) == isTrue;
-      const il::ExprOp dualOp =
-          cond.op == il::ExprOp::CmpEq ? il::ExprOp::CmpNe : il::ExprOp::CmpEq;
-      const il::ExprId dual = function.binary(dualOp, lhs, rhs);
-      map[dual.index()] = isTrue ? falseConst : trueConst;
-      if (impliesEqual) {
-        const il::Expr lhsE = function.expr(lhs);
-        const il::Expr rhsE = function.expr(rhs);
-        if ((lhsE.op == il::ExprOp::Value || lhsE.op == il::ExprOp::EntryReg) &&
-            rhsE.op == il::ExprOp::Const) {
-          map[lhs.index()] = rhs;
-        } else if ((rhsE.op == il::ExprOp::Value || rhsE.op == il::ExprOp::EntryReg) &&
-                   lhsE.op == il::ExprOp::Const) {
-          map[rhs.index()] = lhs;
-        }
-      }
-    } else if (cond.op == il::ExprOp::CmpLeU || cond.op == il::ExprOp::CmpLtU ||
-               cond.op == il::ExprOp::CmpLeS || cond.op == il::ExprOp::CmpLtS) {
-      const il::ExprOp dualOp = cond.op == il::ExprOp::CmpLeU   ? il::ExprOp::CmpLtU
-                                : cond.op == il::ExprOp::CmpLtU ? il::ExprOp::CmpLeU
-                                : cond.op == il::ExprOp::CmpLeS ? il::ExprOp::CmpLtS
-                                                                : il::ExprOp::CmpLeS;
-      const il::ExprId dual = function.binary(dualOp, rhs, lhs);
-      map[dual.index()] = isTrue ? falseConst : trueConst;
-      // Adjacent constant equivalences: `x <=u C` <=> `x <u (C + 1)` and `!(C <u x)`.
-      uint64_t c = 0;
-      const il::Type ty = function.expr(lhs).type;
-      if (ty.isScalarInteger() && ty.bits() > 0 && ty.bits() <= 64 &&
-          function.asConstant(rhs, c)) {
-        if (cond.op == il::ExprOp::CmpLeU) {
-          const uint64_t maxU = ty.bits() >= 64 ? ~uint64_t{0} : lowMask(ty.bits());
-          if (c < maxU) {
-            const il::ExprId adj =
-                function.binary(il::ExprOp::CmpLtU, lhs, function.constant(ty, c + 1));
-            map[adj.index()] = isTrue ? trueConst : falseConst;
-          }
-        } else if (cond.op == il::ExprOp::CmpLtU && c > 0) {
-          const il::ExprId adjLe =
-              function.binary(il::ExprOp::CmpLeU, lhs, function.constant(ty, c - 1));
-          map[adjLe.index()] = isTrue ? trueConst : falseConst;
-          const il::ExprId adjGt =
-              function.binary(il::ExprOp::CmpLtU, function.constant(ty, c - 1), lhs);
-          map[adjGt.index()] = isTrue ? falseConst : trueConst;
-        }
-      }
-    }
-  };
-
   // Collect dominating facts for every unique-predecessor CondBranch arm.
   // Also remember CondBranch terminators so multi-predecessor Phi operands can
   // combine ALL facts dominating `pred` WITH the `pred -> join` branch edge.
@@ -1875,14 +1811,14 @@ bool propagateDominatingConditions(il::Function& function) {
     }
     if (dom.reachable(tBlock) && function.block(tBlock).predecessors.size() == 1) {
       std::unordered_map<uint32_t, il::ExprId> reps;
-      addImpliedFacts(ops[0], true, reps);
+      analysis::collectImpliedPredicateFacts(function, ops[0], true, reps);
       if (!reps.empty()) {
         edges.push_back(EdgeFacts{tBlock, std::move(reps)});
       }
     }
     if (dom.reachable(fBlock) && function.block(fBlock).predecessors.size() == 1) {
       std::unordered_map<uint32_t, il::ExprId> reps;
-      addImpliedFacts(ops[0], false, reps);
+      analysis::collectImpliedPredicateFacts(function, ops[0], false, reps);
       if (!reps.empty()) {
         edges.push_back(EdgeFacts{fBlock, std::move(reps)});
       }
@@ -1954,7 +1890,8 @@ bool propagateDominatingConditions(il::Function& function) {
         if (term.code == il::OpCode::CondBranch && !function.operands(term).empty()) {
           const bool isTrueEdge = predBlk.successors[0] == joinBid;
           if (isTrueEdge || predBlk.successors[1] == joinBid) {
-            addImpliedFacts(function.operands(term)[0], isTrueEdge, slotFacts[slot]);
+            analysis::collectImpliedPredicateFacts(function, function.operands(term)[0], isTrueEdge,
+                                                   slotFacts[slot]);
           }
         }
       }
