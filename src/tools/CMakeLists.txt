@@ -12,6 +12,7 @@ xdec_add_executable(xdec
     cli/cmd_types.cpp
     cli/common.cpp
     cli/dispatch.cpp
+    cli/help.cpp
     cli/options.cpp
     cli/run_context.cpp
     cli/session.cpp

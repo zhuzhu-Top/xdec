@@ -4,6 +4,7 @@
 #include <string_view>
 
 #include "common.h"
+#include "help.h"
 
 namespace xdec::cli {
 
@@ -52,8 +53,15 @@ int dispatch(std::span<const std::string_view> args) {
   if (command == "log-categories") {
     return commandLogCategories();
   }
-  if (command == "-h" || command == "--help" || command == "help") {
-    usage();
+  if (command == "-h" || command == "--help") {
+    printGeneralHelp();
+    return 0;
+  }
+  if (command == "help") {
+    if (args.size() > 1 && printCommandHelp(args[1])) {
+      return 0;
+    }
+    printGeneralHelp();
     return 0;
   }
   const auto hasHelpFlag = [&args]() {
@@ -65,44 +73,9 @@ int dispatch(std::span<const std::string_view> args) {
     return false;
   };
   if (hasHelpFlag()) {
-    if (command == "strings") {
-      printLine("usage: xdec strings <binary> [--grep <pat>] [--min-len <n>] [--section <sec>] [--limit <n>] [--xrefs] [--json]");
-      return 0;
+    if (!printCommandHelp(command)) {
+      printGeneralHelp();
     }
-    if (command == "xrefs") {
-      printLine("usage: xdec xrefs <binary> <addr|symbol|sel:<name>|str:<text>> [--limit <n>] [--no-stubs] [--json]");
-      return 0;
-    }
-    if (command == "functions") {
-      printLine("usage: xdec functions <binary> [--grep <pat>] [--limit <n>] [--json]");
-      return 0;
-    }
-    if (command == "objc") {
-      printLine("usage: xdec objc <binary> [--class <pat>] [--sel <pat>] [--limit <n>] [--json]");
-      return 0;
-    }
-    if (command == "data") {
-      printLine("usage: xdec data <binary> <address> [count] [--json]");
-      return 0;
-    }
-    if (command == "symbols") {
-      printLine("usage: xdec symbols <binary> [count] [--grep <pat>] [--kind func|import|export|data] [--limit <n>]");
-      return 0;
-    }
-    if (command == "decompile") {
-      printLine("usage: xdec decompile <binary> <addr|-s sym|--match glob> [options]");
-      printLine("  -o <file.c>          output single function to file");
-      printLine("  --out-dir <dir>      output batch/multi-target functions to directory");
-      printLine("  -j <threads>         parallel worker count for batch mode");
-      printLine("  --plugin <path>      load plugin (repeatable)");
-      printLine("  --types <hdr|preset> import C declarations");
-      printLine("  --allow-unresolved   seal unresolved indirect branches instead of failing");
-      printLine("  --lang <c|objc>      output language dialect (default: c)");
-      printLine("  --verbose-notes      keep verbose ABI/GOT prose comments");
-      printLine("  --no-objc-syntax     keep arg1/arg2 instead of self/_cmd in ObjC methods");
-      return 0;
-    }
-    usage();
     return 0;
   }
   if (command == "decode") {
