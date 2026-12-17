@@ -16,9 +16,9 @@
 
 ---
 
-**xdec** lifts AArch64 machine code and custom virtual-machine bytecode into a typed SSA Intermediate Language (IL), simplifies obfuscated control flow (OLLVM / VMP) and Mixed Boolean-Arithmetic (MBA) expressions, emits readable structured C / Objective-C code, and provides `pyxdec` Python bindings with a bit-exact execution verification loop.
+**xdec** lifts AArch64 machine code, Android Dalvik/DEX bytecode, and custom virtual-machine bytecode into a unified typed SSA Intermediate Language (IL), simplifies obfuscated control flow (OLLVM / VMP / lazy dispatch tables) and Mixed Boolean-Arithmetic (MBA) expressions using closed algebraic normalizers, eliminates reducible `goto`/`label` spaghetti into clean structured C / Objective-C / Java, and ships MCP servers plus `pyxdec` Python bindings with a bit-exact execution verification loop.
 
-> Regression status: **889 Catch2 unit tests passing across Windows, macOS & Linux** · **`pyxdec` pytest passing** · **Self-contained 128-register VM devirtualization sample bit-exact verified**
+> Regression status: **1,119 Catch2 unit tests passing across Windows, macOS & Linux** · **`pyxdec` pytest passing** · **Zero warnings under strict C++20** · **Self-contained 128-register VM devirtualization sample bit-exact verified**
 
 ---
 
@@ -26,16 +26,15 @@
 
 | Capability | Highlights |
 |---|---|
-| **Library-First Devirtualization (`xdec_devirt` + `pyxdec`)** | Dual-View structured AST (`HlStmt`/`HlExpr` with `il_expr`/`il_op` provenance), generic `summarizeCaseEffects`, architecture-agnostic `AbiSpec` + `FunctionBuilder` + `decompileFromIL()`, `LayeredByteReader` + `RegionMem2Reg`/`RegionDSE`, context-sensitive `devirt::Specializer`, and `DiffVerifier` |
-| **Multi-Level IL** | `Lifted` → `Local` → `CFG` → `SSA` → `Resolved` → `Vars` → `Structured` → `Typed`; every maturity level is inspectable and text round-trippable |
-| **Full SSA (Scalar, FP & Vector)** | General-purpose, flag, stack-pointer, and `v0..v31`/`d0..d31`/`q0..q31` FP/vector registers integrated into SSA with IEEE-754 comparisons and casts |
-| **OLLVM Flattening Recovery** | Detects dispatcher hubs, scatter-dispatcher regions, inline switch case handlers, and emits `while(true) + switch(state)`; supports context-sensitive `(pc, StateKey)` specialization; scales to 67k+ BB flattened functions (~34s end-to-end) |
-| **MBA Simplification** | Algebraic rewrite rules and extensible `AlgebraRuleRegistry` (oracle-verified via `il::tryEvalConst` on random + boundary vectors); mega-block guard avoids hangs on 5,000+ instruction blocks |
-| **Mach-O / ObjC & Large Binary Exploration** | `--lang objc` (`objc_libcxx` resolves selectors, ivars, protocols, CFStrings), large Mach-O branch-island traversal, `strings`/`xrefs`/`callers`/`callees`/`objc`/`data`, and built-in stdio MCP Server (`serve --mcp`) |
-| **Indirect Branch Resolution** | Jump-table detection, bound analysis (complementary `cset`, loop-carried phis), `IDiscoveryHook` (`discoveryFilter`), and iterative multi-round discovery driver |
-| **Syscall & Type Recovery** | `svc` → typed `sys_write(...)` calls; shipped C header presets (`android-ndk` / `ios-sdk`) improve signatures and struct field recovery |
-| **Plugin System** | Versioned plugin ABI (`XDEC_PLUGIN_ABI_VERSION = 2`) for external IL passes, AST/HL-AST transforms, and oracle-checked rewrite rules while keeping the core sample-agnostic (see [docs/00-core-vs-plugin-prompt.md](docs/00-core-vs-plugin-prompt.md)) |
-| **Deterministic Execution & IL Interpreter** | `ExecSession` on-demand native lifting/execution; `il::Interpreter` supports cross-block Phis, multi-function call graphs, and DAG memoization |
+| **Spec-Driven Native Analysis (`SpecEngine`)** | Architecture-independent `SpecEngine::stepAbstract` drives lifting, xrefs, PLT/GOT resolution, callee arity, call ABI, outlined fragments, whole-image `WriteFreeDataIndex`, and pure-static `LazyTableIndex` (resolving runtime lazy-initialized dispatch tables without dynamic tracing) |
+| **Android APK / DEX / JNI Frontend (`xdec_dex`)** | Streaming mmap APK ZIP & AXML `AndroidManifest.xml` decoder, DEX 035–041 loader, zero-index parallel cross-reference search (`string`/`type`/`method`/`field`/`extends`/`impl`), Dalvik-to-Java decompilation (`--deep` obfuscation path), `JniBridgeIndex`, and unified APK+`.so` MCP server (`serve app.apk --mcp`) |
+| **Closed Algebraic & MBA Normalizers** | Modular mathematical normalizers: `AffineSum` (\(\mathbb{Z}/2^W\mathbb{Z}\) ring including `~(~x ± C)`), width-independent `1..128`-bit `BoolNorm` (NEON SIMD De Morgan / absorption / XOR / bit-clear), top-down `DemandedBits`, closed `BoolVal(p, vT, vF)` algebra, Layer-1 SiMBA (Möbius) + Layer-2 degree-2 Poly2 MBA, `PatternMatch` idioms, and oracle-verified `AlgebraRuleRegistry` |
+| **Aggressive Goto Elimination & Clean Output** | Loop/dom-tree clustered layout + `hl_goto_elim` (Skip-If, short-circuit `&&`, loop-label hoisting, back-edge `do-while`/`while` recovery, single-use block relocation, bounded pure-exit tail duplication); Hex-Rays-style clean C defaults (no noisy `sub_*`/`extern g_*` preamble boilerplate, legal intrinsic names, bounded expression hoisting) |
+| **Library-First Devirtualization (`xdec_devirt` + `pyxdec`)** | Dual-View structured AST (`HlStmt`/`HlExpr` with `il_expr`/`il_op` provenance), `summarizeCaseEffects`, custom `AbiSpec` + `FunctionBuilder` + `decompileFromIL()`, `LayeredByteReader`, `RegionMem2Reg` (`TransitiveSubst`), `RegionDSE` (including self-defining dead `PrivateStack` slot elimination), `devirt::Specializer`, and `DiffVerifier` |
+| **High-Throughput OLLVM Recovery** | Dom-tree DFS `dom-cond`, generation-stamped flat SCCP rewriting, adaptive Fast/Deep settle rounds, scatter-dispatcher & multi-target jump-table recovery; decompiles 4,348-block ARM64 OLLVM+lazy-table functions in ~8s and scales to 67k+ BB flattened functions |
+| **Mach-O / ObjC / dyld Shared Cache & IPA** | `--lang objc` (`objc_libcxx` resolves selectors, ivars, protocols, CFStrings), split dyld shared cache unified view, interprocedural caller propagation (`--ipa --ipa-root` / `--caller`), and persistent stdio MCP server (`serve <bin> --mcp`, 11 native tools) |
+| **Multi-Level IL & Full-Width SSA** | `Lifted` → `Local` → `CFG` → `SSA` → `Resolved` → `Vars` → `Structured` → `Typed`; full scalar, flag, stack-pointer, and `v0..v31`/`d0..d31`/`q0..q31` FP/NEON vector SSA with IEEE-754 ops |
+| **Plugin System & Deterministic Execution** | Versioned plugin ABI (`XDEC_PLUGIN_ABI_VERSION = 2`) keeping core sample-agnostic (see [docs/00-core-vs-plugin-prompt.md](docs/00-core-vs-plugin-prompt.md)); `ExecSession` + `il::Interpreter` (cross-block Phis, multi-function calls, bit-exact verification) |
 
 ---
 
@@ -43,11 +42,11 @@
 
 | Dimension | Support |
 |---|---|
-| **Architectures** | AArch64 (native machine-code lifter) + `Arch::Custom32` / `Arch::Custom64` (mid-pipeline entry for custom virtual ISAs) |
-| **Binary Formats** | ELF64 (`.so`, executables), Mach-O (iOS/macOS binaries & dylibs with read-only `mmap`, `__objc_*`, `__unwind_info`), dyld shared cache |
-| **Target Profiles** | Android NDK / AArch64 Linux / iOS Mach-O — inferred automatically from the image by `TargetProfile` |
+| **Architectures** | AArch64 (native `.xspec` lifter), `Arch::Dalvik` (Android DEX 035–041), `Arch::Custom32` / `Arch::Custom64` (mid-pipeline entry for custom virtual ISAs) |
+| **Binary & Package Formats** | ELF64 (`.so`, executables), Mach-O (iOS/macOS binaries & dylibs with read-only `mmap`, `__objc_*`, `__unwind_info`), dyld shared cache, Android APK (ZIP + AXML + multi-DEX + embedded `.so`) |
+| **Target Profiles** | Android NDK / AArch64 Linux / iOS Mach-O — inferred automatically by `TargetProfile` |
 | **EntryReg** | iOS loader-leaked entry registers (`x21`/`x22` dyld base, `x28` kernel residue) resolved via `TargetProfile` formulas + companion images (see [docs/21-entry-reg-platform.md](docs/21-entry-reg-platform.md)) |
-| **Obfuscation** | VMP bytecode VMs (register/stack machines, rolling keys), OLLVM control-flow flattening, scatter-dispatchers, MBA, opaque predicates |
+| **Obfuscation** | VMP bytecode VMs (register/stack machines, rolling keys), OLLVM control-flow flattening, scatter-dispatchers, lazy-initialized function tables, MBA (linear, poly2, 128-bit NEON), opaque predicates |
 
 ---
 
@@ -84,8 +83,8 @@ cmake --build build --parallel
 ```
 
 Build outputs are placed in `build/bin/`:
-- `xdec` / `xdec.exe` — CLI & MCP Server
-- `xdec_tests` / `xdec_tests.exe` — Catch2 unit test suite
+- `xdec` / `xdec.exe` — CLI & MCP Server (native + APK/DEX)
+- `xdec_tests` / `xdec_tests.exe` — Catch2 unit test suite (1,119 test cases)
 - `objc_libcxx.{so,dylib,dll}` & `ollvm_deobf.{so,dylib,dll}` — bundled plugins
 - `xdec.*.so` / `xdec.*.pyd` — `pyxdec` Python extension module (when `XDEC_BUILD_PYTHON=ON`)
 - `xdec_helpers.h` — portable helper header included by generated C output
@@ -94,28 +93,32 @@ Build outputs are placed in `build/bin/`:
 
 ## Usage Examples
 
-### Run the Self-Contained VM Devirtualization Sample
-
-The repository ships a sanitized 128-register custom VM sample in [`samples/rqt/`](samples/rqt/README.md) (no private binaries required):
+### Android APK / DEX Inspection, Java Decompilation & JNI Bridge
 
 ```bash
-PYTHONPATH=build/bin python3 samples/rqt/devirt_rqt.py
-```
+xdec dex info app.apk
+xdec dex manifest app.apk
+xdec dex jni app.apk --abi arm64-v8a
+xdec dex xrefs app.apk string "af-sdk-signature"
+xdec dex decompile app.apk com.example.Signer sign --deep
 
-In under 1 second, it loads the `XIMG` payload, lifts the 333-basic-block `cs` function and its helpers, decompiles them via `xdec.decompile_from_il()` into `samples/rqt/output/`, and runs a bit-exact verification comparing pre-optimization `Cfg` IL against post-optimization `Vars` IL using `xdec.il.Interpreter`.
+# Unified APK + lazy-loaded native .so MCP Server (10 tools)
+xdec serve app.apk --mcp
+```
 
 ### Decompile Native Binaries
 
-**Android ELF `.so`**:
+**Android ELF `.so` (OLLVM + lazy tables + MBA)**:
 
 ```bash
-xdec decompile libsdk_bc_lib.so 0x2a2428 -o sub_2a2428.c
+xdec decompile libsdk_bc_lib.so 0x328eb4 --allow-unresolved --profile -o sub_328eb4.c
 ```
 
-**iOS Mach-O (C / Objective-C, OLLVM deobfuscation, exploration & MCP Server)**:
+**iOS Mach-O (C / Objective-C, IPA caller propagation, exploration & MCP Server)**:
 
 ```bash
 xdec decompile MyApp 0x100023290 --lang objc --allow-unresolved -o out.m
+xdec decompile MyApp 0x100007eb0 --ipa --ipa-root 0x100003d30 --allow-unresolved -o callee.c
 xdec decompile MyApp 0x11475c4c8 --plugin ./ollvm_deobf.dll -o sub_11475c4c8.c
 xdec callers MyApp 0x10475b5e4 --depth 1
 xdec callees MyApp 0x1017b6c9c
@@ -131,6 +134,16 @@ xdec cache-locate dyld_shared_cache_arm64 0x192464d44
 xdec decompile dyld_shared_cache_arm64 0x192464D44 -o sub_192464d44.c --rounds 4 --discovery-cap 36 --allow-unresolved
 ```
 
+### Run the Self-Contained VM Devirtualization Sample
+
+The repository ships a sanitized 128-register custom VM sample in [`samples/rqt/`](samples/rqt/README.md) (no private binaries required):
+
+```bash
+PYTHONPATH=build/bin python3 samples/rqt/devirt_rqt.py
+```
+
+In under 1 second, it loads the `XIMG` payload, lifts the 333-basic-block `cs` function and its helpers, decompiles them via `xdec.decompile_from_il()` into `samples/rqt/output/`, and runs a bit-exact verification comparing pre-optimization `Cfg` IL against post-optimization `Vars` IL using `xdec.il.Interpreter`.
+
 ### Common Decompile Options
 
 ```text
@@ -142,9 +155,12 @@ xdec decompile dyld_shared_cache_arm64 0x192464D44 -o sub_192464d44.c --rounds 4
 --allow-unresolved              Seal unresolved indirect branches instead of failing
 --discovery-cap <n>             Max new targets admitted per branch per round (0 = unlimited)
 --max-span <bytes>              Hard fence dropping discoveries beyond entry+bytes
+--ipa --ipa-root <va>           Propagate caller context into obfuscated callees (or --caller <va>)
 --types <header|preset>         Import C declarations (android-ndk / ios-sdk / custom header)
 --syscall-table <name|none>     Syscall table (default: aarch64-linux)
 --tracedb <dir> --trace-id <n>  Guide decompilation by a recorded tracedb execution path
+--dump-il                       Print final Vars-maturity IL instead of C
+--profile                       Print per-pass timing summary to stderr
 --no-default-plugins            Disable auto-loading objc_libcxx on Mach-O images
 ```
 
@@ -152,7 +168,7 @@ xdec decompile dyld_shared_cache_arm64 0x192464D44 -o sub_192464d44.c --rounds 4
 
 | Variable | Purpose |
 |---|---|
-| `XDEC_LOG=driver=info,pass=debug` | Per-category diagnostic logging |
+| `XDEC_LOG=driver=info,optimize=debug,algebra=debug` | Per-category diagnostic logging (`xdec log-categories`) |
 | `XDEC_SPEC=<file.xspec>` | Override architecture spec file |
 | `XDEC_SAMPLE_<KEY>=<path>` | Local L1 sample binary paths (see [samples/README.md](samples/README.md)) |
 
@@ -162,18 +178,20 @@ xdec decompile dyld_shared_cache_arm64 0x192464D44 -o sub_192464d44.c --rounds 4
 
 ```mermaid
 flowchart LR
-  BIN["ELF / Mach-O / dyld cache"] --> LOAD["BinaryImage\n+ LayeredByteReader"]
-  LOAD --> LIFT["Lift\n(specs/arm64)"]
+  BIN["ELF / Mach-O / dyld cache"] --> LOAD["BinaryImage\n+ WriteFreeData / LazyTable"]
+  LOAD --> LIFT["SpecEngine Lift\n(specs/arm64)"]
+  APK["Android APK / DEX"] --> DEX["xdec_dex\n(AXML + Dalvik Lifter + JNI)"]
   PY["Python / pyxdec\nFunctionBuilder + AbiSpec"] --> MID["decompileFromIL()\n(Custom32/64 or Native)"]
-  LIFT --> LOCAL["Local Simplify\nMBA + copyprop"]
-  LOCAL --> RESOLVE["Indirect Branch Resolution\nJump Tables + EntryReg + IDiscoveryHook"]
+  LIFT --> LOCAL["Local Simplify\nFold + CopyProp + DCE"]
+  LOCAL --> RESOLVE["Indirect Branch Resolution\nJump Tables + EntryReg + IPA"]
   RESOLVE --> SSA["SSA Construction\n(GPR + FP/Vector)"]
+  DEX --> SSA
   MID --> SSA
-  SSA --> OPT["const-fold-memory\n+ RegionMem2Reg / RegionDSE\n+ SCCP / Algebra"]
+  SSA --> OPT["SCCP + Dom-Cond (Dom-Tree DFS)\n+ AffineSum / BoolNorm / DemandedBits / SiMBA\n+ const-fold-memory + RegionMem2Reg / RegionDSE"]
   OPT --> VARS["Variable & Type Recovery"]
-  VARS --> STRUCT["Structuring\n(if / while / switch / HlFunction AST)"]
-  STRUCT --> EMIT["C / ObjC Backend\n+ Plugin HlAstTransform"]
-  EMIT --> OUT["*.c / *.m + il::Interpreter Verification"]
+  VARS --> STRUCT["Loop/Dom-Tree Structuring\n+ HlFunction AST + hl_goto_elim"]
+  STRUCT --> EMIT["C / ObjC / Java Backend\n+ Plugin HlAstTransform"]
+  EMIT --> OUT["*.c / *.m / *.java + il::Interpreter Verification"]
 ```
 
 ---
@@ -204,28 +222,45 @@ auto vmRes = xdec::decompileFromIL(std::move(vmFn), registry, ilOpts);
 ```python
 import xdec
 
-# 1. Open binary and inspect Dual-View (Structured AST + IL + C)
-img = xdec.Image.open("target_binary")
-res = img.decompile(interp_va, structured_exprs=True)
+# 1. Native binary: static write-free memory folding + Dual-View (AST + IL + C)
+img = xdec.Image.open("target.so")
+mem = img.make_layered_memory(fold_write_free_data=True)
+res = img.decompile(interp_va, structured_exprs=True, memory=mem, allow_unresolved=True)
 switches = res.ast.find_all(xdec.ast.StmtKind.Switch)
 summary = xdec.analysis.summarize_case_effects(res.il, switches[0].cases[0].il_blocks)
 
-# 2. Lift custom VM ISA -> core optimizer -> bit-exact execution verification
+# 2. Android APK / DEX inspection & Java decompilation
+ws = xdec.dex.DexWorkspace.open("app.apk")
+java_src = ws.decompile_method("com.example.Signer", "sign", deep=True)
+
+# 3. Custom VM ISA -> core optimizer -> bit-exact execution verification
 v_fn = builder.finalize(xdec.il.Maturity.Cfg)
-out = xdec.decompile_from_il(v_fn, abi=vm_abi, memory=layered, regions=regions)
-ret = xdec.il.Interpreter(out.il, memory=layered).call(args=[...], abi=vm_abi)
+out = xdec.decompile_from_il(v_fn, abi=vm_abi, memory=mem, regions=regions)
+ret = xdec.il.Interpreter(out.il, memory=xdec.il.ExecMemory()).call(args=[...], abi=vm_abi)
 ```
 
 ---
 
-## CLI, Exploration & MCP Commands
+## AI Agent Integration (MCP & Built-In Agent Skill)
+
+Beyond `xdec --help`, the repository ships a dedicated project-level **Agent Skill** so AI coding/reverse-engineering agents immediately understand `xdec`'s full CLI, MCP, and `pyxdec` workflows:
+
+- **Skill entrypoint**: [`.cursor/skills/xdec-reverse-workflow/SKILL.md`](.cursor/skills/xdec-reverse-workflow/SKILL.md)
+- **Full CLI / MCP / `pyxdec` cheat sheet**: [`.cursor/skills/xdec-reverse-workflow/reference.md`](.cursor/skills/xdec-reverse-workflow/reference.md)
+- **Native MCP Server** (`xdec serve <binary> --mcp`): 11 persistent tools (`xdec_info`, `xdec_objc`, `xdec_functions`, `xdec_strings`, `xdec_xrefs`, `xdec_data`, `xdec_callers`, `xdec_callees`, `xdec_disasm`, `xdec_read`, `xdec_decompile`)
+- **APK/DEX/JNI MCP Server** (`xdec serve <app.apk> --mcp`): 10 persistent tools (`xdec_apk_info`, `xdec_apk_manifest`, `xdec_dex_classes`, `xdec_dex_methods`, `xdec_dex_strings`, `xdec_dex_xrefs`, `xdec_dex_disasm`, `xdec_dex_decompile`, `xdec_jni_bridge`, `xdec_so_decompile`)
+
+---
+
+## CLI & Exploration Commands
 
 | Command | Purpose |
 |---|---|
-| `decompile <binary> <addr\|-s sym>` | Full pipeline → C / Objective-C (supports `--match` batch mode) |
-| `serve [binary] --mcp` | Persistent stdio JSON-RPC 2.0 MCP Server (11 reverse-engineering tools) |
+| `decompile <binary> <addr\|-s sym>` | Full pipeline → C / Objective-C (supports `--match`, `--ipa`, `--dump-il`, `--profile`) |
+| `dex <subcmd> <apk\|dex>` | APK/DEX `info`, `manifest`, `classes`, `methods`, `strings`, `xrefs`, `disasm`, `decompile`, `jni` |
+| `serve <binary\|app.apk> --mcp` | Persistent stdio JSON-RPC 2.0 / MCP Server (11 native tools or 10 APK/DEX/JNI tools) |
 | `callers / callees <binary> <addr>` | Call-graph exploration (branch-island traversal & selector propagation) |
-| `xrefs / strings / objc / data / functions` | AArch64 ADRP+ADD/LDR xrefs, CStrings, ObjC metadata & section explorer |
+| `xrefs / strings / objc / data / functions` | Spec-driven ADRP+ADD/LDR xrefs, CStrings/CFStrings, ObjC metadata & section explorer |
 | `observe <binary> <addr>` | Run passes step by step and dump each maturity level |
 | `lift / disasm / read / memdump / exec` | Low-level lifting, disassembly, memory inspection & block execution |
 | `info / sections / symbols / relocs / coverage` | Binary image inspection & ISA spec coverage reports |
@@ -238,28 +273,32 @@ Run `xdec help` or `xdec <cmd> --help` for full option lists.
 
 ```text
 xdec/
+├── .cursor/
+│   ├── rules/          Core architecture & decompiled C output style rules
+│   └── skills/         Project Agent Skill (xdec-reverse-workflow)
 ├── .github/workflows/  Cross-platform CI & Release workflows (Windows / macOS / Linux)
-├── specs/arm64/        ISA specification modules (branch, loadstore, scalar-fp, simd, ...)
-├── include/xdec/       Public headers, xdec_helpers.h & api.h
+├── specs/arm64/        ISA specification modules (branch, loadstore, scalar-fp, simd, system)
+├── include/xdec/       Public headers, xdec_helpers.h, dex/ headers & api.h
 ├── src/
 │   ├── binary/         ELF / Mach-O (ObjC/CFString metadata) / dyld shared cache, mmap store
-│   ├── spec/           Lifting engine (DSL → machine semantics)
+│   ├── spec/           Lifting engine & SpecEngine::stepAbstract (DSL → machine semantics)
+│   ├── dex/            Android APK ZIP, AXML decoder, DEX 035–041, Dalvik lifter, JNI bridge
 │   ├── il/             Multi-level IL, FunctionBuilder, Interpreter (cross-block Phi & call graph)
 │   ├── devirt/         LayeredByteReader, MemoryRegionMap, Specializer, RuntimeOracle, DiffVerifier
-│   ├── passes/         Optimization & deobfuscation passes (RegionMem2Reg/DSE, AlgebraRuleRegistry)
-│   ├── analysis/       CFG, dominators, jump tables, effect_summary, xrefs, EntryReg
-│   ├── decompile/      Multi-round discovery driver, decompileToC & decompileFromIL
+│   ├── passes/         Algebra normalizers (AffineSum/BoolNorm/DemandedBits/SiMBA), SSA, CFG, Memory (RegionMem2Reg/RegionDSE)
+│   ├── analysis/       CFG, dominators, jump tables, WriteFreeDataIndex, LazyTableIndex, effect_summary, xrefs, EntryReg
+│   ├── decompile/      Adaptive multi-round discovery driver, decompileToC & decompileFromIL
 │   ├── exec/           Deterministic execution, guest memory, external models & trace
-│   ├── emit/           Structurizer, HL AST lowerer & C/ObjC backends
+│   ├── emit/           Loop/dom-tree Structurizer, HL AST lowerer, hl_simplify, hl_goto_elim & C/ObjC/Java backends
 │   ├── plugin/         Versioned plugin ABI v2 & dynamic loader
-│   └── tools/          xdec CLI, exploration commands & MCP Server
-├── bindings/python/    pyxdec (pybind11 Python extension)
+│   └── tools/          xdec CLI, DEX CLI, exploration commands & native/APK MCP Servers
+├── bindings/python/    pyxdec (pybind11 Python extension incl. xdec.dex)
 ├── plugins/            Bundled plugins (objc_libcxx, ollvm_deobf)
 ├── types/              Type database, syscall tables, android-ndk / ios-sdk presets
 ├── eval/               L0 regression: ground-truth C corpus
 ├── samples/            L1 samples & self-contained VM devirtualization demo (samples/rqt/)
-├── tests/              889 Catch2 unit tests + Python pytest suite
-└── docs/               Design & architecture documentation (00–27)
+├── tests/              1,119 Catch2 unit tests + Python pytest suite
+└── docs/               Design & architecture documentation (00–29)
 ```
 
 ---
@@ -267,7 +306,7 @@ xdec/
 ## Testing
 
 ```bash
-# Full C++ unit test suite (889 test cases)
+# Full C++ unit test suite (1,119 test cases)
 ctest --test-dir build --output-on-failure --parallel 4
 
 # Python pyxdec end-to-end tests
@@ -293,6 +332,7 @@ PYTHONPATH=build/bin python3 samples/rqt/devirt_rqt.py
 | [25-execution.md](docs/25-execution.md) | Standalone execution API, guest memory & basic tracing |
 | [26-tracedb-decompile.md](docs/26-tracedb-decompile.md) | Tracedb-guided decompilation |
 | [27-devirt-library-architecture.md](docs/27-devirt-library-architecture.md) | Library-First devirtualization architecture (SDK + `pyxdec` + M1–M5) |
+| [29-android-dex-architecture.md](docs/29-android-dex-architecture.md) | Android APK/DEX/AXML frontend, Dalvik-to-Java & JNI bridge |
 
 ---
 
