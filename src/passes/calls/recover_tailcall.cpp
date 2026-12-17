@@ -95,7 +95,8 @@ class RecoverTailCall final : public pass::FunctionPass {
       const il::OpId terminatorId = block.ops.back();
       const il::Op& terminator = function.op(terminatorId);
       if (terminator.code != il::OpCode::IndirectBranch ||
-          !function.targets(terminator).empty()) {
+          !function.targets(terminator).empty() ||
+          (terminator.payload & il::kIndirectBranchFrameLive) != 0) {
         continue;
       }
       changed |= recoverOne(context, blockId, terminatorId, argRoots);
@@ -220,10 +221,12 @@ class RecoverTailCall final : public pass::FunctionPass {
     const auto address = function.operands(function.op(defId));
     uint64_t slot = 0;
     if (address.empty() || !function.asConstantThroughCasts(address[0], slot) ||
-        slot < kFirstPage || !addressesImage(context, slot)) {
+        slot < kFirstPage) {
       return false;
     }
-    if (context.memoryFacts().isImmutable(slot, 8)) {
+    // Either a writable in-image global pointer slot or an external/shared-memory
+    // pointer outside the mapped image: neither can be an immutable jump table.
+    if (addressesImage(context, slot) && context.memoryFacts().isImmutable(slot, 8)) {
       return false;
     }
     const LoaderValue bound = context.memoryFacts().loaderValueAt(slot);
@@ -270,6 +273,15 @@ class RecoverTailCall final : public pass::FunctionPass {
           return;
         }
         const il::Op& op = function.op(definition);
+        if (op.code == il::OpCode::Call) {
+          // A pointer returned by another function is somebody else's pointer
+          // just like an incoming argument register, never an in-image jump
+          // table (unless an image address also appears in the address chain).
+          if (addressing) {
+            out.callerValue = true;
+          }
+          return;
+        }
         if (op.code != il::OpCode::Load) {
           return;
         }

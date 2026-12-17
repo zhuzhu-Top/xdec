@@ -60,6 +60,7 @@ add_executable(xdec_tests
   analysis/test_typed_variables.cpp
   analysis/test_variables.cpp
   analysis/test_vtable_call.cpp
+  analysis/test_write_free_data.cpp
   analysis/test_xrefs.cpp
   decompile/test_driver.cpp
   decompile/test_decompile_to_c.cpp
@@ -67,6 +68,10 @@ add_executable(xdec_tests
   decompile/test_api.cpp
   decompile/test_program_analyzer.cpp
   decompile/test_analysis_cache_observer.cpp
+  dex/test_dex_intrinsic_ssa.cpp
+  dex/test_dex_phase1.cpp
+  dex/test_dex_decompile.cpp
+  dex/test_dex_jni.cpp
   devirt/test_devirt.cpp
   emit/test_structure.cpp
   emit/test_structure_dispatch_region.cpp
@@ -182,6 +187,7 @@ target_link_libraries(xdec_tests PRIVATE
   xdec_analysis
   xdec_binary
   xdec_decompile
+  xdec_dex
   xdec_devirt
   xdec_emit
   xdec_exec
@@ -197,5 +203,14 @@ target_link_libraries(xdec_tests PRIVATE
   xdec_options
   Catch2::Catch2WithMain)
 
-catch_discover_tests(xdec_tests)
+if(XDEC_DISCOVER_TESTS)
+  catch_discover_tests(xdec_tests)
+else()
+  math(EXPR _xdec_last_shard "${XDEC_TEST_SHARDS} - 1")
+  foreach(_shard RANGE 0 ${_xdec_last_shard})
+    add_test(
+      NAME "xdec_tests.shard_${_shard}"
+      COMMAND xdec_tests --shard-count ${XDEC_TEST_SHARDS} --shard-index ${_shard})
+  endforeach()
+endif()
 

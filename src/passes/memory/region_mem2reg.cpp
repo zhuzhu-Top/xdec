@@ -534,7 +534,7 @@ class RegionMem2Reg final : public pass::FunctionPass {
       return forwardPrivateRegionAccesses(function, *regions, dominators);
     }
 
-    ValueSubst subst;
+    TransitiveSubst subst;
     for (const auto& [val, repl] : loadReplacements) {
       const il::OpId defId = function.value(val).definition;
       const auto slotIt = opToSlot.find(defId.index());

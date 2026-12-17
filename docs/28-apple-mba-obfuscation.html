@@ -1,0 +1,1070 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>28 — Apple MBA 混淆深度解剖：设计原理、构造方法与通用破解</title>
+<style>
+  :root {
+    --bg: #0d1117;
+    --surface: #161b22;
+    --surface-2: #1c222b;
+    --border: #30363d;
+    --text: #e6edf3;
+    --muted: #8b949e;
+    --accent: #58a6ff;
+    --accent-soft: rgba(88, 166, 255, 0.14);
+    --green: #3fb950;
+    --green-soft: rgba(63, 185, 80, 0.14);
+    --amber: #d29922;
+    --amber-soft: rgba(210, 153, 34, 0.15);
+    --red: #f85149;
+    --red-soft: rgba(248, 81, 73, 0.16);
+    --purple: #bc8cff;
+    --purple-soft: rgba(188, 140, 255, 0.15);
+    --mono: "JetBrains Mono", "Cascadia Code", Consolas, "Courier New", monospace;
+    --sans: -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Microsoft YaHei", sans-serif;
+  }
+  * { box-sizing: border-box; }
+  html { scroll-behavior: smooth; }
+  body {
+    margin: 0;
+    background: var(--bg);
+    color: var(--text);
+    font-family: var(--sans);
+    line-height: 1.68;
+    font-size: 15px;
+  }
+  .layout {
+    display: grid;
+    grid-template-columns: 248px minmax(0, 1fr);
+    max-width: 1360px;
+    margin: 0 auto;
+    min-height: 100vh;
+  }
+  aside.toc {
+    position: sticky;
+    top: 0;
+    height: 100vh;
+    overflow-y: auto;
+    padding: 28px 18px;
+    border-right: 1px solid var(--border);
+    background: #0b0f14;
+  }
+  .toc-title {
+    font-size: 12px;
+    text-transform: uppercase;
+    letter-spacing: 0.08em;
+    color: var(--muted);
+    margin: 0 0 14px;
+    font-weight: 700;
+  }
+  .toc a {
+    display: block;
+    color: var(--muted);
+    text-decoration: none;
+    padding: 6px 10px;
+    border-radius: 6px;
+    font-size: 13.5px;
+    margin-bottom: 3px;
+    transition: background .15s, color .15s;
+  }
+  .toc a:hover, .toc a.active {
+    background: var(--surface-2);
+    color: var(--text);
+  }
+  .toc a.sub {
+    padding-left: 22px;
+    font-size: 12.8px;
+  }
+  main {
+    padding: 36px 46px 96px;
+    max-width: 1060px;
+  }
+  .hero {
+    border: 1px solid var(--border);
+    border-radius: 14px;
+    padding: 28px 30px;
+    background: linear-gradient(135deg, rgba(88,166,255,0.09), rgba(188,140,255,0.06) 60%, var(--surface));
+    margin-bottom: 34px;
+  }
+  .badge-row {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 8px;
+    margin-bottom: 12px;
+  }
+  .badge {
+    font-family: var(--mono);
+    font-size: 11.5px;
+    padding: 3px 9px;
+    border-radius: 999px;
+    border: 1px solid var(--border);
+    background: var(--surface-2);
+    color: var(--muted);
+  }
+  .badge.blue { color: var(--accent); border-color: rgba(88,166,255,0.4); background: var(--accent-soft); }
+  .badge.green { color: var(--green); border-color: rgba(63,185,80,0.4); background: var(--green-soft); }
+  .badge.purple { color: var(--purple); border-color: rgba(188,140,255,0.4); background: var(--purple-soft); }
+  .badge.amber { color: var(--amber); border-color: rgba(210,153,34,0.4); background: var(--amber-soft); }
+  h1 {
+    margin: 0 0 10px;
+    font-size: 27px;
+    line-height: 1.3;
+    letter-spacing: -0.01em;
+  }
+  h2 {
+    margin: 44px 0 16px;
+    padding-bottom: 8px;
+    border-bottom: 1px solid var(--border);
+    font-size: 21px;
+    color: #f0f6fc;
+  }
+  h3 {
+    margin: 28px 0 12px;
+    font-size: 17.5px;
+    color: var(--accent);
+  }
+  h4 {
+    margin: 18px 0 8px;
+    font-size: 14.5px;
+    color: #d2dae2;
+  }
+  p { margin: 10px 0; color: #c9d1d9; }
+  code {
+    font-family: var(--mono);
+    font-size: 0.89em;
+    background: var(--surface-2);
+    border: 1px solid rgba(48,54,61,0.85);
+    padding: 1.5px 5.5px;
+    border-radius: 5px;
+    color: #f0f6fc;
+  }
+  pre {
+    margin: 12px 0;
+    padding: 14px 16px;
+    background: #0b0f14;
+    border: 1px solid var(--border);
+    border-radius: 10px;
+    overflow-x: auto;
+    font-family: var(--mono);
+    font-size: 13px;
+    line-height: 1.55;
+    color: #e6edf3;
+  }
+  pre code { background: none; border: none; padding: 0; font-size: inherit; }
+  .cm { color: #7d8590; }
+  .kw { color: #ff7b72; }
+  .num { color: #79c0ff; }
+  .reg { color: #d2a8ff; }
+  .hi { color: #3fb950; font-weight: 600; }
+  .warn { color: #f0883e; font-weight: 600; }
+  .grid-2 {
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: 16px;
+    margin: 14px 0;
+  }
+  .card {
+    background: var(--surface);
+    border: 1px solid var(--border);
+    border-radius: 12px;
+    padding: 16px 18px;
+  }
+  .card-title {
+    font-weight: 700;
+    font-size: 14px;
+    margin: 0 0 8px;
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+  }
+  .formula-box {
+    font-family: var(--mono);
+    font-size: 14px;
+    padding: 12px 16px;
+    border-radius: 9px;
+    background: #0b0f14;
+    border: 1px solid rgba(88,166,255,0.35);
+    color: #f0f6fc;
+    margin: 10px 0;
+    overflow-x: auto;
+  }
+  .callout {
+    border-left: 3px solid var(--accent);
+    background: var(--accent-soft);
+    padding: 12px 16px;
+    border-radius: 0 10px 10px 0;
+    margin: 14px 0;
+  }
+  .callout.green { border-left-color: var(--green); background: var(--green-soft); }
+  .callout.amber { border-left-color: var(--amber); background: var(--amber-soft); }
+  .callout.red { border-left-color: var(--red); background: var(--red-soft); }
+  table {
+    width: 100%;
+    border-collapse: collapse;
+    margin: 14px 0;
+    font-size: 13.5px;
+    background: var(--surface);
+    border: 1px solid var(--border);
+    border-radius: 10px;
+    overflow: hidden;
+  }
+  th, td {
+    padding: 9px 12px;
+    border-bottom: 1px solid var(--border);
+    text-align: left;
+  }
+  th {
+    background: var(--surface-2);
+    color: #f0f6fc;
+    font-weight: 600;
+  }
+  tr:last-child td { border-bottom: none; }
+  td.mono, th.mono { font-family: var(--mono); }
+  .truth-table td, .truth-table th { text-align: center; font-family: var(--mono); }
+  .truth-table tr:hover td { background: rgba(88,166,255,0.08); }
+  .ok-pill {
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    font-family: var(--mono);
+    font-size: 12px;
+    padding: 2px 9px;
+    border-radius: 999px;
+    background: var(--green-soft);
+    color: var(--green);
+    border: 1px solid rgba(63,185,80,0.4);
+  }
+  .err-pill {
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    font-family: var(--mono);
+    font-size: 12px;
+    padding: 2px 9px;
+    border-radius: 999px;
+    background: var(--red-soft);
+    color: var(--red);
+    border: 1px solid rgba(248,81,73,0.4);
+  }
+
+  /* Interactive Labs */
+  .lab {
+    margin: 18px 0 24px;
+    background: var(--surface);
+    border: 1px solid rgba(88,166,255,0.35);
+    border-radius: 12px;
+    overflow: hidden;
+  }
+  .lab-head {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    justify-content: space-between;
+    gap: 10px;
+    padding: 11px 16px;
+    background: linear-gradient(90deg, rgba(88,166,255,0.14), rgba(188,140,255,0.08));
+    border-bottom: 1px solid var(--border);
+    font-weight: 700;
+    font-size: 13.5px;
+  }
+  .lab-body { padding: 16px; }
+  .controls {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 10px;
+    align-items: flex-end;
+    margin-bottom: 14px;
+  }
+  .field {
+    display: flex;
+    flex-direction: column;
+    gap: 4px;
+    flex: 1 1 200px;
+  }
+  .field label {
+    font-size: 12px;
+    color: var(--muted);
+    font-family: var(--mono);
+  }
+  .field input, .field select {
+    background: #0b0f14;
+    border: 1px solid var(--border);
+    color: var(--text);
+    font-family: var(--mono);
+    font-size: 13px;
+    padding: 7px 10px;
+    border-radius: 7px;
+    outline: none;
+  }
+  .field input:focus, .field select:focus {
+    border-color: var(--accent);
+    box-shadow: 0 0 0 2px rgba(88,166,255,0.2);
+  }
+  button.btn {
+    background: var(--surface-2);
+    border: 1px solid var(--border);
+    color: var(--text);
+    font-size: 12.5px;
+    font-family: var(--sans);
+    padding: 7px 12px;
+    border-radius: 7px;
+    cursor: pointer;
+    transition: background .15s, border-color .15s;
+    white-space: nowrap;
+  }
+  button.btn:hover { background: #262e3a; border-color: var(--accent); }
+  button.btn.primary {
+    background: #1f6feb;
+    border-color: #388bfd;
+    color: #fff;
+    font-weight: 600;
+  }
+  button.btn.primary:hover { background: #388bfd; }
+  .result-grid {
+    display: grid;
+    gap: 8px;
+  }
+  .res-row {
+    display: grid;
+    grid-template-columns: 230px minmax(0, 1fr) auto;
+    align-items: center;
+    gap: 10px;
+    padding: 8px 12px;
+    background: #0b0f14;
+    border: 1px solid var(--border);
+    border-radius: 8px;
+    font-family: var(--mono);
+    font-size: 12.5px;
+  }
+  .res-label { color: var(--muted); }
+  .res-val { color: #f0f6fc; word-break: break-all; }
+
+  /* 64-bit Bitstrip */
+  .bit-wrap {
+    overflow-x: auto;
+    padding-bottom: 4px;
+  }
+  .bit-row-label {
+    font-family: var(--mono);
+    font-size: 12px;
+    color: var(--muted);
+    margin: 8px 0 4px;
+    display: flex;
+    justify-content: space-between;
+  }
+  .bits {
+    display: grid;
+    grid-template-columns: repeat(64, minmax(11px, 1fr));
+    gap: 2px;
+    min-width: 720px;
+  }
+  .bit {
+    height: 22px;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    font-family: var(--mono);
+    font-size: 11px;
+    border-radius: 3px;
+    background: #11161e;
+    border: 1px solid #252c36;
+    color: var(--muted);
+    user-select: none;
+  }
+  .bit.one { background: rgba(88,166,255,0.22); border-color: rgba(88,166,255,0.55); color: #fff; }
+  .bit.msb {
+    background: var(--red-soft);
+    border: 1.5px solid var(--red);
+    color: #ff9492;
+    font-weight: 700;
+    cursor: pointer;
+  }
+  .bit.msb.one {
+    background: rgba(248,81,73,0.4);
+    color: #fff;
+  }
+  .bit.comp-ok { border-bottom: 2px solid var(--green); }
+
+  /* Dual-sided synced highlight */
+  .dual-asm {
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: 14px;
+    margin: 14px 0;
+  }
+  .asm-pane {
+    background: #0b0f14;
+    border: 1px solid var(--border);
+    border-radius: 10px;
+    overflow: hidden;
+  }
+  .asm-pane-head {
+    padding: 9px 14px;
+    background: var(--surface-2);
+    border-bottom: 1px solid var(--border);
+    font-family: var(--mono);
+    font-size: 12.5px;
+    font-weight: 700;
+    display: flex;
+    justify-content: space-between;
+  }
+  .asm-lines { padding: 8px 0; font-family: var(--mono); font-size: 12.2px; }
+  .asm-line {
+    padding: 3px 12px;
+    display: flex;
+    gap: 10px;
+    cursor: pointer;
+    border-left: 3px solid transparent;
+    transition: background .12s, border-color .12s;
+    white-space: pre;
+    overflow-x: auto;
+  }
+  .asm-line .addr { color: #6e7681; min-width: 96px; }
+  .asm-line.active-step {
+    background: rgba(88,166,255,0.16);
+    border-left-color: var(--accent);
+  }
+  .step-tabs {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 8px;
+    margin: 10px 0;
+  }
+  .step-tab {
+    padding: 5px 11px;
+    border-radius: 999px;
+    border: 1px solid var(--border);
+    background: var(--surface);
+    color: var(--muted);
+    font-size: 12.5px;
+    cursor: pointer;
+  }
+  .step-tab.active {
+    background: var(--accent-soft);
+    border-color: var(--accent);
+    color: var(--accent);
+    font-weight: 600;
+  }
+
+  /* Pipeline diagram */
+  .pipe {
+    display: grid;
+    gap: 10px;
+    margin: 16px 0;
+  }
+  .pipe-stage {
+    display: grid;
+    grid-template-columns: 44px 230px minmax(0, 1fr);
+    gap: 14px;
+    align-items: center;
+    padding: 13px 16px;
+    background: var(--surface);
+    border: 1px solid var(--border);
+    border-radius: 10px;
+  }
+  .pipe-num {
+    width: 36px;
+    height: 36px;
+    border-radius: 9px;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    font-family: var(--mono);
+    font-weight: 700;
+    background: var(--accent-soft);
+    color: var(--accent);
+    border: 1px solid rgba(88,166,255,0.4);
+  }
+  .pipe-name { font-weight: 700; font-size: 14px; }
+  .pipe-file { font-family: var(--mono); font-size: 11.8px; color: var(--muted); margin-top: 2px; }
+  .pipe-desc { font-size: 13.5px; color: #c9d1d9; }
+
+  @media (max-width: 980px) {
+    .layout { grid-template-columns: 1fr; }
+    aside.toc { display: none; }
+    main { padding: 24px 18px 64px; }
+    .grid-2, .dual-asm { grid-template-columns: 1fr; }
+    .res-row { grid-template-columns: 1fr; }
+    .pipe-stage { grid-template-columns: 36px 1fr; }
+    .pipe-desc { grid-column: 1 / -1; }
+  }
+</style>
+</head>
+<body>
+<div class="layout">
+  <aside class="toc">
+    <div class="toc-title">28 · Apple MBA 解剖</div>
+    <a href="#intro">概览：为什么长相怪异</a>
+    <a href="#diff">一、与常规 OLLVM 的区别</a>
+    <a href="#tricks">二、苹果的 5 种核心招式</a>
+    <a class="sub" href="#trick-1">招式 1 · 互补掩码 {C, ~C}</a>
+    <a class="sub" href="#trick-2">招式 2 · 左移丢高位 ~M &amp; low63</a>
+    <a class="sub" href="#trick-3">招式 3 · 仿射偏移吸收</a>
+    <a class="sub" href="#trick-4">招式 4 · 跨 64/32 位截断</a>
+    <a class="sub" href="#trick-5">招式 5 · 跨函数双面不对称</a>
+    <a href="#recipe">三、4 步亲手构造 + 生成器</a>
+    <a href="#pipeline">四、xdec 通用求解管线</a>
+  </aside>
+
+  <main>
+    <section id="intro" class="hero">
+      <div class="badge-row">
+        <span class="badge blue">AArch64 · Mach-O</span>
+        <span class="badge purple">absd / adid / AuthKit</span>
+        <span class="badge green">Bit-Exact 64-bit 交互验算</span>
+        <span class="badge amber">零特化通用求解</span>
+      </div>
+      <h1>Apple MBA 混淆深度解剖：设计原理、构造方法与通用破解</h1>
+      <p>大多数逆向教材里见到的 MBA（Mixed Boolean-Arithmetic）是 <code>(x ^ y) + 2*(x &amp; y)</code> 这种两变量恒等式。但打开 Apple 的核心守护进程与系统库时，看到的是一堆<strong>常数互不相等、最高位被故意抹掉、甚至 64/32 位混算</strong>的诡异指令——而它们往往只等价于一行 <code>x0 ^ 0x1b987f1f6a947991</code>。</p>
+      <pre><code><span class="cm">; absd_16716 @ 0x100002cc8..0x100002d08 —— 看起来毫无规律，实则恒等于 x0 ^ 0x1b987f1f6a947991</span>
+<span class="kw">mov/movk</span> <span class="reg">x8</span>, <span class="num">#0x73923838606ce50e</span>    <span class="cm">; 注意：它和下面 M2 并不互补！(M1 ^ M2 = 0x7fffffffffffffff)</span>
+<span class="kw">and</span>      <span class="reg">x8</span>, <span class="reg">x0</span>, <span class="reg">x8</span>
+<span class="kw">lsl</span>      <span class="reg">x8</span>, <span class="reg">x8</span>, <span class="num">#1</span>                 <span class="cm">; ★ 左移 1 位丢弃了第 63 位</span>
+<span class="kw">sub</span>      <span class="reg">x8</span>, <span class="reg">x8</span>, <span class="reg">x0</span>
+<span class="kw">mov/movk</span> <span class="reg">x9</span>, <span class="num">#0x0c6dc7c79f931af1</span>    <span class="cm">; M2</span>
+<span class="kw">add</span>      <span class="reg">x8</span>, <span class="reg">x8</span>, <span class="reg">x9</span>                 <span class="cm">; 到这里恰好等于 x0 ^ M2</span>
+<span class="kw">mov/movk</span> <span class="reg">x9</span>, <span class="num">#0x17f5b8d8f5076360</span>    <span class="cm">; M3，且 M2 ^ M3 == 0x1b987f1f6a947991</span>
+<span class="kw">eor</span>      <span class="reg">x8</span>, <span class="reg">x8</span>, <span class="reg">x9</span>                 <span class="cm">; 最终结果 === x0 ^ 0x1b987f1f6a947991</span></code></pre>
+    </section>
+
+    <section id="diff">
+      <h2>一、苹果 MBA 和常规 MBA 的本质区别</h2>
+      <table>
+        <thead>
+          <tr>
+            <th style="width:120px">维度</th>
+            <th>常规 OLLVM / 教材 MBA</th>
+            <th>Apple MBA（<code>absd</code> / <code>adid</code> / <code>AuthKit</code>）</th>
+          </tr>
+        </thead>
+        <tbody>
+          <tr>
+            <td><strong>核心目标</strong></td>
+            <td>替换两变量运算 <code>x + y</code>、<code>x ^ y</code></td>
+            <td><strong>几乎全在隐藏「单变量异或大常数」<code>x ^ K</code></strong>（用于指针加盐、表下标隐藏、状态密钥）</td>
+          </tr>
+          <tr>
+            <td><strong>常数特征</strong></td>
+            <td>操作数与常数明文重复出现，模板一抓一个准</td>
+            <td>把一个 64 位常数拆成 <strong>互补掩码 <code>{C, ~C}</code></strong>、<strong>丢高位的 <code>~C &amp; low63</code></strong>、或<strong>被折叠进仿射偏移的 <code>D + C</code></strong></td>
+          </tr>
+          <tr>
+            <td><strong>位宽特征</strong></td>
+            <td>始终在同一位宽内完成</td>
+            <td>故意在 <strong>64 位与 32 位之间切位宽</strong>（<code>trunc32(64位半成品) + 32位常数</code>）</td>
+          </tr>
+          <tr>
+            <td><strong>跨函数配合</strong></td>
+            <td>单函数内自给自足</td>
+            <td><strong>调用方加密与被调方解密各用一套完全不同的 MBA 公式与随机数</strong>，靠最终代数等价才抵消</td>
+          </tr>
+        </tbody>
+      </table>
+      <div class="callout amber">
+        <strong>传统模式匹配为什么全军覆没？</strong> 核心就四个字：<strong>破坏配对</strong>。它并不把公式叠得很深，而是精准利用<strong>按位取反、左移丢位、常数折叠、位宽截断</strong>四件日常小事，让同一个变量或同一个常数在 AST 里长成两张完全不认识的脸。
+      </div>
+    </section>
+
+    <section id="tricks">
+      <h2>二、苹果的 5 种核心 MBA 招式（第一性原理推导 + 实时验算）</h2>
+
+      <!-- TRICK 1 -->
+      <h3 id="trick-1">招式 1：互补掩码伪装（用 <code>{C, ~C}</code> 隐藏 <code>x ^ C</code>）</h3>
+      <h4>1. 数学构造推导：苹果怎么想出来的？</h4>
+      <p>从经典恒等式 <code>x ^ C == (x | C) - (x &amp; C)</code> 出发。为了让 <code>x &amp; C</code> 消失，利用逐位真值表证明一条无借位引理：</p>
+      <table class="truth-table">
+        <thead>
+          <tr>
+            <th>x</th><th>C</th><th>~C</th><th>x &amp; C</th><th>x | ~C</th><th>(x | ~C) - ~C</th><th>是否借位？</th>
+          </tr>
+        </thead>
+        <tbody>
+          <tr><td>0</td><td>0</td><td>1</td><td class="hi">0</td><td>1</td><td class="hi">1 - 1 = 0</td><td>否 (1 &ge; 1)</td></tr>
+          <tr><td>0</td><td>1</td><td>0</td><td class="hi">0</td><td>0</td><td class="hi">0 - 0 = 0</td><td>否 (0 &ge; 0)</td></tr>
+          <tr><td>1</td><td>0</td><td>1</td><td class="hi">0</td><td>1</td><td class="hi">1 - 1 = 0</td><td>否 (1 &ge; 1)</td></tr>
+          <tr><td>1</td><td>1</td><td>0</td><td class="hi">1</td><td>1</td><td class="hi">1 - 0 = 1</td><td>否 (1 &ge; 0)</td></tr>
+        </tbody>
+      </table>
+      <p>因为每一位都满足 <code>(x | ~C) &ge; ~C</code>，减法<strong>永不向高位借位</strong>，所以对任意 32/64 位整数恒有 <code>x &amp; C == (x | ~C) - ~C</code>。代回原式立刻得到 <strong>变形 1A</strong>；把 <code>-2 - ((x | C) + (~x | ~C))</code> 按补码 <code>-1 - u == ~u</code> 拆开得到 <strong>变形 1B</strong>；按布尔展开得到 <strong>变形 1C</strong>：</p>
+
+      <div class="grid-2">
+        <div class="card">
+          <div class="card-title"><span>变形 1A · absd_16716 @ 0x10001a3b0</span><span class="badge blue">64-bit</span></div>
+          <div class="formula-box">(x | C) - (x | ~C) + ~C  ==  x ^ C</div>
+          <p style="font-size:13px">真实常数：<code>C = 0x1eb197a46bc83862</code>，<code>~C = 0xe14e685b9437c79d</code></p>
+        </div>
+        <div class="card">
+          <div class="card-title"><span>变形 1B · absd_16716 @ 0x100007110</span><span class="badge purple">32-bit</span></div>
+          <div class="formula-box">0xfffffffe - ((x | C) + (~x | ~C))  ==  x ^ ~C</div>
+          <p style="font-size:13px">推导：<code>(-1-(x|C)) + (-1-(~x|~C)) = (~x&amp;~C) + (x&amp;C) = x ^ ~C</code></p>
+        </div>
+      </div>
+      <div class="card" style="margin-bottom:14px">
+        <div class="card-title"><span>变形 1C · absd_16716 @ 0x100002d88</span><span class="badge green">纯位运算</span></div>
+        <div class="formula-box">(~x &amp; C) | (x &amp; ~C)  ==  x ^ C</div>
+      </div>
+
+      <div class="lab">
+        <div class="lab-head">
+          <span>🧪 交互实验室 1：互补掩码 1A / 1B / 1C 实时 64 位验算</span>
+          <div>
+            <button class="btn" onclick="loadLab1Preset('absd1a')">加载 absd 1A 常数</button>
+            <button class="btn" onclick="loadLab1Preset('absd1b')">加载 absd 1B 常数</button>
+            <button class="btn" onclick="loadLab1Preset('rand')">随机测试值</button>
+          </div>
+        </div>
+        <div class="lab-body">
+          <div class="controls">
+            <div class="field">
+              <label>输入 x (hex)</label>
+              <input id="l1_x" value="0x000000016f3a8440" oninput="updateLab1()">
+            </div>
+            <div class="field">
+              <label>掩码 C (hex)</label>
+              <input id="l1_c" value="0x1eb197a46bc83862" oninput="updateLab1()">
+            </div>
+            <div class="field" style="flex:0 0 110px">
+              <label>位宽</label>
+              <select id="l1_w" onchange="updateLab1()">
+                <option value="64" selected>64-bit</option>
+                <option value="32">32-bit</option>
+              </select>
+            </div>
+          </div>
+          <div id="l1_out" class="result-grid"></div>
+        </div>
+      </div>
+
+      <div class="callout green">
+        <strong>为什么常规 SiMBA 失败 &amp; <code>xdec</code> 通用解法：</strong> 常规求解器把 <code>C</code> 和 <code>~C</code> 分配成两个独立布尔变量 <code>v1, v2</code>，遍历出不可能的 <code>(0,0)/(1,1)</code> 组合导致恒等式不成立。<code>src/passes/algebra/mba_linear.cpp</code> 在 <code>LinearDag</code> 中维护 <code>constValToLeaf</code>，只要发现 <code>m == ~M</code> 就绑定到同一个变量 <code>~bit(idx)</code>——10 行通用规则通吃全部互补掩码家族。
+      </div>
+
+      <!-- TRICK 2 -->
+      <h3 id="trick-2">招式 2：左移丢高位掩码（用 <code>~M &amp; low63</code> 伪造“假不互补常数”）</h3>
+      <h4>1. 数学构造推导</h4>
+      <p>从标准恒等式 <code>x ^ M == x + M - 2 * (x &amp; M)</code>（<code>absd_16716 @ 0x10000473c</code> 直接用过）出发。将 <code>x</code> 按掩码拆成互斥两半 <code>x == (x &amp; M) + (x &amp; ~M)</code>，代入 <code>x &amp; M == x - (x &amp; ~M)</code>：</p>
+      <div class="formula-box">x ^ M  ==  x + M - 2 * (x - (x &amp; ~M))  ==  ((x &amp; ~M) &lt;&lt; 1) - x + M</div>
+      <p><strong>苹果最阴险的一刀</strong>：<code>&lt;&lt; 1</code> 会把 64 位数的<strong>最高位（bit 63）直接移出丢弃</strong>！所以把 <code>~M</code> 的第 63 位强行清零成 <code>M1 = (~M) &amp; 0x7fffffffffffffff</code> 后，结果一比特都不变——但 <code>M1 == ~M</code> 检查直接报假！</p>
+
+      <div class="lab">
+        <div class="lab-head">
+          <span>🧪 交互实验室 2：64 位比特位可视化（点击红色 bit 63 翻转，亲眼看结果纹丝不动！）</span>
+          <button class="btn primary" onclick="toggleBit63()">点击翻转 M1 的 bit 63（0 ↔ 1）</button>
+        </div>
+        <div class="lab-body">
+          <div class="controls">
+            <div class="field">
+              <label>输入 x (hex)</label>
+              <input id="l2_x" value="0x000000016f3a8440" oninput="updateLab2()">
+            </div>
+            <div class="field">
+              <label>完整常量 M (absd 0x100002ce4)</label>
+              <input id="l2_m" value="0x0c6dc7c79f931af1" oninput="updateLab2()">
+            </div>
+          </div>
+          <div class="bit-wrap" id="l2_bits"></div>
+          <div id="l2_out" class="result-grid" style="margin-top:12px"></div>
+        </div>
+      </div>
+
+      <div class="callout green">
+        <strong><code>xdec</code> 通用解法（<code>mba_linear.cpp: unifyShiftedMasks</code>）：</strong> 对任意 <code>(x &amp; maskVal) &lt;&lt; amt</code>，高 <code>amt</code> 位严格不可观测；只要表达式别处出现常量 <code>C</code> 或 <code>~C</code> 在低 <code>w - amt</code> 位上与 <code>maskVal</code> 吻合，就数学等价补全为完整掩码，随后立刻命中招式 1 的互补绑定，一步还原成 <code>x ^ M</code>。
+      </div>
+
+      <!-- TRICK 3 -->
+      <h3 id="trick-3">招式 3：仿射偏移吸收（常数折叠把 <code>(base + D)</code> 拆散）</h3>
+      <p>当混淆器对带常偏移的指针/变量 <code>L = base + D</code>（例如栈地址 <code>sp - 0xa8</code>）套用 MBA <code>(L + C) - 2*(L &amp; C)</code> 后，编译器常规优化会把左边两个常数折叠成一个新数 <code>K = D + C</code>：</p>
+      <div class="formula-box">(base + (D + C)) - 2 * ((base + D) &amp; C)  ──折叠后──▶  (base + K) - 2 * ((base + D) &amp; C)</div>
+      <p>外层既看不到 <code>base + D</code> 也看不到 <code>C</code>，常规真值表把 <code>base</code> 与 <code>base + D</code> 当成两个无关变量而彻底失效。</p>
+
+      <div class="lab">
+        <div class="lab-head">
+          <span>🧪 交互实验室 3：仿射叶对齐代换（不仅解 <code>2*(L &amp; C)</code>，对任意线性 MBA 均成立）</span>
+          <button class="btn" onclick="randLab3()">随机测试值</button>
+        </div>
+        <div class="lab-body">
+          <div class="controls">
+            <div class="field"><label>base (hex)</label><input id="l3_b" value="0x000000016f3a8500" oninput="updateLab3()"></div>
+            <div class="field"><label>偏移 D (hex, -0xa8)</label><input id="l3_d" value="0xffffffffffffff58" oninput="updateLab3()"></div>
+            <div class="field"><label>掩码 C (hex)</label><input id="l3_c" value="0x1828428c13470346" oninput="updateLab3()"></div>
+          </div>
+          <div id="l3_out" class="result-grid"></div>
+        </div>
+      </div>
+
+      <div class="callout green">
+        <strong><code>xdec</code> 通用解法（<code>mba_linear.cpp: rewriteOuterAffineBases + forcedLeaves</code>）：</strong> 只要位运算内部出现仿射叶 <code>L = base + D</code>，就把外层算术模式中的 <code>base + K</code> 严格等价改写为 <code>L + (K - D)</code> 并锁定 <code>L</code> 为叶节点（成本门控仍按原 AST 计算，保证绝不劣化非 MBA 表达式）。
+      </div>
+
+      <!-- TRICK 4 -->
+      <h3 id="trick-4">招式 4：跨 64/32 位宽截断打断</h3>
+      <p>在 AArch64 上，前几条指令用 64 位 <code>x</code> 寄存器计算 <code>x64 - ((x64 &amp; C64) &lt;&lt; 1)</code>，最后一条 <code>add</code> 突然切换成 32 位 <code>w</code> 寄存器加上低 32 位常数 <code>C32 = (uint32_t)C64</code>：</p>
+      <div class="formula-box">trunc32(x64 - ((x64 &amp; C64) &lt;&lt; 1)) + C32  ==  trunc32(x64) ^ C32</div>
+      <div class="grid-2">
+        <div class="card">
+          <div class="card-title"><span>为什么卡死普通 SiMBA？</span><span class="badge amber">位宽边界截断</span></div>
+          <p style="font-size:13.5px">线性 MBA 求解器要求整个子图同位宽。外层 <code>+ C32</code> 是 <code>i32</code>，左儿子被包在 <code>Trunc(i64 -&gt; i32)</code> 里，求解器在 <code>Trunc</code> 处停步把它当成不透明叶子。</p>
+        </div>
+        <div class="card">
+          <div class="card-title"><span>低位封闭窄化下推（<code>algebra_bitwise.cpp</code>）</span><span class="badge green">通用定理</span></div>
+          <p style="font-size:13.5px"><code>Add/Sub/Mul/And/Or/Xor/Not/Neg/Shl(c)</code> 的低 32 位<strong>绝不依赖高 32 位</strong>（进位与左移只向高位单向流动）。当子树最多只引入 1 个非扩展/非常量叶时，<code>simplifyNarrowingTrunc</code> 自动下推 <code>Trunc</code>，统一回 <code>i32</code> 后交 SiMBA 一招化简。</p>
+        </div>
+      </div>
+
+      <!-- TRICK 5 -->
+      <h3 id="trick-5">招式 5：跨函数双面不对称 MBA（不同公式 + 不同随机数 → 精确抵消）</h3>
+      <p>这是 <code>absd_16716</code> 最精彩的一幕：调用方 <code>main</code> 与被调方 <code>sub_100002cb8</code> <strong>连一条指令形态、连一个 64 位常数都不相同</strong>，但点击下方步骤按钮（或悬停任意一行汇编）可以看到两边如何步步收敛到同一把密钥 <code>0x1b987f1f6a947991</code>：</p>
+
+      <div class="step-tabs" id="dual_tabs">
+        <button class="step-tab active" data-step="1" onclick="setDualStep(1)">① 写入/读取目标槽 [x0+8]</button>
+        <button class="step-tab" data-step="2" onclick="setDualStep(2)">② 两套截然不同的线性 MBA</button>
+        <button class="step-tab" data-step="3" onclick="setDualStep(3)">③ 各自合并成同一密钥 0x1b987f1f6a947991</button>
+        <button class="step-tab" data-step="4" onclick="setDualStep(4)">④ 乘奇常数并精确抵消出 0x100002d24</button>
+      </div>
+
+      <div class="dual-asm">
+        <div class="asm-pane">
+          <div class="asm-pane-head"><span>调用方 main @ 0x10001a3a8</span><span class="badge blue">招式 1A · 加密写入</span></div>
+          <div class="asm-lines">
+            <div class="asm-line" data-step="1" onmouseenter="setDualStep(1)"><span class="addr">0x10001a3ac</span><span>ldr  x9, [0x10009c458]     ; x9 = 0x100002d24</span></div>
+            <div class="asm-line" data-step="2" onmouseenter="setDualStep(2)"><span class="addr">0x10001a3b0</span><span>movk x10, #0x1eb197a46bc83862 ; C1</span></div>
+            <div class="asm-line" data-step="2" onmouseenter="setDualStep(2)"><span class="addr">0x10001a3c0</span><span>orr  x10, x19, x10         ; x0 | C1</span></div>
+            <div class="asm-line" data-step="2" onmouseenter="setDualStep(2)"><span class="addr">0x10001a3c4</span><span>movk x11, #0xe14e685b9437c79d ; C2 = ~C1</span></div>
+            <div class="asm-line" data-step="2" onmouseenter="setDualStep(2)"><span class="addr">0x10001a3d4</span><span>orr  x12, x19, x11         ; x0 | ~C1</span></div>
+            <div class="asm-line" data-step="2" onmouseenter="setDualStep(2)"><span class="addr">0x10001a3d8</span><span>sub  x10, x10, x12         ; (x0|C1)-(x0|~C1)</span></div>
+            <div class="asm-line" data-step="2" onmouseenter="setDualStep(2)"><span class="addr">0x10001a3dc</span><span>add  x10, x10, x11         ; == x0 ^ C1</span></div>
+            <div class="asm-line" data-step="3" onmouseenter="setDualStep(3)"><span class="addr">0x10001a3e0</span><span>movk x11, #0x0529e8bb015c41f3 ; C3</span></div>
+            <div class="asm-line" data-step="3" onmouseenter="setDualStep(3)"><span class="addr">0x10001a3f0</span><span>eor  x10, x10, x11         ; == x0 ^ 0x1b987f1f6a947991</span></div>
+            <div class="asm-line" data-step="4" onmouseenter="setDualStep(4)"><span class="addr">0x10001a3fc</span><span>mul  x10, x10, #0x717dbe47 ; Salt(x0)</span></div>
+            <div class="asm-line" data-step="4" onmouseenter="setDualStep(4)"><span class="addr">0x10001a400</span><span>sub  x9, x9, x10           ; 0x100002d24 - Salt</span></div>
+            <div class="asm-line" data-step="1" onmouseenter="setDualStep(1)"><span class="addr">0x10001a404</span><span>str  x9, [sp, #0x48]       ; 写入 [x0 + 8]</span></div>
+          </div>
+        </div>
+        <div class="asm-pane">
+          <div class="asm-pane-head"><span>被调方 sub_100002cb8 @ 0x100002cc8</span><span class="badge purple">招式 2 · 解密跳转</span></div>
+          <div class="asm-lines">
+            <div class="asm-line" data-step="2" onmouseenter="setDualStep(2)"><span class="addr">0x100002cc8</span><span>movk x8, #0x73923838606ce50e  ; M1 = ~M2 &amp; low63</span></div>
+            <div class="asm-line" data-step="2" onmouseenter="setDualStep(2)"><span class="addr">0x100002cd8</span><span>and  x8, x0, x8            ; x0 &amp; M1</span></div>
+            <div class="asm-line" data-step="2" onmouseenter="setDualStep(2)"><span class="addr">0x100002cdc</span><span>lsl  x8, x8, #1            ; (x0 &amp; M1) &lt;&lt; 1</span></div>
+            <div class="asm-line" data-step="2" onmouseenter="setDualStep(2)"><span class="addr">0x100002ce0</span><span>sub  x8, x8, x0            ; ((x0&amp;M1)&lt;&lt;1) - x0</span></div>
+            <div class="asm-line" data-step="2" onmouseenter="setDualStep(2)"><span class="addr">0x100002ce4</span><span>movk x9, #0x0c6dc7c79f931af1  ; M2</span></div>
+            <div class="asm-line" data-step="2" onmouseenter="setDualStep(2)"><span class="addr">0x100002cf4</span><span>add  x8, x8, x9            ; == x0 ^ M2</span></div>
+            <div class="asm-line" data-step="3" onmouseenter="setDualStep(3)"><span class="addr">0x100002cf8</span><span>movk x9, #0x17f5b8d8f5076360  ; M3</span></div>
+            <div class="asm-line" data-step="3" onmouseenter="setDualStep(3)"><span class="addr">0x100002d08</span><span>eor  x8, x8, x9            ; == x0 ^ 0x1b987f1f6a947991</span></div>
+            <div class="asm-line" data-step="4" onmouseenter="setDualStep(4)"><span class="addr">0x100002d14</span><span>mul  x8, x8, #0x717dbe47   ; 同一份 Salt(x0)</span></div>
+            <div class="asm-line" data-step="1" onmouseenter="setDualStep(1)"><span class="addr">0x100002d18</span><span>ldr  x9, [x0, #0x8]        ; 读出 0x100002d24 - Salt</span></div>
+            <div class="asm-line" data-step="4" onmouseenter="setDualStep(4)"><span class="addr">0x100002d1c</span><span>add  x9, x9, x8            ; 精确抵消 → 0x100002d24!</span></div>
+            <div class="asm-line" data-step="4" onmouseenter="setDualStep(4)"><span class="addr">0x100002d20</span><span>br   x9                    ; 跳向 0x100002d24</span></div>
+          </div>
+        </div>
+      </div>
+
+      <div class="lab">
+        <div class="lab-head">
+          <span>🧪 交互实验室 4：模拟 ASLR 随机栈地址 <code>x0</code>，实时看双面不对称盐值如何精确抵消</span>
+          <button class="btn primary" onclick="randAslrStack()">🎲 模拟一次新的 ASLR 栈地址</button>
+        </div>
+        <div class="lab-body">
+          <div class="controls">
+            <div class="field"><label>随机栈地址 x0 = &amp;var_80 (16 字节对齐)</label><input id="l4_x0" value="0x000000016f3a8440" oninput="updateLab4()"></div>
+          </div>
+          <div id="l4_out" class="result-grid"></div>
+        </div>
+      </div>
+    </section>
+
+    <section id="recipe">
+      <h2>三、4 步亲手构造 Apple 风格 MBA（可交互生成器）</h2>
+      <p>想把一句平平无奇的 <code>y = x ^ K</code> 包装成 Apple 同款，核心只有 4 步：</p>
+      <ol style="color:#c9d1d9; padding-left:20px;">
+        <li><strong>拆分秘密常数</strong>：随机选 64 位数 <code>A</code>，令 <code>B = A ^ K</code>，于是 <code>x ^ K == (x ^ A) ^ B</code>。</li>
+        <li><strong>挑选线性 MBA 恒等式</strong>：对 <code>x ^ A</code> 任选变形 1A / 1B / 1C / 2。</li>
+        <li><strong>破坏字面配对</strong>：变形 2 清零 bit 63；若有仿射偏移则合并常数 <code>D + A</code>；若仅需 32 位则在最后截断。</li>
+        <li><strong>跨函数不对称化</strong>：调用方和被调方各自独立跑一遍步骤 1～3，保证逐位等价但字节完全不重样。</li>
+      </ol>
+
+      <div class="lab">
+        <div class="lab-head">
+          <span>🛠️ Apple 风格双面 MBA 生成器（真随机生成 + BigInt 逐位验证）</span>
+          <button class="btn primary" onclick="generateAppleMba()">🎲 生成一对全新的不对称 Apple MBA</button>
+        </div>
+        <div class="lab-body">
+          <div class="controls">
+            <div class="field"><label>目标秘密密钥 K (64-bit hex)</label><input id="gen_k" value="0x1b987f1f6a947991" oninput="generateAppleMba()"></div>
+            <div class="field"><label>验证用测试输入 x (64-bit hex)</label><input id="gen_x" value="0x000000016fd12340" oninput="renderGenCheck()"></div>
+          </div>
+          <div id="gen_out"></div>
+        </div>
+      </div>
+    </section>
+
+    <section id="pipeline">
+      <h2>四、<code>xdec</code> 统一通用求解管线（零专有模板）</h2>
+      <p>在完成通用化重构后，<code>xdec</code> 已彻底删除过去为 Apple 编写的专用 MBA 模板（<code>matchMbaAdd/Sub/Or/Xor</code> 与 <code>matchEvenProduct</code>），全部由四级纯数学分析域协同完成：</p>
+      <div class="pipe">
+        <div class="pipe-stage">
+          <div class="pipe-num">1</div>
+          <div><div class="pipe-name">低位封闭窄化下推</div><div class="pipe-file">src/passes/algebra/algebra_bitwise.cpp</div></div>
+          <div class="pipe-desc"><code>simplifyNarrowingTrunc</code>：对 <code>Add/Sub/Mul/And/Or/Xor/Not/Neg/Shl(c)</code> 在最多引入 1 个非扩展/非常量叶的前提下下推 <code>Trunc</code> → <strong>通杀招式 4</strong>。</div>
+        </div>
+        <div class="pipe-stage">
+          <div class="pipe-num">2</div>
+          <div><div class="pipe-name">KnownBits 乘积位推导</div><div class="pipe-file">src/analysis/known_bits.cpp</div></div>
+          <div class="pipe-desc"><code>ExprOp::Mul</code> 追踪尾随零、奇×奇末位 1、以及异奇偶乘积（<code>v*(v±odd)</code>、<code>v*(v^odd)</code>、<code>v*~v</code>）末位恒 0 → SCCP / 分支折叠 / 代数化简全引擎共享。</div>
+        </div>
+        <div class="pipe-stage">
+          <div class="pipe-num">3</div>
+          <div><div class="pipe-name">Layer 1 通用线性 MBA / SiMBA</div><div class="pipe-file">src/passes/algebra/mba_linear.cpp + mba_synth.cpp</div></div>
+          <div class="pipe-desc"><strong>仿射叶对齐</strong>（通杀招式 3）→ <strong>移位掩码补全</strong>（通杀招式 2）→ <strong>互补常数变量绑定</strong>（通杀招式 1）→ <code>{0,1}^k</code> 真值表求值 → <code>Z_{2^n}</code> 莫比乌斯反演 → 严格成本门控最优重合成（配合 <code>--ipa</code> <strong>通杀招式 5</strong>）。</div>
+        </div>
+        <div class="pipe-stage">
+          <div class="pipe-num">4</div>
+          <div><div class="pipe-name">Layer 2 二次多项式 MBA</div><div class="pipe-file">src/passes/algebra/mba_poly2.cpp</div></div>
+          <div class="pipe-desc">在交换合取环 <code>Z_{2^n}[B_S]</code> 中精确展开两个线性 MBA 因子的乘积，消去二次位运算噪声（如 <code>(x&amp;y)*(x|y) + (x&amp;~y)*(~x&amp;y) -&gt; x*y</code>）。</div>
+        </div>
+      </div>
+      <div class="callout">
+        <strong>清晰边界：</strong> <code>algebra_idioms.cpp</code> 里仅保留 2 条真正超出「位独立」线性/二次语法的跨位进位与移位恒等式（<code>matchMbaMsbSplitAdd</code>、<code>matchObfuscatedIncrement</code>）。单测见 <code>tests/passes/test_mba_solver.cpp</code>、<code>tests/analysis/test_known_bits.cpp</code>、<code>tests/passes/test_algebra.cpp</code>。
+      </div>
+    </section>
+  </main>
+</div>
+
+<script>
+const M64 = (1n << 64n) - 1n;
+const M32 = (1n << 32n) - 1n;
+const LOW63 = (1n << 63n) - 1n;
+
+function parseHex(str, fallback = 0n) {
+  try {
+    const s = (str || "").trim().replace(/_/g, "");
+    if (!s) return fallback;
+    return BigInt(s.startsWith("0x") || s.startsWith("0X") ? s : "0x" + s) & M64;
+  } catch { return fallback; }
+}
+function hex(v, bits = 64) {
+  const mask = bits === 32 ? M32 : M64;
+  const digits = bits / 4;
+  return "0x" + (v & mask).toString(16).padStart(digits, "0");
+}
+function rand64() {
+  const a = new Uint32Array(2);
+  crypto.getRandomValues(a);
+  return (BigInt(a[0]) << 32n) | BigInt(a[1]);
+}
+function pill(ok) {
+  return ok
+    ? '<span class="ok-pill">✓ 逐位相等</span>'
+    : '<span class="err-pill">✗ 不等</span>';
+}
+
+/* Lab 1: Complementary Masks */
+function loadLab1Preset(kind) {
+  if (kind === "absd1a") {
+    document.getElementById("l1_w").value = "64";
+    document.getElementById("l1_x").value = "0x000000016f3a8440";
+    document.getElementById("l1_c").value = "0x1eb197a46bc83862";
+  } else if (kind === "absd1b") {
+    document.getElementById("l1_w").value = "32";
+    document.getElementById("l1_x").value = "0x12345678";
+    document.getElementById("l1_c").value = "0x4e019049";
+  } else {
+    const bits = Number(document.getElementById("l1_w").value);
+    document.getElementById("l1_x").value = hex(rand64(), bits);
+    document.getElementById("l1_c").value = hex(rand64(), bits);
+  }
+  updateLab1();
+}
+function updateLab1() {
+  const bits = Number(document.getElementById("l1_w").value);
+  const mask = bits === 32 ? M32 : M64;
+  const x = parseHex(document.getElementById("l1_x").value) & mask;
+  const c = parseHex(document.getElementById("l1_c").value) & mask;
+  const nc = (~c) & mask;
+  const nx = (~x) & mask;
+  const minus2 = (mask - 1n) & mask;
+
+  const targetXor = (x ^ c) & mask;
+  const targetXnor = (x ^ nc) & mask;
+  const f1a = (((x | c) - (x | nc) + nc) & mask);
+  const f1b = ((minus2 - (((x | c) + (nx | nc)) & mask)) & mask);
+  const f1c = (((nx & c) | (x & nc)) & mask);
+
+  document.getElementById("l1_out").innerHTML = `
+    <div class="res-row"><span class="res-label">互补掩码 ~C</span><span class="res-val">${hex(nc, bits)}</span><span class="badge">C ^ ~C = -1</span></div>
+    <div class="res-row"><span class="res-label">目标真值 x ^ C</span><span class="res-val" style="color:var(--accent)">${hex(targetXor, bits)}</span><span class="badge blue">基准</span></div>
+    <div class="res-row"><span class="res-label">变形 1A: (x|C)-(x|~C)+~C</span><span class="res-val">${hex(f1a, bits)}</span>${pill(f1a === targetXor)}</div>
+    <div class="res-row"><span class="res-label">变形 1C: (~x&amp;C)|(x&amp;~C)</span><span class="res-val">${hex(f1c, bits)}</span>${pill(f1c === targetXor)}</div>
+    <div class="res-row"><span class="res-label">目标真值 x ^ ~C</span><span class="res-val" style="color:var(--purple)">${hex(targetXnor, bits)}</span><span class="badge purple">基准</span></div>
+    <div class="res-row"><span class="res-label">变形 1B: (-2)-((x|C)+(~x|~C))</span><span class="res-val">${hex(f1b, bits)}</span>${pill(f1b === targetXnor)}</div>
+  `;
+}
+
+/* Lab 2: Shifted Mask Bit-63 Strip */
+let l2Bit63 = 0n;
+function toggleBit63() {
+  l2Bit63 = l2Bit63 === 0n ? 1n : 0n;
+  updateLab2();
+}
+function renderBitStrip(val, label, extraHex, isM1 = false) {
+  let cells = "";
+  for (let i = 63; i >= 0; i--) {
+    const b = Number((val >> BigInt(i)) & 1n);
+    const cls = i === 63
+      ? `bit msb ${b ? "one" : ""}`
+      : `bit ${b ? "one" : ""} ${isM1 ? "comp-ok" : ""}`;
+    const click = (isM1 && i === 63) ? ' onclick="toggleBit63()" title="点击翻转 bit 63"' : "";
+    cells += `<div class="${cls}"${click}>${b}</div>`;
+  }
+  return `
+    <div class="bit-row-label"><span>${label}</span><span>${extraHex}</span></div>
+    <div class="bits">${cells}</div>
+  `;
+}
+function updateLab2() {
+  const x = parseHex(document.getElementById("l2_x").value) & M64;
+  const m = parseHex(document.getElementById("l2_m").value) & M64;
+  const invM = (~m) & M64;
+  const m1 = (invM & LOW63) | (l2Bit63 << 63n);
+  const xorMM1 = (m ^ m1) & M64;
+
+  const target = (x ^ m) & M64;
+  const exprVal = ((((x & m1) << 1n) & M64) - x + m) & M64;
+
+  document.getElementById("l2_bits").innerHTML =
+    renderBitStrip(m, "M（加数常量）", hex(m, 64), false) +
+    renderBitStrip(invM, "~M（完整按位取反）", hex(invM, 64), false) +
+    renderBitStrip(m1, `M1（实际写进指令的掩码，当前 bit 63 = ${l2Bit63}，红框可点）`, hex(m1, 64), true);
+
+  document.getElementById("l2_out").innerHTML = `
+    <div class="res-row"><span class="res-label">M ^ M1（常规互补检测）</span><span class="res-val">${hex(xorMM1, 64)}</span>${xorMM1 === M64 ? '<span class="ok-pill">完整互补</span>' : '<span class="err-pill">bit 63 不互补!</span>'}</div>
+    <div class="res-row"><span class="res-label">((x &amp; M1) &lt;&lt; 1) - x + M</span><span class="res-val">${hex(exprVal, 64)}</span>${pill(exprVal === target)}</div>
+    <div class="res-row"><span class="res-label">真实语义 x ^ M</span><span class="res-val" style="color:var(--accent)">${hex(target, 64)}</span><span class="badge blue">无论 bit 63 是 0 还是 1 结果不变</span></div>
+  `;
+}
+
+/* Lab 3: Affine Leaf Absorption */
+function randLab3() {
+  document.getElementById("l3_b").value = hex(rand64(), 64);
+  document.getElementById("l3_d").value = hex(rand64(), 64);
+  document.getElementById("l3_c").value = hex(rand64(), 64);
+  updateLab3();
+}
+function updateLab3() {
+  const base = parseHex(document.getElementById("l3_b").value) & M64;
+  const D = parseHex(document.getElementById("l3_d").value) & M64;
+  const C = parseHex(document.getElementById("l3_c").value) & M64;
+  const L = (base + D) & M64;
+  const K = (D + C) & M64;
+  const rem = (K - D) & M64;
+
+  const mbaXor = (((base + K) & M64) - ((((L & C) << 1n) & M64))) & M64;
+  const trueXor = (L ^ C) & M64;
+  const mbaAnd = (((base + K) & M64) - (L | C)) & M64;
+  const trueAnd = (L & C) & M64;
+
+  document.getElementById("l3_out").innerHTML = `
+    <div class="res-row"><span class="res-label">仿射叶 L = base + D</span><span class="res-val">${hex(L, 64)}</span><span class="badge">位运算内叶节点</span></div>
+    <div class="res-row"><span class="res-label">折叠后外层常数 K = D + C</span><span class="res-val">${hex(K, 64)}</span><span class="badge amber">字面已看不出 D 和 C</span></div>
+    <div class="res-row"><span class="res-label">对齐代换 K - D（还原 C）</span><span class="res-val" style="color:var(--green)">${hex(rem, 64)}</span>${pill(rem === C)}</div>
+    <div class="res-row"><span class="res-label">(base+K) - 2*(L&amp;C) == L ^ C</span><span class="res-val">${hex(mbaXor, 64)}</span>${pill(mbaXor === trueXor)}</div>
+    <div class="res-row"><span class="res-label">(base+K) - (L|C) == L &amp; C</span><span class="res-val">${hex(mbaAnd, 64)}</span>${pill(mbaAnd === trueAnd)}</div>
+  `;
+}
+
+/* Lab 4: Dual-sided cancellation */
+function setDualStep(step) {
+  document.querySelectorAll("#dual_tabs .step-tab").forEach(btn => {
+    btn.classList.toggle("active", Number(btn.dataset.step) === step);
+  });
+  document.querySelectorAll(".asm-line").forEach(line => {
+    line.classList.toggle("active-step", Number(line.dataset.step) === step);
+  });
+}
+function randAslrStack() {
+  const r = (0x0000000160000000n | ((rand64() & 0x0ffffff0n)));
+  document.getElementById("l4_x0").value = hex(r, 64);
+  updateLab4();
+}
+function updateLab4() {
+  const x0 = parseHex(document.getElementById("l4_x0").value) & M64;
+  const realTarget = 0x100002d24n;
+  const P = 0x717dbe47n;
+  const C1 = 0x1eb197a46bc83862n, C2 = 0xe14e685b9437c79dn, C3 = 0x0529e8bb015c41f3n;
+  const M1 = 0x73923838606ce50en, M2 = 0x0c6dc7c79f931af1n, M3 = 0x17f5b8d8f5076360n;
+
+  const callerKey = ((((x0 | C1) - (x0 | C2) + C2) & M64) ^ C3) & M64;
+  const callerSalt = (callerKey * P) & M64;
+  const stored = (realTarget - callerSalt) & M64;
+
+  const calleeKey = ((((((x0 & M1) << 1n) & M64) - x0 + M2) & M64) ^ M3) & M64;
+  const calleeSalt = (calleeKey * P) & M64;
+  const brTarget = (stored + calleeSalt) & M64;
+
+  document.getElementById("l4_out").innerHTML = `
+    <div class="res-row"><span class="res-label">调用方盐值 Salt_caller(x0)</span><span class="res-val">${hex(callerSalt, 64)}</span><span class="badge blue">招式 1A</span></div>
+    <div class="res-row"><span class="res-label">写入 [x0 + 8] 的密文</span><span class="res-val">${hex(stored, 64)}</span><span class="badge amber">随 ASLR 每次变化</span></div>
+    <div class="res-row"><span class="res-label">被调方盐值 Salt_callee(x0)</span><span class="res-val">${hex(calleeSalt, 64)}</span>${pill(callerSalt === calleeSalt)}</div>
+    <div class="res-row"><span class="res-label">最终跳转 br ([x0+8] + Salt)</span><span class="res-val" style="color:var(--green)">${hex(brTarget, 64)}</span>${pill(brTarget === realTarget)}</div>
+  `;
+}
+
+/* Lab 5: Apple MBA Generator */
+let genState = null;
+function generateAppleMba() {
+  const K = parseHex(document.getElementById("gen_k").value, 0x1b987f1f6a947991n) & M64;
+  const A1 = rand64();
+  const B1 = (A1 ^ K) & M64;
+  const nA1 = (~A1) & M64;
+
+  const A2 = rand64();
+  const B2 = (A2 ^ K) & M64;
+  const M1 = ((~A2) & LOW63); // intentionally strip bit 63!
+
+  genState = { K, A1, nA1, B1, A2, M1, B2 };
+  renderGenCheck();
+}
+function renderGenCheck() {
+  if (!genState) return;
+  const x = parseHex(document.getElementById("gen_x").value) & M64;
+  const { K, A1, nA1, B1, A2, M1, B2 } = genState;
+  const expect = (x ^ K) & M64;
+  const vCaller = (((((x | A1) - (x | nA1) + nA1) & M64) ^ B1)) & M64;
+  const vCallee = (((((((x & M1) << 1n) & M64) - x + A2) & M64) ^ B2)) & M64;
+
+  document.getElementById("gen_out").innerHTML = `
+    <div class="grid-2">
+      <div class="card">
+        <div class="card-title"><span>生成结果 A（调用方 · 招式 1A 互补掩码）</span>${pill(vCaller === expect)}</div>
+        <pre style="margin:6px 0"><code>C1 = ${hex(A1, 64)}
+C2 = ${hex(nA1, 64)}  // ~C1
+C3 = ${hex(B1, 64)}  // C1 ^ K
+out = (((x | C1) - (x | C2) + C2) ^ C3)
+// 代入 x 得: ${hex(vCaller, 64)}</code></pre>
+      </div>
+      <div class="card">
+        <div class="card-title"><span>生成结果 B（被调方 · 招式 2 抹去 bit 63）</span>${pill(vCallee === expect)}</div>
+        <pre style="margin:6px 0"><code>M1 = ${hex(M1, 64)}  // (~M2) &amp; low63
+M2 = ${hex(A2, 64)}
+M3 = ${hex(B2, 64)}  // M2 ^ K
+out = ((((x &amp; M1) &lt;&lt; 1) - x + M2) ^ M3)
+// 代入 x 得: ${hex(vCallee, 64)}</code></pre>
+      </div>
+    </div>
+    <div class="res-row"><span class="res-label">真实明文 x ^ K</span><span class="res-val" style="color:var(--accent)">${hex(expect, 64)}</span>${pill(vCaller === expect && vCallee === expect)}</div>
+  `;
+}
+
+// Init all labs
+updateLab1();
+updateLab2();
+updateLab3();
+setDualStep(2);
+updateLab4();
+generateAppleMba();
+</script>
+</body>
+</html>

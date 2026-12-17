@@ -1,9 +1,10 @@
 #include "ssa/ssa_internal.h"
 #include "common/transform.h"
 
+#include <algorithm>
 #include <cstdint>
+#include <limits>
 #include <unordered_map>
-#include <unordered_set>
 #include <utility>
 #include <vector>
 
@@ -19,23 +20,31 @@ namespace xdec::passes {
 /// memoizes per ExprId so every expression node in the function is tested at
 /// most once.
 [[nodiscard]] bool foldSmallDomainConstants(il::Function& function) {
-  std::unordered_map<uint32_t, il::ExprId> memo;
+  std::vector<il::ExprId> memo(function.exprCount());
 
   auto rewrite = [&](auto& self, il::ExprId id) -> il::ExprId {
     if (!id.valid()) {
       return id;
     }
-    if (const auto it = memo.find(id.index()); it != memo.end()) {
-      return it->second;
+    if (id.index() < memo.size() && memo[id.index()].valid()) {
+      return memo[id.index()];
     }
     const il::Expr e = function.expr(id);
     if (e.operandCount == 0) {
+      if (id.index() >= memo.size()) {
+        memo.resize(std::max<std::size_t>(function.exprCount(),
+                                          static_cast<std::size_t>(id.index()) + 1));
+      }
       memo[id.index()] = id;
       return id;
     }
     if (e.type.isScalarInteger() && e.type.bits() > 0 && e.type.bits() <= 64) {
       if (const auto cval = analysis::tryFoldSmallDomainConstant(function, id)) {
         const il::ExprId c = function.constant(e.type, *cval);
+        if (id.index() >= memo.size()) {
+          memo.resize(std::max<std::size_t>(function.exprCount(),
+                                            static_cast<std::size_t>(id.index()) + 1));
+        }
         memo[id.index()] = c;
         return c;
       }
@@ -46,57 +55,65 @@ namespace xdec::passes {
       kids[i] = self(self, e.operands[i]);
       anyChildChanged |= kids[i] != e.operands[i];
     }
-    if (!anyChildChanged) {
-      memo[id.index()] = id;
-      return id;
-    }
     il::ExprId rebuilt = id;
-    if (e.operandCount == 1) {
-      switch (e.op) {
-        case il::ExprOp::ZExt:
-        case il::ExprOp::SExt:
-        case il::ExprOp::Trunc:
-        case il::ExprOp::Bitcast:
-          rebuilt = function.cast(e.op, e.type, kids[0]);
-          break;
-        case il::ExprOp::Extract:
-          rebuilt = function.extract(e.type, kids[0], static_cast<unsigned>(e.immediate));
-          break;
-        case il::ExprOp::FlagCond:
-        case il::ExprOp::FlagBit:
-        case il::ExprOp::FlagDef:
-          rebuilt = id;
-          break;
-        default:
-          rebuilt = function.unary(e.op, kids[0]);
-          break;
+    if (anyChildChanged) {
+      if (e.operandCount == 1) {
+        switch (e.op) {
+          case il::ExprOp::ZExt:
+          case il::ExprOp::SExt:
+          case il::ExprOp::Trunc:
+          case il::ExprOp::Bitcast:
+            rebuilt = function.cast(e.op, e.type, kids[0]);
+            break;
+          case il::ExprOp::Extract:
+            rebuilt = function.extract(e.type, kids[0], static_cast<unsigned>(e.immediate));
+            break;
+          case il::ExprOp::FlagCond:
+          case il::ExprOp::FlagBit:
+          case il::ExprOp::FlagDef:
+            rebuilt = id;
+            break;
+          default:
+            rebuilt = function.unary(e.op, kids[0]);
+            break;
+        }
+      } else if (e.operandCount == 2) {
+        if (e.op == il::ExprOp::Concat) {
+          rebuilt = function.concat(e.type, kids[0], kids[1]);
+        } else if (e.op != il::ExprOp::FlagDef) {
+          rebuilt = function.binary(e.op, kids[0], kids[1]);
+        }
+      } else if (e.operandCount == 3 && e.op == il::ExprOp::Select) {
+        rebuilt = function.select(kids[0], kids[1], kids[2]);
       }
-    } else if (e.operandCount == 2) {
-      if (e.op == il::ExprOp::Concat) {
-        rebuilt = function.concat(e.type, kids[0], kids[1]);
-      } else if (e.op != il::ExprOp::FlagDef) {
-        rebuilt = function.binary(e.op, kids[0], kids[1]);
-      }
-    } else if (e.operandCount == 3 && e.op == il::ExprOp::Select) {
-      rebuilt = function.select(kids[0], kids[1], kids[2]);
+    }
+    if (id.index() >= memo.size()) {
+      memo.resize(std::max<std::size_t>(function.exprCount(),
+                                        static_cast<std::size_t>(id.index()) + 1));
     }
     memo[id.index()] = rebuilt;
     return rebuilt;
   };
 
   bool changed = false;
+  std::vector<il::ExprId> rewritten;
   for (const il::BlockId blockId : function.blockHandles()) {
     for (const il::OpId opId : function.block(blockId).ops) {
       const auto operands = function.operands(function.op(opId));
       if (operands.empty()) {
         continue;
       }
-      std::vector<il::ExprId> rewritten(operands.begin(), operands.end());
       bool opChanged = false;
-      for (il::ExprId& operand : rewritten) {
-        const il::ExprId next = rewrite(rewrite, operand);
-        opChanged |= next != operand;
-        operand = next;
+      for (std::size_t i = 0; i < operands.size(); ++i) {
+        const il::ExprId orig = operands[i];
+        const il::ExprId next = rewrite(rewrite, orig);
+        if (next != orig) {
+          if (!opChanged) {
+            rewritten.assign(operands.begin(), operands.end());
+            opChanged = true;
+          }
+          rewritten[i] = next;
+        }
       }
       if (opChanged) {
         function.setOperands(opId, rewritten);
@@ -107,31 +124,48 @@ namespace xdec::passes {
   return changed;
 }
 
-
 /// Path-sensitive dominating branch-condition propagation:
 /// When a `CondBranch(cond, trueBlock, falseBlock)` guards a unique-predecessor
 /// successor `S` (`S.predecessors.size() == 1`), every block dominated by `S`
 /// is strictly guaranteed to satisfy `cond == true` (for `trueBlock`) or
 /// `cond == false` (for `falseBlock`). Substitutes the implied boolean facts
-/// and constant equalities (`val == C` -> `val -> C`) into dominated blocks.
-
+/// and constant equalities (`val == C` -> `val -> C`) into dominated blocks
+/// and into incoming Phi slots of multi-predecessor join blocks in a single
+/// dominator-tree DFS with scoped facts and generation-stamped memoization.
 bool propagateDominatingConditions(il::Function& function) {
   if (function.blockCount() < 2) {
     return false;
   }
   const analysis::Dominators dom = analysis::Dominators::compute(function);
+  const il::BlockId entryBlock = function.entryBlock();
+  if (!entryBlock.valid() || !dom.reachable(entryBlock)) {
+    return false;
+  }
 
-  struct EdgeFacts {
-    il::BlockId guardedRoot;
-    std::unordered_map<uint32_t, il::ExprId> replacements;
-  };
-  std::vector<EdgeFacts> edges;
-
-  // Collect dominating facts for every unique-predecessor CondBranch arm.
-  // Also remember CondBranch terminators so multi-predecessor Phi operands can
-  // combine ALL facts dominating `pred` WITH the `pred -> join` branch edge.
+  std::size_t maxBlockIdx = 0;
   for (const il::BlockId bid : function.blockHandles()) {
+    maxBlockIdx = std::max<std::size_t>(maxBlockIdx, static_cast<std::size_t>(bid.index()) + 1);
+  }
+
+  using FactList = std::vector<std::pair<uint32_t, il::ExprId>>;
+  std::vector<FactList> edgesAt(maxBlockIdx);
+  std::vector<uint8_t> isPhiJoin(maxBlockIdx, 0);
+  bool anyFactRoot = false;
+  bool anyPhiJoin = false;
+
+  // Collect dominating facts for every unique-predecessor CondBranch arm and
+  // mark multi-predecessor join blocks that start with Phis.
+  std::unordered_map<uint32_t, il::ExprId> scratchReps;
+  for (const il::BlockId bid : function.blockHandles()) {
+    if (!dom.reachable(bid)) {
+      continue;
+    }
     const il::Block& block = function.block(bid);
+    if (block.predecessors.size() >= 2 && !block.ops.empty() &&
+        function.op(block.ops.front()).code == il::OpCode::Phi) {
+      isPhiJoin[bid.index()] = 1;
+      anyPhiJoin = true;
+    }
     if (block.ops.empty() || block.successors.size() != 2) {
       continue;
     }
@@ -148,39 +182,125 @@ bool propagateDominatingConditions(il::Function& function) {
     if (tBlock == fBlock) {
       continue;
     }
-    if (dom.reachable(tBlock) && function.block(tBlock).predecessors.size() == 1) {
-      std::unordered_map<uint32_t, il::ExprId> reps;
-      analysis::collectImpliedPredicateFacts(function, ops[0], true, reps);
-      if (!reps.empty()) {
-        edges.push_back(EdgeFacts{tBlock, std::move(reps)});
+    const auto recordArm = [&](il::BlockId arm, bool truth) {
+      if (!dom.reachable(arm) || arm == entryBlock ||
+          function.block(arm).predecessors.size() != 1 || !dom.dominates(bid, arm)) {
+        return;
       }
-    }
-    if (dom.reachable(fBlock) && function.block(fBlock).predecessors.size() == 1) {
-      std::unordered_map<uint32_t, il::ExprId> reps;
-      analysis::collectImpliedPredicateFacts(function, ops[0], false, reps);
-      if (!reps.empty()) {
-        edges.push_back(EdgeFacts{fBlock, std::move(reps)});
+      scratchReps.clear();
+      analysis::collectImpliedPredicateFacts(function, ops[0], truth, scratchReps);
+      if (scratchReps.empty()) {
+        return;
       }
-    }
+      FactList& list = edgesAt[arm.index()];
+      list.reserve(list.size() + scratchReps.size());
+      for (const auto& [k, v] : scratchReps) {
+        list.emplace_back(k, v);
+      }
+      anyFactRoot = true;
+    };
+    recordArm(tBlock, true);
+    recordArm(fBlock, false);
   }
 
-  const auto applySubstMap = [&](const std::unordered_map<uint32_t, il::ExprId>& active,
-                                 il::ExprId root,
-                                 std::unordered_map<uint32_t, il::ExprId>& memo) -> il::ExprId {
+  if (!anyFactRoot && !anyPhiJoin) {
+    return false;
+  }
+
+  const std::size_t initExprCap = function.exprCount();
+  std::vector<il::ExprId> activeVal(initExprCap);
+  std::vector<uint32_t> memoGen(initExprCap, 0);
+  std::vector<il::ExprId> memoVal(initExprCap);
+  std::vector<std::pair<uint32_t, il::ExprId>> undo;
+  std::size_t activeCount = 0;
+  uint32_t curGen = 1;
+
+  auto ensureCapacity = [&](uint32_t idx) {
+    if (idx < memoGen.size()) {
+      return;
+    }
+    const std::size_t needed =
+        std::max<std::size_t>(function.exprCount(), static_cast<std::size_t>(idx) + 1);
+    activeVal.resize(needed);
+    memoGen.resize(needed, 0);
+    memoVal.resize(needed);
+  };
+
+  auto bumpGen = [&]() {
+    if (curGen == std::numeric_limits<uint32_t>::max()) {
+      std::fill(memoGen.begin(), memoGen.end(), 0u);
+      curGen = 1;
+    } else {
+      ++curGen;
+    }
+  };
+
+  auto pushFactList = [&](const FactList& list) -> bool {
+    bool pushed = false;
+    for (const auto& [k, v] : list) {
+      ensureCapacity(k);
+      if (!activeVal[k].valid()) {
+        undo.emplace_back(k, activeVal[k]);
+        activeVal[k] = v;
+        ++activeCount;
+        pushed = true;
+      }
+    }
+    if (pushed) {
+      bumpGen();
+    }
+    return pushed;
+  };
+
+  auto pushFactMap = [&](const std::unordered_map<uint32_t, il::ExprId>& map) -> bool {
+    bool pushed = false;
+    for (const auto& [k, v] : map) {
+      ensureCapacity(k);
+      if (!activeVal[k].valid()) {
+        undo.emplace_back(k, activeVal[k]);
+        activeVal[k] = v;
+        ++activeCount;
+        pushed = true;
+      }
+    }
+    if (pushed) {
+      bumpGen();
+    }
+    return pushed;
+  };
+
+  auto popTo = [&](std::size_t mark, bool didPush) {
+    while (undo.size() > mark) {
+      const auto [k, prev] = undo.back();
+      undo.pop_back();
+      activeVal[k] = prev;
+      --activeCount;
+    }
+    if (didPush) {
+      bumpGen();
+    }
+  };
+
+  auto applyActive = [&](il::ExprId root) -> il::ExprId {
     auto rec = [&](auto& self, il::ExprId id) -> il::ExprId {
       if (!id.valid()) {
         return id;
       }
-      if (const auto it = memo.find(id.index()); it != memo.end()) {
-        return it->second;
+      const uint32_t idx = id.index();
+      if (idx < memoGen.size() && memoGen[idx] == curGen) {
+        return memoVal[idx];
       }
-      if (const auto it = active.find(id.index()); it != active.end()) {
-        memo[id.index()] = it->second;
-        return it->second;
+      if (idx < activeVal.size() && activeVal[idx].valid()) {
+        ensureCapacity(idx);
+        memoGen[idx] = curGen;
+        memoVal[idx] = activeVal[idx];
+        return activeVal[idx];
       }
       const il::Expr e = function.expr(id);
       if (e.operandCount == 0) {
-        memo[id.index()] = id;
+        ensureCapacity(idx);
+        memoGen[idx] = curGen;
+        memoVal[idx] = id;
         return id;
       }
       il::Expr rebuilt = e;
@@ -191,118 +311,164 @@ bool propagateDominatingConditions(il::Function& function) {
         rebuilt.operands[i] = next;
       }
       const il::ExprId out = any ? function.intern(rebuilt) : id;
-      memo[id.index()] = out;
+      ensureCapacity(idx);
+      memoGen[idx] = curGen;
+      memoVal[idx] = out;
       return out;
     };
     return rec(rec, root);
   };
 
   bool changed = false;
-  // 1. Edge-sensitive Phi operand substitution on multi-predecessor join blocks:
-  //    each incoming slot `pred -> join` inherits BOTH all dominating branch
-  //    facts holding at `pred` AND the branch condition of `pred -> join` itself.
-  for (const il::BlockId joinBid : function.blockHandles()) {
-    const il::Block& joinBlk = function.block(joinBid);
-    if (!dom.reachable(joinBid) || joinBlk.predecessors.size() < 2 || joinBlk.ops.empty() ||
-        function.op(joinBlk.ops.front()).code != il::OpCode::Phi) {
-      continue;
+  std::vector<il::ExprId> rewritten;
+
+  auto visitBlock = [&](il::BlockId bid) {
+    // 1. Substitute currently active dominating facts into all ops of `bid`.
+    if (activeCount > 0) {
+      for (const il::OpId opId : function.block(bid).ops) {
+        const auto operands = function.operands(function.op(opId));
+        if (operands.empty()) {
+          continue;
+        }
+        bool opChanged = false;
+        for (std::size_t i = 0; i < operands.size(); ++i) {
+          const il::ExprId orig = operands[i];
+          const il::ExprId next = applyActive(orig);
+          if (next != orig) {
+            if (!opChanged) {
+              rewritten.assign(operands.begin(), operands.end());
+              opChanged = true;
+            }
+            rewritten[i] = next;
+          }
+        }
+        if (opChanged) {
+          function.setOperands(opId, rewritten);
+          changed = true;
+        }
+      }
     }
-    const auto& preds = joinBlk.predecessors;
-    std::vector<std::unordered_map<uint32_t, il::ExprId>> slotFacts(preds.size());
-    bool anySlotFact = false;
-    for (std::size_t slot = 0; slot < preds.size(); ++slot) {
-      const il::BlockId pred = preds[slot];
-      if (!dom.reachable(pred)) {
+
+    // 2. Edge-sensitive Phi operand substitution on outgoing edges to
+    //    multi-predecessor join blocks: `activeVal` already holds every
+    //    dominating branch fact at `bid`, and we temporarily push the
+    //    `bid -> joinBid` CondBranch edge fact on top.
+    if (!anyPhiJoin) {
+      return;
+    }
+    const il::Block& predBlk = function.block(bid);
+    if (predBlk.successors.empty()) {
+      return;
+    }
+    const bool hasCondEdge =
+        !predBlk.ops.empty() && predBlk.successors.size() == 2 &&
+        predBlk.successors[0] != predBlk.successors[1] &&
+        function.op(predBlk.ops.back()).code == il::OpCode::CondBranch &&
+        !function.operands(function.op(predBlk.ops.back())).empty();
+    const il::ExprId condExpr =
+        hasCondEdge ? function.operands(function.op(predBlk.ops.back()))[0] : il::ExprId{};
+
+    for (std::size_t succIdx = 0; succIdx < predBlk.successors.size(); ++succIdx) {
+      const il::BlockId joinBid = predBlk.successors[succIdx];
+      if (!joinBid.valid() || joinBid.index() >= isPhiJoin.size() || !isPhiJoin[joinBid.index()]) {
         continue;
       }
-      for (const EdgeFacts& ef : edges) {
-        if (dom.dominates(ef.guardedRoot, pred)) {
-          for (const auto& [k, v] : ef.replacements) {
-            slotFacts[slot].try_emplace(k, v);
+      // Avoid duplicate work if the same successor appears twice in `successors`.
+      bool duplicateSucc = false;
+      for (std::size_t prev = 0; prev < succIdx; ++prev) {
+        if (predBlk.successors[prev] == joinBid) {
+          duplicateSucc = true;
+          break;
+        }
+      }
+      if (duplicateSucc) {
+        continue;
+      }
+
+      const std::size_t edgeMark = undo.size();
+      bool edgePushed = false;
+      if (hasCondEdge) {
+        const bool isTrueEdge = predBlk.successors[0] == joinBid;
+        scratchReps.clear();
+        analysis::collectImpliedPredicateFacts(function, condExpr, isTrueEdge, scratchReps);
+        if (!scratchReps.empty()) {
+          edgePushed = pushFactMap(scratchReps);
+        }
+      }
+      if (activeCount > 0) {
+        const il::Block& joinBlk = function.block(joinBid);
+        const auto& preds = joinBlk.predecessors;
+        for (const il::OpId opId : joinBlk.ops) {
+          const il::Op& op = function.op(opId);
+          if (op.code != il::OpCode::Phi) {
+            break;
+          }
+          const auto operands = function.operands(op);
+          if (operands.size() != preds.size()) {
+            continue;
+          }
+          bool opChanged = false;
+          for (std::size_t slot = 0; slot < preds.size(); ++slot) {
+            if (preds[slot] != bid) {
+              continue;
+            }
+            const il::ExprId orig = operands[slot];
+            const il::ExprId next = applyActive(orig);
+            if (next != orig) {
+              if (!opChanged) {
+                rewritten.assign(operands.begin(), operands.end());
+                opChanged = true;
+              }
+              rewritten[slot] = next;
+            }
+          }
+          if (opChanged) {
+            function.setOperands(opId, rewritten);
+            changed = true;
           }
         }
       }
-      const il::Block& predBlk = function.block(pred);
-      if (!predBlk.ops.empty() && predBlk.successors.size() == 2 &&
-          predBlk.successors[0] != predBlk.successors[1]) {
-        const il::Op& term = function.op(predBlk.ops.back());
-        if (term.code == il::OpCode::CondBranch && !function.operands(term).empty()) {
-          const bool isTrueEdge = predBlk.successors[0] == joinBid;
-          if (isTrueEdge || predBlk.successors[1] == joinBid) {
-            analysis::collectImpliedPredicateFacts(function, function.operands(term)[0], isTrueEdge,
-                                                   slotFacts[slot]);
-          }
-        }
-      }
-      anySlotFact |= !slotFacts[slot].empty();
+      popTo(edgeMark, edgePushed);
     }
-    if (!anySlotFact) {
-      continue;
-    }
-    std::vector<std::unordered_map<uint32_t, il::ExprId>> slotMemo(preds.size());
-    for (const il::OpId opId : joinBlk.ops) {
-      const il::Op& op = function.op(opId);
-      if (op.code != il::OpCode::Phi) {
-        break;
-      }
-      const auto operands = function.operands(op);
-      if (operands.size() != preds.size()) {
-        continue;
-      }
-      std::vector<il::ExprId> rewritten(operands.begin(), operands.end());
-      bool opChanged = false;
-      for (std::size_t slot = 0; slot < preds.size(); ++slot) {
-        if (!slotFacts[slot].empty()) {
-          const il::ExprId next = applySubstMap(slotFacts[slot], rewritten[slot], slotMemo[slot]);
-          opChanged |= next != rewritten[slot];
-          rewritten[slot] = next;
-        }
-      }
-      if (opChanged) {
-        function.setOperands(opId, rewritten);
-        changed = true;
-      }
+  };
+
+  // Iterative pre-order DFS over the dominator tree (safe against arbitrarily
+  // deep CFG chains without call-stack recursion).
+  struct DfsFrame {
+    il::BlockId bid;
+    std::size_t childIdx;
+    std::size_t undoMark;
+    bool didPush;
+  };
+  std::vector<DfsFrame> stack;
+  stack.reserve(dom.rpo().size());
+
+  const auto enterBlock = [&](il::BlockId bid) {
+    const std::size_t mark = undo.size();
+    const bool pushed =
+        bid.index() < edgesAt.size() && !edgesAt[bid.index()].empty()
+            ? pushFactList(edgesAt[bid.index()])
+            : false;
+    visitBlock(bid);
+    stack.push_back(DfsFrame{bid, 0, mark, pushed});
+  };
+
+  enterBlock(entryBlock);
+  while (!stack.empty()) {
+    DfsFrame& top = stack.back();
+    const auto kids = dom.children(top.bid);
+    if (top.childIdx < kids.size()) {
+      const il::BlockId child = kids[top.childIdx++];
+      enterBlock(child);
+    } else {
+      const std::size_t mark = top.undoMark;
+      const bool didPush = top.didPush;
+      stack.pop_back();
+      popTo(mark, didPush);
     }
   }
 
-  // 2. Full dominated-subtree substitution for unique-predecessor branch arms.
-  for (const il::BlockId bid : function.blockHandles()) {
-    if (!dom.reachable(bid)) {
-      continue;
-    }
-    std::unordered_map<uint32_t, il::ExprId> active;
-    for (const EdgeFacts& ef : edges) {
-      if (dom.dominates(ef.guardedRoot, bid)) {
-        for (const auto& [k, v] : ef.replacements) {
-          active.try_emplace(k, v);
-        }
-      }
-    }
-    if (active.empty()) {
-      continue;
-    }
-
-    std::unordered_map<uint32_t, il::ExprId> memo;
-    for (const il::OpId opId : function.block(bid).ops) {
-      const auto operands = function.operands(function.op(opId));
-      if (operands.empty()) {
-        continue;
-      }
-      std::vector<il::ExprId> rewritten(operands.begin(), operands.end());
-      bool opChanged = false;
-      for (il::ExprId& operand : rewritten) {
-        const il::ExprId next = applySubstMap(active, operand, memo);
-        opChanged |= next != operand;
-        operand = next;
-      }
-      if (opChanged) {
-        function.setOperands(opId, rewritten);
-        changed = true;
-      }
-    }
-  }
   return changed;
 }
-
 
 }  // namespace xdec::passes

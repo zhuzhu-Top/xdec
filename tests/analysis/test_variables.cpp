@@ -103,6 +103,27 @@ TEST_CASE("locals are one variable per slot, widest access wins", "[analysis][va
   CHECK(wide->name == "var_18");
   CHECK(wide->type.width == 64);
   CHECK(incoming->name == "starg_20");
+  CHECK(incoming->isStackParam);
+  CHECK_FALSE(narrow->isStackParam);
+}
+
+TEST_CASE("AArch64 stack slot at entry_sp + 0 is recovered as incoming stack parameter starg_0",
+          "[analysis][vars]") {
+  Fixture f;
+  // On AAPCS64 (link-register ABI), the 9th argument sits directly at entry_sp + 0.
+  f.function.appendLoad(f.entry, 0x1000, Type::integer(64), f.slot(0));
+  f.function.appendLoad(f.entry, 0x1004, Type::integer(64), f.slot(8));
+
+  const StackFrame frame = StackFrame::compute(f.function);
+  const VariableTable table = VariableTable::recover(f.function, frame);
+  const Variable* arg9 = table.localAt(0);
+  const Variable* arg10 = table.localAt(8);
+  REQUIRE(arg9 != nullptr);
+  REQUIRE(arg10 != nullptr);
+  CHECK(arg9->name == "starg_0");
+  CHECK(arg9->isStackParam);
+  CHECK(arg10->name == "starg_8");
+  CHECK(arg10->isStackParam);
 }
 
 TEST_CASE("an argument used as an address base becomes a pointer",

@@ -566,6 +566,40 @@ int commandFunctions(std::string_view path, std::span<const std::string_view> op
         byVa[impVa] = FnRow{impVa, sz, info.displayName, info.typeEncoding};
       }
     }
+    // Merge explicit `LC_FUNCTION_STARTS` entries (sorted, exact function starts
+    // even in stripped Mach-O binaries).
+    const auto& fnStarts = machoMeta->functionStarts();
+    for (std::size_t idx = 0; idx < fnStarts.size(); ++idx) {
+      const uint64_t va = fnStarts[idx];
+      if (byVa.contains(va)) {
+        continue;
+      }
+      const std::string name = std::format("sub_{:x}", va);
+      if (!containsCI(name, filter)) {
+        continue;
+      }
+      uint64_t sz = 0;
+      if (idx + 1 < fnStarts.size() && fnStarts[idx + 1] > va) {
+        sz = fnStarts[idx + 1] - va;
+      }
+      const std::string tag =
+          (image.hasEntryPoint() && va == image.entryPoint()) ? "[entry]" : "[funcstart]";
+      byVa[va] = FnRow{va, sz, name, tag};
+    }
+    const bool hasTextSymbol = std::any_of(byVa.begin(), byVa.end(), [&](const auto& kv) {
+      return machoMeta->sections().text.contains(kv.first);
+    });
+    if (!hasTextSymbol) {
+      for (const uint64_t rootVa : machoMeta->discoverEntryRoots(image)) {
+        const std::string name = std::format("sub_{:x}", rootVa);
+        if (!containsCI(name, filter)) {
+          continue;
+        }
+        const std::string tag =
+            (image.hasEntryPoint() && rootVa == image.entryPoint()) ? "[entry]" : "[root]";
+        byVa[rootVa] = FnRow{rootVa, 0, name, tag};
+      }
+    }
   }
 
   std::vector<FnRow> rows;

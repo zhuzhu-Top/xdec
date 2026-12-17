@@ -120,6 +120,12 @@ struct OpCodeInfo {
 using PassId = uint16_t;
 inline constexpr PassId kPassLifter = 0;
 
+/// Bit in `Op::payload` on `OpCode::IndirectBranch` indicating that SSA
+/// construction proved the stack pointer is still shifted below `entry(sp)`
+/// (an active stack frame has not been torn down), so the branch cannot be an
+/// inter-function tail call.
+inline constexpr uint32_t kIndirectBranchFrameLive = 1u;
+
 struct Op {
   OpCode code = OpCode::Nop;
   /// Result type for value-defining ops, and the accessed width for Load and

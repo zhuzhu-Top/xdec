@@ -11,6 +11,7 @@
 #include "memory/region_analysis.h"
 #include "xdec/analysis/dominators.h"
 #include "xdec/devirt/memory.h"
+#include "xdec/il/expr_roots.h"
 #include "xdec/il/function.h"
 
 namespace xdec::passes {
@@ -178,6 +179,177 @@ bool eliminateDeadRegionStores(il::Function& function,
   return !removed.empty();
 }
 
+/// Eliminates self-defining dead private stack slots (e.g. VM-internal loop
+/// bookkeeping `v = load(slot); store(slot, v + k)` that forms a use-def cycle
+/// in memory and never reaches any observable output, call, branch guard, or
+/// external store). Uses a conservative backward mark-sweep over SSA values
+/// and eligible non-escaped `PrivateStack` slots.
+bool eliminateSelfDefiningSlots(il::Function& function,
+                                const devirt::MemoryRegionMap& regions,
+                                const analysis::Dominators& dominators) {
+  const RegionAnalysis analysis = analyzePrivateRegions(function, regions, dominators);
+  const auto regionList = regions.regions();
+  const auto rpo = dominators.rpo();
+  if (rpo.empty() || analysis.slots.empty()) {
+    return false;
+  }
+
+  bool hasOpaqueBarrier = false;
+  bool hasCallBarrier = false;
+  for (const il::BlockId bid : rpo) {
+    for (const il::OpId oid : function.block(bid).ops) {
+      const il::OpCode code = function.op(oid).code;
+      if (code == il::OpCode::Intrinsic || code == il::OpCode::Unimplemented) {
+        hasOpaqueBarrier = true;
+      } else if (code == il::OpCode::Call) {
+        hasCallBarrier = true;
+      }
+    }
+  }
+  if (hasOpaqueBarrier) {
+    return false;
+  }
+
+  // Index eligible non-escaped, non-conflicting PrivateStack slots.
+  std::map<SlotKey, std::size_t> slotIndex;
+  std::vector<const SlotInfo*> slotInfos;
+  for (const auto& [slot, info] : analysis.slots) {
+    if (analysis.escapedRegion[slot.regionIndex] || info.conflict || info.stores.empty()) {
+      continue;
+    }
+    const auto& region = regionList[slot.regionIndex];
+    if (region.kind != devirt::RegionKind::PrivateStack) {
+      continue;
+    }
+    if (region.callClobbered && hasCallBarrier) {
+      continue;
+    }
+    slotIndex.emplace(slot, slotInfos.size());
+    slotInfos.push_back(&info);
+  }
+  if (slotInfos.empty()) {
+    return false;
+  }
+
+  // Map Load/Store OpIds belonging to eligible slots.
+  std::unordered_map<uint32_t, std::size_t> loadOpToSlot;
+  std::unordered_map<uint32_t, std::size_t> storeOpToSlot;
+  for (std::size_t si = 0; si < slotInfos.size(); ++si) {
+    for (const auto& [bid, oid] : slotInfos[si]->loads) {
+      loadOpToSlot.emplace(oid.index(), si);
+    }
+    for (const auto& [bid, oid] : slotInfos[si]->stores) {
+      storeOpToSlot.emplace(oid.index(), si);
+    }
+  }
+
+  std::vector<uint8_t> liveVal(function.valueCount(), 0);
+  std::vector<uint8_t> liveSlot(slotInfos.size(), 0);
+  std::vector<uint8_t> visitedExpr(function.exprCount(), 0);
+  std::vector<il::ValueId> valWork;
+  std::vector<std::size_t> slotWork;
+  std::vector<il::ExprId> exprStack;
+
+  const auto markExpr = [&](il::ExprId root) {
+    if (!root.valid()) {
+      return;
+    }
+    exprStack.clear();
+    exprStack.push_back(root);
+    while (!exprStack.empty()) {
+      const il::ExprId cur = exprStack.back();
+      exprStack.pop_back();
+      if (!cur.valid()) {
+        continue;
+      }
+      const uint32_t idx = cur.index();
+      if (idx >= visitedExpr.size() || visitedExpr[idx] != 0) {
+        continue;
+      }
+      visitedExpr[idx] = 1;
+      const il::Expr& e = function.expr(cur);
+      if (e.op == il::ExprOp::Value) {
+        const uint32_t vIdx = static_cast<uint32_t>(e.immediate);
+        if (vIdx < liveVal.size() && liveVal[vIdx] == 0) {
+          liveVal[vIdx] = 1;
+          valWork.push_back(il::ValueId{vIdx});
+        }
+        continue;
+      }
+      for (unsigned i = 0; i < e.operandCount; ++i) {
+        exprStack.push_back(e.operands[i]);
+      }
+    }
+  };
+
+  // Seed observable roots: all terminators, calls, register writes, and any
+  // store NOT targeting an eligible PrivateStack slot.
+  for (const il::BlockId bid : rpo) {
+    for (const il::OpId oid : function.block(bid).ops) {
+      const il::Op& op = function.op(oid);
+      if (op.code == il::OpCode::Store && storeOpToSlot.contains(oid.index())) {
+        continue;
+      }
+      if (!il::hasSideEffects(op.code) && !op.isTerminator()) {
+        continue;
+      }
+      for (const il::ExprId operand : function.operands(op)) {
+        markExpr(operand);
+      }
+    }
+  }
+
+  while (!valWork.empty() || !slotWork.empty()) {
+    while (!valWork.empty()) {
+      const il::ValueId vid = valWork.back();
+      valWork.pop_back();
+      const il::ValueInfo& vinfo = function.value(vid);
+      if (!vinfo.definition.valid() || !function.hasOp(vinfo.definition)) {
+        continue;
+      }
+      const il::Op& def = function.op(vinfo.definition);
+      for (const il::ExprId operand : function.operands(def)) {
+        markExpr(operand);
+      }
+      if (def.code == il::OpCode::Load) {
+        if (const auto sit = loadOpToSlot.find(vinfo.definition.index());
+            sit != loadOpToSlot.end() && liveSlot[sit->second] == 0) {
+          liveSlot[sit->second] = 1;
+          slotWork.push_back(sit->second);
+        }
+      }
+    }
+    while (!slotWork.empty()) {
+      const std::size_t si = slotWork.back();
+      slotWork.pop_back();
+      for (const auto& [bid, oid] : slotInfos[si]->stores) {
+        if (!function.hasOp(oid)) {
+          continue;
+        }
+        for (const il::ExprId operand : function.operands(function.op(oid))) {
+          markExpr(operand);
+        }
+      }
+    }
+  }
+
+  // Sweep all stores of unreachable private stack slots; any now-unused loads
+  // and dead Phis feeding them are swept cleanly by `ssa-dce` without risking
+  // dangling SSA value references inside dead Phis.
+  std::unordered_set<uint32_t> removed;
+  for (std::size_t si = 0; si < slotInfos.size(); ++si) {
+    if (liveSlot[si] != 0) {
+      continue;
+    }
+    for (const auto& [bid, oid] : slotInfos[si]->stores) {
+      if (removed.insert(oid.index()).second && function.hasOp(oid)) {
+        function.removeOp(bid, oid);
+      }
+    }
+  }
+  return !removed.empty();
+}
+
 class RegionDse final : public pass::FunctionPass {
  public:
   RegionDse()
@@ -200,7 +372,8 @@ class RegionDse final : public pass::FunctionPass {
     const analysis::Dominators dominators = analysis::Dominators::compute(function);
     const bool forwarded = forwardPrivateRegionAccesses(function, *regions, dominators);
     const bool killed = eliminateDeadRegionStores(function, *regions, dominators);
-    return forwarded || killed;
+    const bool selfDefKilled = eliminateSelfDefiningSlots(function, *regions, dominators);
+    return forwarded || killed || selfDefKilled;
   }
 };
 

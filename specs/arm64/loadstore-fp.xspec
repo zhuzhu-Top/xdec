@@ -968,3 +968,85 @@ insn ld4_4s {
     }
   }
 }
+
+// Contiguous multi-register LD1 / ST1 (1..4 vectors, optional post-index).
+// opcode: 0111 = 1 reg, 1010 = 2 regs, 0110 = 3 regs, 0010 = 4 regs.
+insn ld1_multiple {
+  encoding "0" Q:1 "001100" post:1 "10" Rm:5 opc:4 size:2 Rn:5 Rt:5
+  require (post == 1 || Rm == 0) &&
+          (opc == 7 || opc == 10 || opc == 6 || opc == 2) &&
+          (Q == 1 || size != 3);
+  asm "ld1 \{{Rt:vreg(64 << Q)}, ...\}, \[{Rn:regsp(1)}\]"
+  semantics {
+    let address = read_gpr_sp(Rn, 1);
+    let stride = 8 << Q;
+    let regs = opc == 7 ? 1 : (opc == 10 ? 2 : (opc == 6 ? 3 : 4));
+    if Q == 1 {
+      vec[Rt] = load(address, 128);
+      if regs >= 2 {
+        vec[(Rt + 1) & 31] = load(address + imm(16, 64), 128);
+      }
+      if regs >= 3 {
+        vec[(Rt + 2) & 31] = load(address + imm(32, 64), 128);
+      }
+      if regs >= 4 {
+        vec[(Rt + 3) & 31] = load(address + imm(48, 64), 128);
+      }
+    } else {
+      vec[Rt].d = load(address, 64);
+      if regs >= 2 {
+        vec[(Rt + 1) & 31].d = load(address + imm(8, 64), 64);
+      }
+      if regs >= 3 {
+        vec[(Rt + 2) & 31].d = load(address + imm(16, 64), 64);
+      }
+      if regs >= 4 {
+        vec[(Rt + 3) & 31].d = load(address + imm(24, 64), 64);
+      }
+    }
+    if post == 1 {
+      write_gpr_sp(Rn, 1,
+                   address + (Rm == 31 ? imm(regs * stride, 64) : read_gpr(Rm, 1)));
+    }
+  }
+}
+
+insn st1_multiple {
+  encoding "0" Q:1 "001100" post:1 "00" Rm:5 opc:4 size:2 Rn:5 Rt:5
+  require (post == 1 || Rm == 0) &&
+          (opc == 7 || opc == 10 || opc == 6 || opc == 2) &&
+          (Q == 1 || size != 3);
+  asm "st1 \{{Rt:vreg(64 << Q)}, ...\}, \[{Rn:regsp(1)}\]"
+  semantics {
+    let address = read_gpr_sp(Rn, 1);
+    let stride = 8 << Q;
+    let regs = opc == 7 ? 1 : (opc == 10 ? 2 : (opc == 6 ? 3 : 4));
+    if Q == 1 {
+      store(address, vec[Rt]);
+      if regs >= 2 {
+        store(address + imm(16, 64), vec[(Rt + 1) & 31]);
+      }
+      if regs >= 3 {
+        store(address + imm(32, 64), vec[(Rt + 2) & 31]);
+      }
+      if regs >= 4 {
+        store(address + imm(48, 64), vec[(Rt + 3) & 31]);
+      }
+    } else {
+      store(address, vec[Rt].d);
+      if regs >= 2 {
+        store(address + imm(8, 64), vec[(Rt + 1) & 31].d);
+      }
+      if regs >= 3 {
+        store(address + imm(16, 64), vec[(Rt + 2) & 31].d);
+      }
+      if regs >= 4 {
+        store(address + imm(24, 64), vec[(Rt + 3) & 31].d);
+      }
+    }
+    if post == 1 {
+      write_gpr_sp(Rn, 1,
+                   address + (Rm == 31 ? imm(regs * stride, 64) : read_gpr(Rm, 1)));
+    }
+  }
+}

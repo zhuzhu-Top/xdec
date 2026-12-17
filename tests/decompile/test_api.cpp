@@ -48,7 +48,7 @@ TEST_CASE("xdec::decompileToC is xdec::decompile::decompileToC, callable through
   // alias are the same type (the earlier static_asserts already establish
   // that for the struct names), not that a second local can also hold it.
   static_assert(std::is_same_v<decltype(*result), xdec::DecompileResult&>);
-  CHECK(result->cSource.find("0x5") != std::string::npos);
+  CHECK(result->cSource.find("return 0x5;") != std::string::npos);
 }
 
 TEST_CASE("decompileToC's report reaches a caller through the xdec::DecompileReport alias",

@@ -93,6 +93,8 @@ class ResolveIndirect final : public pass::FunctionPass {
         pathExploreOptions != nullptr ? *pathExploreOptions : kDefaultPathExplore);
 
     bool changed = false;
+    bool anyDiscovery = false;
+    std::vector<std::pair<il::BlockId, il::OpId>> deferredFallback;
     for (const il::BlockId blockId : function.blockHandles()) {
       const il::Block& block = function.block(blockId);
       if (block.ops.empty()) {
@@ -118,13 +120,15 @@ class ResolveIndirect final : public pass::FunctionPass {
             std::vector<uint64_t> fresh;
             const auto tbl = analysis::matchJumpTable(function, ops[0], singleValue(eval));
             if (tbl.has_value() && tbl->index.valid()) {
-              // Only widen 1-target jump tables (higher-arity tables may have
-              // been intentionally tightened by SCCP in `fold-resolved-branch`).
-              if (existing.size() == 1) {
-                const analysis::ValueSet idxVs = eval.eval(tbl->index);
-                if (idxVs.isTop() || idxVs.values().size() > existing.size()) {
-                  fresh = tableCandidates(context, *image, eval, dominators, blockId, ops[0]);
-                }
+              // Widen whenever newly discovered predecessors enlarge the index's
+              // value set beyond the currently attached targets (or turn it Top,
+              // e.g. when a newly lifted case reads/updates state through memory
+              // or atomics). If SCCP tightened the table in `fold-resolved-branch`,
+              // `idxVs` is finite and `idxVs.values().size() <= existing.size()`,
+              // so tightening is never undone.
+              const analysis::ValueSet idxVs = eval.eval(tbl->index);
+              if (idxVs.isTop() || idxVs.values().size() > existing.size()) {
+                fresh = tableCandidates(context, *image, eval, dominators, blockId, ops[0]);
               }
             } else {
               // Direct computed targets (e.g. a shared subroutine return slot
@@ -133,7 +137,7 @@ class ResolveIndirect final : public pass::FunctionPass {
               const analysis::ValueSet targetVs = eval.eval(ops[0]);
               if (!targetVs.isTop() && targetVs.values().size() > existing.size()) {
                 fresh = valueSetCandidates(context, *image, eval, ops[0]);
-              } else if (targetVs.isTop()) {
+              } else if (targetVs.isTop() && dominators.reachable(blockId)) {
                 fresh = pathEvalCandidates(pathExplorer, terminator.va);
               }
             }
@@ -155,6 +159,7 @@ class ResolveIndirect final : public pass::FunctionPass {
               if (added) {
                 std::vector<uint64_t> allTargets(mergedVas.begin(), mergedVas.end());
                 if (!missing.empty()) {
+                  anyDiscovery = true;
                   context.reportDiscovery(
                       pass::Discovery{terminator.va, std::move(allTargets), std::move(missing)});
                 } else {
@@ -168,7 +173,8 @@ class ResolveIndirect final : public pass::FunctionPass {
                 }
               }
             }
-          } else if (!analysis::matchJumpTable(function, ops[0], singleValue(eval)).has_value() &&
+          } else if (dominators.reachable(blockId) &&
+                     !analysis::matchJumpTable(function, ops[0], singleValue(eval)).has_value() &&
                      eval.eval(ops[0]).isTop()) {
             const auto skipNone = [](uint64_t) { return false; };
             (void)keyedBaseCandidates(context, *image, eval, dominators, blockId, ops[0], skipNone);
@@ -179,13 +185,37 @@ class ResolveIndirect final : public pass::FunctionPass {
       obs::checkpoint("resolve-indirect");
       XDEC_SPAN(branchSpan, "resolve", "branch", "va", obs::hex(terminator.va));
       resolveAttempts().add();
-      const bool resolved =
-          resolveOne(context, *image, eval, dominators, pathExplorer, blockId, terminatorId);
+      bool discoveredThis = false;
+      const bool resolved = resolveOne(context, *image, eval, dominators, pathExplorer, blockId,
+                                       terminatorId, /*allowExpensiveFallback=*/false,
+                                       discoveredThis);
       branchSpan.set("resolved", resolved);
       if (resolved) {
         resolveResolved().add();
       }
       changed |= resolved;
+      anyDiscovery |= discoveredThis;
+      if (!resolved && !discoveredThis && dominators.reachable(blockId)) {
+        deferredFallback.emplace_back(blockId, terminatorId);
+      }
+    }
+    // Phase 2: invoke expensive path-sensitive / keyed-base fallbacks ONLY when
+    // fast local/value-set resolution made no progress (or during final sealing),
+    // avoiding multi-second PathExplorer walks on early settle rounds where fast
+    // sources already resolve hundreds of branches.
+    if (!deferredFallback.empty() &&
+        ((!changed && !anyDiscovery) || context.sealUnresolvedBranches())) {
+      for (const auto& [blockId, terminatorId] : deferredFallback) {
+        bool discoveredThis = false;
+        const bool resolved = resolveOne(context, *image, eval, dominators, pathExplorer, blockId,
+                                         terminatorId, /*allowExpensiveFallback=*/true,
+                                         discoveredThis);
+        if (resolved) {
+          resolveResolved().add();
+        }
+        changed |= resolved;
+        anyDiscovery |= discoveredThis;
+      }
     }
     if (changed) {
       // Snapshot each block's predecessors before `rebuildEdges()` so that if
@@ -359,7 +389,8 @@ class ResolveIndirect final : public pass::FunctionPass {
   static bool resolveOne(pass::Context& context, const ByteReader& image,
                          analysis::ImageEval& eval, const analysis::Dominators& dominators,
                          analysis::PathExplorer& pathExplorer, il::BlockId blockId,
-                         il::OpId terminatorId) {
+                         il::OpId terminatorId, bool allowExpensiveFallback,
+                         bool& reportedDiscovery) {
     il::Function& function = context.function();
     const auto operands = function.operands(function.op(terminatorId));
     if (operands.empty()) {
@@ -451,11 +482,11 @@ class ResolveIndirect final : public pass::FunctionPass {
         }
       }
     }
-    if (candidates.empty()) {
+    if (allowExpensiveFallback && candidates.empty() && dominators.reachable(blockId)) {
       candidates = pathEvalCandidates(pathExplorer, branchVa);
       std::erase_if(candidates, skipsOwnTableRead);
     }
-    if (candidates.empty()) {
+    if (allowExpensiveFallback && candidates.empty() && dominators.reachable(blockId)) {
       XDEC_SPAN(span, "resolve", "keyed-base");
       candidates = keyedBaseCandidates(context, image, eval, dominators, blockId, operands[0],
                                        skipsOwnTableRead);
@@ -496,6 +527,7 @@ class ResolveIndirect final : public pass::FunctionPass {
                      "first {:#x}",
                      branchVa, candidates.size(), fromTable, missing.size(),
                      missing.front());
+      reportedDiscovery = true;
       context.reportDiscovery(pass::Discovery{.branch = branchVa,
                                               .targets = std::move(candidates),
                                               .missing = std::move(missing)});

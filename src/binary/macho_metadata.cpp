@@ -796,6 +796,11 @@ std::vector<uint64_t> MachOMetadata::discoverEntryRoots(const BinaryImage& image
     }
   };
 
+  // 0. Explicit `LC_FUNCTION_STARTS` table from `__LINKEDIT` when present.
+  for (const uint64_t va : functionStarts_) {
+    addRoot(va);
+  }
+
   // 1. Scan `__const` sections for standard Darwin `mig_subsystem` tables
   //    (server ptr, start, end, maxsize, reserved=0, followed by `(end-start)`
   //    40-byte `routine_descriptor` structs on arm64).
@@ -870,8 +875,22 @@ std::vector<uint64_t> MachOMetadata::discoverEntryRoots(const BinaryImage& image
     }
   }
 
-  // 3. `LC_MAIN` entry point.
+  // 3. `LC_MAIN` / `LC_UNIXTHREAD` entry point.
   addRoot(image.entryPoint());
+
+  // 4. ARMv8.5-A `BTI c` (`0xd503245f`) call-only landing pads in `__text`.
+  //    Architecturally emitted solely at function entry points (switch jump
+  //    tables use `BTI j`), so this yields exact entry roots even in fully
+  //    stripped, statically linked Mach-O binaries (e.g. SEP firmware).
+  if (image.arch() == Arch::AArch64 && sections_.text.size >= 4) {
+    constexpr uint32_t kArm64BtiC = 0xd503245fu;
+    const uint64_t textEnd = sections_.text.va + sections_.text.size;
+    for (uint64_t va = sections_.text.va; va + 4 <= textEnd; va += 4) {
+      if (const auto word = readU32(image, va); word && *word == kArm64BtiC) {
+        addRoot(va);
+      }
+    }
+  }
   return roots;
 }
 

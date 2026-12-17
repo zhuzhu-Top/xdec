@@ -59,4 +59,25 @@ struct CallNameSources {
                                                         il::ExprId target,
                                                         const CallNameSources& sources);
 
+/// Exact clobber summary for a call proved to preserve caller-saved registers
+/// (either via a documented compiler-rt contract like `__chkstk_darwin`, or by
+/// verifying that a stripped AArch64 leaf routine is a pure read-only stack
+/// probe that writes only a bounded subset of scratch registers).
+struct RegisterPreservingCall {
+  bool matched = false;
+  /// Bit `r` (0..30) is set when GPR `x<r>` may be written by the call
+  /// (including `x30` written by `BL`/`BLR`).
+  uint32_t clobberedGprMask = 0;
+  bool clobbersNzcv = true;
+
+  [[nodiscard]] bool clobbersRegister(std::string_view name) const noexcept;
+};
+
+/// Inspects a call's target and returns a `RegisterPreservingCall` when it is
+/// either a known register-preserving helper by symbol/import name OR a
+/// stripped AArch64 pure read-only stack-probe leaf routine (e.g. stripped
+/// `___chkstk_darwin`), recording the exact set of registers it may clobber.
+[[nodiscard]] RegisterPreservingCall analyzeRegisterPreservingCall(
+    const il::Function& function, il::ExprId target, const CallNameSources& sources);
+
 }  // namespace xdec::analysis

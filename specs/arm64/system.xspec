@@ -344,6 +344,16 @@ insn mrs_tpidr_el0 {
   }
 }
 
+// Read-only user thread ID register, used as the TLS base on Darwin / iOS / SEP.
+insn mrs_tpidrro_el0 {
+  encoding "1101010100111" "011" "1101" "0000" "011" Rt:5
+  priority 1
+  asm "mrs {Rt:reg(1)}, tpidrro_el0"
+  semantics {
+    write_gpr(Rt, 1, intrinsic_value("aarch64.tls.base.ro", 64));
+  }
+}
+
 insn mrs {
   encoding "110101010011" o0:1 op1:3 CRn:4 CRm:4 op2:3 Rt:5
   asm "mrs {Rt:reg(1)}, s3_{op1:dec}_c{CRn:dec}_c{CRm:dec}_{op2:dec}"
@@ -391,11 +401,22 @@ insn svc {
   encoding "11010100000" imm16:16 "00001"
   asm "svc #{imm16:hex}"
   semantics {
-    write_gpr(0, 1,
-              intrinsic_value("aarch64.svc", 64, imm(imm16, 16),
-                              read_gpr(8, 1),
-                              read_gpr(0, 1), read_gpr(1, 1), read_gpr(2, 1),
-                              read_gpr(3, 1), read_gpr(4, 1), read_gpr(5, 1)));
+    if imm16 == 0 {
+      write_gpr(0, 1,
+                intrinsic_value("aarch64.svc", 64, imm(imm16, 16),
+                                read_gpr(8, 1),
+                                read_gpr(0, 1), read_gpr(1, 1), read_gpr(2, 1),
+                                read_gpr(3, 1), read_gpr(4, 1), read_gpr(5, 1)));
+    } else {
+      // Non-zero `svc #imm16` (e.g. SEPOS/L4 traps `svc #0x11`, `svc #0x4`)
+      // encodes the trap/syscall selector directly in `imm16` rather than in
+      // Linux's `x8`; do not fabricate a bogus read of `x8`.
+      write_gpr(0, 1,
+                intrinsic_value("aarch64.svc", 64, imm(imm16, 16),
+                                imm(imm16, 64),
+                                read_gpr(0, 1), read_gpr(1, 1), read_gpr(2, 1),
+                                read_gpr(3, 1), read_gpr(4, 1), read_gpr(5, 1)));
+    }
   }
 }
 

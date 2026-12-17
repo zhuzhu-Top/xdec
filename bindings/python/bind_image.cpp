@@ -2,6 +2,7 @@
 
 #include <pybind11/stl.h>
 
+#include <array>
 #include <cstdlib>
 #include <cstring>
 #include <filesystem>
@@ -14,6 +15,7 @@
 
 #include "xdec/analysis/abi.h"
 #include "xdec/analysis/callsite_facts.h"
+#include "xdec/analysis/image_write_free.h"
 #include "xdec/api.h"
 #include "xdec/binary/image.h"
 #include "xdec/binary/macho_metadata.h"
@@ -89,16 +91,58 @@ std::optional<uint64_t> PyImage::findSymbol(const std::string& name) const {
   return std::nullopt;
 }
 
-std::shared_ptr<PyLayeredMemory> PyImage::makeLayeredMemory() const {
+std::shared_ptr<const xdec::analysis::WriteFreeDataIndex> PyImage::ensureWriteFreeData() const {
+  if (!writeFreeData_) {
+    if (!engine_) {
+      engine_ = loadDefaultEngine();
+    }
+    writeFreeData_ = std::make_shared<xdec::analysis::WriteFreeDataIndex>(
+        xdec::analysis::analyzeImageWriteFreeData(*engine_, *image_));
+  }
+  return writeFreeData_;
+}
+
+std::shared_ptr<const xdec::analysis::LazyTableIndex> PyImage::ensureLazyTables() const {
+  if (!lazyTables_) {
+    auto wf = ensureWriteFreeData();
+    lazyTables_ = std::make_shared<xdec::analysis::LazyTableIndex>(
+        xdec::analysis::analyzeImageLazyTables(*engine_, *image_, wf.get()));
+  }
+  return lazyTables_;
+}
+
+bool PyImage::isWriteFreeData(uint64_t va, uint64_t size) const {
+  return ensureWriteFreeData()->isWriteFree(va, size);
+}
+
+std::unordered_map<uint64_t, std::string> PyImage::symbolicImportMap() const {
+  return xdec::analysis::buildSymbolicImportBindings(*image_).syntheticToName;
+}
+
+std::shared_ptr<PyLayeredMemory> PyImage::makeLayeredMemory(bool foldWriteFreeData,
+                                                            bool bindSymbolicImports) const {
   auto mem = std::make_shared<PyLayeredMemory>();
   auto img = image_;
+  auto wf = foldWriteFreeData ? ensureWriteFreeData() : nullptr;
   xdec::ByteReader reader = [img](uint64_t va, std::span<std::byte> out) {
     return img->read(va, out);
   };
   xdec::MemoryFacts facts;
-  facts.immutable = [img](uint64_t va, uint64_t sz) { return img->isImmutable(va, sz); };
+  facts.immutable = [img, wf](uint64_t va, uint64_t sz) {
+    return img->isImmutable(va, sz) || (wf != nullptr && wf->isWriteFree(va, sz));
+  };
   facts.executable = [img](uint64_t va) { return img->isExecutable(va); };
   mem->nativeMut().setBase(std::move(reader), std::move(facts));
+  if (bindSymbolicImports) {
+    const auto bindings = xdec::analysis::buildSymbolicImportBindings(*img);
+    for (const auto& [slotVa, targetVa] : bindings.gotPatches) {
+      std::vector<uint8_t> raw(8);
+      for (unsigned i = 0; i < 8; ++i) {
+        raw[i] = static_cast<uint8_t>((targetVa >> (i * 8)) & 0xffu);
+      }
+      mem->nativeMut().addOverlay(slotVa, std::move(raw), /*immutable=*/true);
+    }
+  }
   return mem;
 }
 
@@ -130,7 +174,8 @@ std::shared_ptr<PyFunctionBox> PyImage::lift(uint64_t entryVa,
 PyDecompileResult PyImage::decompile(
     uint64_t entryVa, bool structuredExprs, bool allowUnresolved, unsigned maxRounds,
     uint64_t maxSpan, bool captureAst,
-    const std::shared_ptr<xdec::analysis::CallSiteFacts>& callsiteFacts) {
+    const std::shared_ptr<xdec::analysis::CallSiteFacts>& callsiteFacts,
+    const std::shared_ptr<PyLayeredMemory>& memory, bool foldWriteFreeData) {
   if (!engine_) {
     engine_ = loadDefaultEngine();
   }
@@ -140,13 +185,42 @@ PyDecompileResult PyImage::decompile(
   const xdec::binary::BinaryImage& img = *image_;
   const auto* machoMeta =
       dynamic_cast<const xdec::binary::MachOMetadata*>(img.formatMetadata());
+  auto wf = foldWriteFreeData ? ensureWriteFreeData() : nullptr;
+  auto lt = foldWriteFreeData ? ensureLazyTables() : nullptr;
 
-  xdec::ByteReader reader = [&img](uint64_t va, std::span<std::byte> out) {
-    return img.read(va, out);
-  };
+  xdec::ByteReader reader;
   xdec::MemoryFacts facts;
-  facts.immutable = [&img](uint64_t va, uint64_t sz) { return img.isImmutable(va, sz); };
-  facts.executable = [&img](uint64_t va) { return img.isExecutable(va); };
+  if (memory) {
+    const auto* lm = &memory->native();
+    reader = [lm, lt](uint64_t va, std::span<std::byte> out) {
+      if (lt != nullptr && lt->read(va, out)) {
+        return xdec::ok();
+      }
+      return lm->read(va, out);
+    };
+    facts.immutable = [lm, &img, wf, lt](uint64_t va, uint64_t sz) {
+      return lm->isImmutable(va, sz) || img.isImmutable(va, sz) ||
+             (wf != nullptr && wf->isWriteFree(va, sz)) ||
+             (lt != nullptr && lt->isImmutable(va, sz));
+    };
+  } else {
+    reader = [&img, lt](uint64_t va, std::span<std::byte> out) {
+      if (lt != nullptr && lt->read(va, out)) {
+        return xdec::ok();
+      }
+      return img.read(va, out);
+    };
+    facts.immutable = [&img, wf, lt](uint64_t va, uint64_t sz) {
+      return img.isImmutable(va, sz) || (wf != nullptr && wf->isWriteFree(va, sz)) ||
+             (lt != nullptr && lt->isImmutable(va, sz));
+    };
+  }
+  facts.executable = [&img, lt](uint64_t va) {
+    return img.isExecutable(va) || (lt != nullptr && lt->importNameAt(va).has_value());
+  };
+  if (lt != nullptr && !lt->empty()) {
+    facts.pureConstantReturn = [lt](uint64_t calleeVa) { return lt->pureConstantReturn(calleeVa); };
+  }
   facts.loader = [&img](uint64_t va) {
     xdec::LoaderValue out;
     if (const auto* reloc = img.relocationAt(va)) {
@@ -173,8 +247,15 @@ PyDecompileResult PyImage::decompile(
   if (callsiteFacts && !callsiteFacts->empty()) {
     opts.driver.callSiteFacts = callsiteFacts.get();
   }
-  opts.driver.names = [&img, machoMeta](uint64_t va) {
+  opts.driver.names = [&img, machoMeta, lt](uint64_t va) {
     xdec::pass::SymbolName out;
+    if (lt != nullptr) {
+      if (const auto imp = lt->importNameAt(va)) {
+        out.name = std::string{*imp};
+        out.isFunction = true;
+        return out;
+      }
+    }
     if (const auto* sym = img.symbolAt(va)) {
       out.name = sym->name;
       out.isFunction = sym->kind == xdec::binary::SymbolKind::Function;
@@ -189,11 +270,18 @@ PyDecompileResult PyImage::decompile(
     }
     return out;
   };
-  opts.emit.structuredExprs = structuredExprs;
+  (void)structuredExprs;
   opts.captureAst = captureAst;
   opts.emit.imageReader = reader;
-  opts.emit.symbols = [&img, machoMeta](uint64_t va) {
+  opts.emit.symbols = [&img, machoMeta, lt](uint64_t va) {
     xdec::emit::SymbolRef out;
+    if (lt != nullptr) {
+      if (const auto imp = lt->importNameAt(va)) {
+        out.name = std::string{*imp};
+        out.isFunction = true;
+        return out;
+      }
+    }
     const xdec::binary::Symbol* sym = img.symbolContaining(va);
     if (sym != nullptr && sym->va == va) {
       out.name = sym->name;
@@ -372,10 +460,18 @@ void bindImage(py::module_& m) {
       .def("decompile", &PyImage::decompile, py::arg("entry"),
            py::arg("structured_exprs") = true, py::arg("allow_unresolved") = true,
            py::arg("max_rounds") = 8, py::arg("max_span") = 0, py::arg("capture_ast") = true,
-           py::arg("callsite_facts") = std::shared_ptr<xdec::analysis::CallSiteFacts>{})
+           py::arg("callsite_facts") = std::shared_ptr<xdec::analysis::CallSiteFacts>{},
+           py::arg("memory") = std::shared_ptr<PyLayeredMemory>{},
+           py::arg("fold_write_free_data") = true)
       .def("analyze_program", &PyImage::analyzeProgram, py::arg("roots"),
            py::arg("max_functions") = 128, py::arg("max_depth") = 6,
            py::arg("per_function_rounds") = 4)
+      .def("make_layered_memory", &PyImage::makeLayeredMemory,
+           py::arg("fold_write_free_data") = false,
+           py::arg("bind_symbolic_imports") = false)
+      .def("symbolic_import_map", &PyImage::symbolicImportMap)
+      .def("is_write_free_data", &PyImage::isWriteFreeData, py::arg("va"),
+           py::arg("size") = 8)
       .def("discover_roots", &PyImage::discoverRoots);
 
   m.def(
@@ -416,7 +512,7 @@ void bindImage(py::module_& m) {
             return s;
           };
         }
-        opts.emit.structuredExprs = structuredExprs;
+        (void)structuredExprs;
         opts.captureAst = captureAst;
         opts.sealUnresolvedBranches = allowUnresolved;
 

@@ -30,6 +30,7 @@ enum class Arch : uint8_t {
   Mips64,
   PowerPc64,
   LoongArch64,
+  Dalvik,
   Custom32,
   Custom64,
 };

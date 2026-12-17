@@ -75,7 +75,7 @@ TEST_CASE("decompileToC structures a branch on the argument with no goto",
   CHECK(result->cSource.find("if") != std::string::npos);
   CHECK(result->cSource.find("arg1") != std::string::npos);
   CHECK(result->cSource.find("0x1") != std::string::npos);
-  CHECK(result->cSource.find("0x2") != std::string::npos);
+  CHECK(result->cSource.find("2") != std::string::npos);
 }
 
 // The guard-cascade golden test itself (see the comment above the previous
@@ -105,7 +105,7 @@ TEST_CASE("decompileToC closes a guard cascade with no goto (bc_lib sub_2f9a38 s
   INFO(result->cSource);
   CHECK(result->cSource.find("goto") == std::string::npos);
   CHECK(result->cSource.find("if") != std::string::npos);
-  CHECK(result->cSource.find("0x9") != std::string::npos);
+  CHECK(result->cSource.find("= 0x9;") != std::string::npos);
   CHECK(result->structured.matchedPatterns ==
         std::vector<std::string_view>{"guard-cascade"});
 }

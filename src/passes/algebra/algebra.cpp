@@ -1,15 +1,21 @@
-// simplifyAlgebra: bottom-up memoized driver and local single-node identities.
-//
-// Specialized algebraic domains live in dedicated, focused modules:
+// simplifyAlgebra: bottom-up memoized driver coordinating closed algebraic
+// normalizers and focused structural domains:
+//   - affine_norm.{h,cpp}:         closed Z / 2^W Z affine ring normalizer
+//                                  (Add/Sub/Neg/Not/Mul(const) in one pass)
+//   - bool_norm.{h,cpp}:           width-independent 1..128-bit Boolean lattice
+//                                  truth-table normalizer (De Morgan, absorption,
+//                                  XOR decompositions, bit-clear, NEON SIMD)
+//   - demanded_bits.{h,cpp}:       top-down DemandedBits pruning for And/Trunc
 //   - algebra_bool_select.{h,cpp}: closed BoolVal(p, vT, vF) algebra & Select
 //   - algebra_bitwise.{h,cpp}:     KnownBits masks, bit-split sub, shifts/rotates,
-//                                  mask-distributive ops, narrowing Trunc pushdown
+//                                  narrowing Trunc pushdown
 //   - algebra_compare.{h,cpp}:     ZExt(i1) compares, wrap-nonzero OR, NZCV flags
 //   - algebra_idioms.{h,cpp}:      multi-node structural idioms (sext, carry-compare)
 //   - mba_solver.{h,cpp}:          Layer 1 SiMBA (Möbius) + Layer 2 degree-2 MBA
 //   - algebra_rules.h:             plugin-registered oracle-verified rules
 #include "algebra.h"
 
+#include <bit>
 #include <utility>
 #include <vector>
 
@@ -20,11 +26,15 @@
 #include "xdec/passes/algebra_rules.h"
 #include "xdec/support/bits.h"
 
+#include "affine_norm.h"
 #include "algebra_bitwise.h"
 #include "algebra_bool_select.h"
 #include "algebra_compare.h"
 #include "algebra_idioms.h"
+#include "bool_norm.h"
+#include "demanded_bits.h"
 #include "mba_solver.h"
+#include "pattern_match.h"
 
 namespace xdec::passes {
 
@@ -32,32 +42,10 @@ XDEC_DEFINE_LOG_CATEGORY(algebraLog, "algebra")
 
 namespace {
 
-struct Pred {
-  il::Function& function;
-
-  [[nodiscard]] bool isConst(il::ExprId id, uint64_t value) const {
-    uint64_t actual = 0;
-    return function.asConstant(id, actual) && actual == value;
-  }
-  [[nodiscard]] bool isZero(il::ExprId id) const { return isConst(id, 0); }
-  [[nodiscard]] bool isAllOnes(il::ExprId id) const {
-    const il::Type type = function.expr(id).type;
-    if (!type.isScalarInteger()) {
-      return false;
-    }
-    const uint64_t allOnes =
-        type.bits() >= 64 ? ~uint64_t{0} : zeroExtend(~uint64_t{0}, type.bits());
-    return isConst(id, allOnes);
-  }
-  [[nodiscard]] bool constant(il::ExprId id, uint64_t& out) const {
-    return function.asConstant(id, out);
-  }
-};
-
 class Algebra {
  public:
   explicit Algebra(il::Function& function)
-      : function_(function), pred_{function}, memo_(function.exprCount()) {}
+      : function_(function), memo_(function.exprCount()) {}
 
   struct Stats {
     std::size_t entries = 0;
@@ -124,20 +112,81 @@ class Algebra {
       }
     }
 
+    // 1. Closed algebraic normalizers (subsumes ad-hoc arithmetic & boolean rules).
     switch (expr.op) {
-      case il::ExprOp::Add: id = rewriteAdd(expr); break;
-      case il::ExprOp::Sub: id = rewriteSub(expr); break;
-      case il::ExprOp::Mul: id = rewriteMul(expr); break;
-      case il::ExprOp::And: id = rewriteAnd(expr); break;
-      case il::ExprOp::Or: id = rewriteOr(expr); break;
-      case il::ExprOp::Xor: id = rewriteXor(expr); break;
-      case il::ExprOp::Not: id = rewriteNot(expr); break;
-      case il::ExprOp::Neg: id = rewriteNeg(expr); break;
+      case il::ExprOp::Add:
+      case il::ExprOp::Sub:
+      case il::ExprOp::Mul:
+      case il::ExprOp::Neg: {
+        const il::ExprId normed = simplifyAffineRing(function_, id);
+        if (normed != id) {
+          return normed;
+        }
+        break;
+      }
+      case il::ExprOp::Or:
+      case il::ExprOp::Xor: {
+        if (const il::ExprId msbMba = matchMbaMsbSplitAdd(function_, expr); msbMba.valid()) {
+          return msbMba;
+        }
+        const il::ExprId normed = simplifyPureBoolean(function_, id);
+        if (normed != id) {
+          return normed;
+        }
+        break;
+      }
+      case il::ExprOp::And: {
+        const il::ExprId normed = simplifyPureBoolean(function_, id);
+        if (normed != id) {
+          return normed;
+        }
+        break;
+      }
+      case il::ExprOp::Not: {
+        // Pure boolean normalization first (De Morgan, `~~x`), then affine ring
+        // (`~(-x)`, `~(~x + C)`) and predicate negation for i1 booleans.
+        const il::ExprId boolNorm = simplifyPureBoolean(function_, id);
+        if (boolNorm != id) {
+          return boolNorm;
+        }
+        const il::ExprId affineNorm = simplifyAffineRing(function_, id);
+        if (affineNorm != id) {
+          return affineNorm;
+        }
+        if (expr.type.isBoolean()) {
+          if (const il::ExprId neg = analysis::negatePredicate(function_, expr.operands[0]);
+              neg.valid() && neg != id) {
+            return neg;
+          }
+        }
+        break;
+      }
+      default:
+        break;
+    }
+
+    // 2. Domain-specific non-linear / bit-level / comparison / cast idioms.
+    switch (expr.op) {
+      case il::ExprOp::Add:
+        if (const il::ExprId msbMba = matchMbaMsbSplitAdd(function_, expr); msbMba.valid()) {
+          id = msbMba;
+        }
+        break;
+      case il::ExprOp::Sub:
+        if (const il::ExprId inc = matchObfuscatedIncrement(function_, expr); inc.valid()) {
+          id = inc;
+        } else if (const il::ExprId split = simplifyBitSplitSub(function_, expr); split.valid()) {
+          id = split;
+        }
+        break;
+      case il::ExprOp::And: id = rewriteAndIdioms(expr, id); break;
+      case il::ExprOp::Or: id = rewriteOrIdioms(expr, id); break;
+      case il::ExprOp::Xor: id = rewriteXorIdioms(expr, id); break;
       case il::ExprOp::Shl:
       case il::ExprOp::ShrU:
       case il::ExprOp::ShrS:
       case il::ExprOp::RotR:
-      case il::ExprOp::RotL: id = rewriteShift(expr); break;
+      case il::ExprOp::RotL: id = rewriteShift(expr, id); break;
       case il::ExprOp::CmpEq:
       case il::ExprOp::CmpNe:
       case il::ExprOp::CmpLtU:
@@ -155,19 +204,18 @@ class Algebra {
       case il::ExprOp::Trunc:
       case il::ExprOp::Extract:
       case il::ExprOp::Bitcast: id = rewriteCast(expr, id, depth); break;
+      case il::ExprOp::Concat: id = rewriteConcat(expr, id); break;
       default: break;
     }
 
-    // Closed BoolVal(p, vT, vF) algebra (handles compound single-predicate
-    // arithmetic/bitwise/shift/reassociated forms in one unified pass).
+    // 3. Closed BoolVal(p, vT, vF) algebra, general Linear/Poly2 MBA solver,
+    //    and oracle-verified plugin rules.
     if (const il::ExprId bv = simplifyBoolValAlgebra(function_, id); bv.valid()) {
       id = bv;
     }
     id = simplifyMba(function_, id);
     return AlgebraRuleRegistry::global().applyAll(function_, id);
   }
-
-  [[nodiscard]] il::ExprId unchanged(const il::Expr& expr) const { return function_.intern(expr); }
 
   void normaliseCommutative(il::Expr& expr) const {
     const bool leftConst = function_.expr(expr.operands[0]).op == il::ExprOp::Const;
@@ -177,170 +225,23 @@ class Algebra {
     }
   }
 
-  // -- local single-node arithmetic -------------------------------------------
-
-  [[nodiscard]] il::ExprId rewriteAdd(il::Expr expr) {
+  [[nodiscard]] il::ExprId rewriteAndIdioms(il::Expr expr, il::ExprId id) {
     normaliseCommutative(expr);
     const il::ExprId x = expr.operands[0];
     const il::ExprId y = expr.operands[1];
-    uint64_t k = 0;
-
-    if (const il::ExprId mba = matchMbaAdd(function_, expr); mba.valid()) {
-      return mba;
-    }
-    if (const il::ExprId msbMba = matchMbaMsbSplitAdd(function_, expr); msbMba.valid()) {
-      return msbMba;
-    }
-    if (pred_.isConst(y, 1) && function_.expr(x).op == il::ExprOp::Not) {
-      return function_.unary(il::ExprOp::Neg, function_.expr(x).operands[0]);
-    }
-    if (pred_.isZero(y)) {
-      return x;
-    }
-    for (const int arm : {0, 1}) {
-      const il::Expr e = function_.expr(expr.operands[arm]);
-      if (e.op == il::ExprOp::Neg) {
-        return function_.binary(il::ExprOp::Sub, expr.operands[arm ^ 1], e.operands[0]);
-      }
-      if (e.op == il::ExprOp::Sub && e.operands[1] == expr.operands[arm ^ 1]) {
-        return e.operands[0];
-      }
-    }
-    if (pred_.constant(y, k) && function_.expr(x).operandCount == 2) {
-      const il::Expr inner = function_.expr(x);
-      uint64_t k1 = 0;
-      if ((inner.op == il::ExprOp::Add || inner.op == il::ExprOp::Sub) &&
-          pred_.constant(inner.operands[1], k1)) {
-        const uint64_t sum = inner.op == il::ExprOp::Add ? k1 + k : k - k1;
-        return function_.binary(il::ExprOp::Add, inner.operands[0],
-                                function_.constant(expr.type, zeroExtend(sum, expr.type.bits())));
-      }
-      if (inner.op == il::ExprOp::Sub && pred_.constant(inner.operands[0], k1)) {
-        return function_.binary(
-            il::ExprOp::Sub, function_.constant(expr.type, zeroExtend(k1 + k, expr.type.bits())),
-            inner.operands[1]);
-      }
-    }
-    return unchanged(expr);
-  }
-
-  [[nodiscard]] il::ExprId rewriteSub(il::Expr expr) {
-    const il::ExprId x = expr.operands[0];
-    const il::ExprId y = expr.operands[1];
-    uint64_t k = 0;
-
-    if (const il::ExprId mba = matchMbaSub(function_, expr); mba.valid()) {
-      return mba;
-    }
-    if (const il::ExprId inc = matchObfuscatedIncrement(function_, expr); inc.valid()) {
-      return inc;
-    }
-    if (pred_.isZero(y)) {
-      return x;
-    }
-    if (x == y) {
-      return function_.constant(expr.type, 0);
-    }
-    if (function_.expr(x).op == il::ExprOp::Add) {
-      const il::Expr add = function_.expr(x);
-      if (add.operands[1] == y) {
-        return add.operands[0];
-      }
-      if (add.operands[0] == y) {
-        return add.operands[1];
-      }
-    }
-    if (function_.expr(y).op == il::ExprOp::Sub && function_.expr(y).operands[0] == x) {
-      return function_.expr(y).operands[1];
-    }
-    if (function_.expr(y).op == il::ExprOp::Neg) {
-      return function_.binary(il::ExprOp::Add, x, function_.expr(y).operands[0]);
-    }
-    if (pred_.isZero(x)) {
-      return function_.unary(il::ExprOp::Neg, y);
-    }
-    if (pred_.constant(y, k) && function_.expr(x).operandCount == 2) {
-      const il::Expr inner = function_.expr(x);
-      uint64_t k1 = 0;
-      if (inner.op == il::ExprOp::Sub && pred_.constant(inner.operands[1], k1)) {
-        return function_.binary(il::ExprOp::Sub, inner.operands[0],
-                                function_.constant(expr.type, zeroExtend(k1 + k, expr.type.bits())));
-      }
-      if (inner.op == il::ExprOp::Add && pred_.constant(inner.operands[1], k1)) {
-        return function_.binary(il::ExprOp::Add, inner.operands[0],
-                                function_.constant(expr.type, zeroExtend(k1 - k, expr.type.bits())));
-      }
-      if (inner.op == il::ExprOp::Sub && pred_.constant(inner.operands[0], k1)) {
-        return function_.binary(
-            il::ExprOp::Sub, function_.constant(expr.type, zeroExtend(k1 - k, expr.type.bits())),
-            inner.operands[1]);
-      }
-    }
-    if (pred_.constant(x, k) && function_.expr(y).operandCount == 2) {
-      const il::Expr inner = function_.expr(y);
-      uint64_t k2 = 0;
-      if (inner.op == il::ExprOp::Sub && pred_.constant(inner.operands[1], k2)) {
-        return function_.binary(
-            il::ExprOp::Sub, function_.constant(expr.type, zeroExtend(k + k2, expr.type.bits())),
-            inner.operands[0]);
-      }
-      if (inner.op == il::ExprOp::Add && pred_.constant(inner.operands[1], k2)) {
-        return function_.binary(
-            il::ExprOp::Sub, function_.constant(expr.type, zeroExtend(k - k2, expr.type.bits())),
-            inner.operands[0]);
-      }
-    }
-    if (const il::ExprId split = simplifyBitSplitSub(function_, expr); split.valid()) {
-      return split;
-    }
-    return unchanged(expr);
-  }
-
-  [[nodiscard]] il::ExprId rewriteMul(il::Expr expr) {
-    normaliseCommutative(expr);
-    const il::ExprId x = expr.operands[0];
-    const il::ExprId y = expr.operands[1];
-    if (pred_.isZero(y)) {
-      return function_.constant(expr.type, 0);
-    }
-    if (pred_.isConst(y, 1)) {
-      return x;
-    }
     uint64_t k2 = 0;
-    if (pred_.constant(y, k2) && function_.expr(x).op == il::ExprOp::Mul) {
-      const il::Expr inner = function_.expr(x);
+    if (function_.asConstant(y, k2) && expr.type.isScalarInteger() && expr.type.bits() <= 64) {
+      il::ExprId innerLhs;
       uint64_t k1 = 0;
-      if (pred_.constant(inner.operands[1], k1)) {
-        return function_.binary(il::ExprOp::Mul, inner.operands[0],
-                                function_.constant(expr.type, zeroExtend(k1 * k2, expr.type.bits())));
-      }
-    }
-    return unchanged(expr);
-  }
-
-  // -- local bitwise, unary, shift, cast --------------------------------------
-
-  [[nodiscard]] il::ExprId rewriteAnd(il::Expr expr) {
-    normaliseCommutative(expr);
-    const il::ExprId x = expr.operands[0];
-    const il::ExprId y = expr.operands[1];
-    if (pred_.isZero(y)) {
-      return function_.constant(expr.type, 0);
-    }
-    if (pred_.isAllOnes(y) || x == y) {
-      return x;
-    }
-    uint64_t k2 = 0;
-    if (pred_.constant(y, k2) && function_.expr(x).op == il::ExprOp::And) {
-      const il::Expr inner = function_.expr(x);
-      uint64_t k1 = 0;
-      if (pred_.constant(inner.operands[1], k1)) {
-        return function_.binary(il::ExprOp::And, inner.operands[0],
+      if (pat::match(function_, x, pat::m_And(pat::m_Any(innerLhs), pat::m_Const(k1)))) {
+        return function_.binary(il::ExprOp::And, innerLhs,
                                 function_.constant(expr.type, k1 & k2));
       }
-    }
-    if (pred_.constant(y, k2) && k2 == 1 && matchEvenProduct(function_, x)) {
-      return function_.constant(expr.type, 0);
+      // Top-down DemandedBits pruning under constant mask `k2`.
+      const il::ExprId demLhs = simplifyDemandedBits(function_, x, k2);
+      if (demLhs != x) {
+        return function_.binary(il::ExprOp::And, demLhs, y);
+      }
     }
     if (const il::ExprId r = matchMaskedRotate(function_, expr); r.valid()) {
       return r;
@@ -354,21 +255,18 @@ class Algebra {
     if (const il::ExprId carry = matchCarryCompare(function_, expr); carry.valid()) {
       return carry;
     }
-    // Demanded-bits constant folding for masked expressions:
-    //   (a * b) & M  only depends on bits [0..bit_width(M)-1] of `a` and `b`.
-    // Use `KnownBits` on `a` and `b` restricted to `lowMask(bit_width(M))`:
-    // when the remaining unknown bits across both operands total <= 6,
-    // exhaustively test all submasks and fold to `Const(c)` if invariant.
-    if (pred_.constant(y, k2) && k2 != 0 && expr.type.isScalarInteger() &&
+    // Demanded-bits small-domain folding for masked non-linear expressions
+    // such as `(a * b) & M`.
+    if (function_.asConstant(y, k2) && k2 != 0 && expr.type.isScalarInteger() &&
         expr.type.bits() <= 64) {
       const unsigned w = expr.type.bits();
       const unsigned topBits = static_cast<unsigned>(std::bit_width(k2));
-      if (topBits < w && function_.expr(x).op == il::ExprOp::Mul &&
-          function_.expr(x).operandCount == 2) {
+      il::ExprId mulA;
+      il::ExprId mulB;
+      if (topBits < w && pat::match(function_, x, pat::m_Mul(pat::m_Any(mulA), pat::m_Any(mulB)))) {
         const uint64_t demMask = lowMask(topBits);
-        const il::Expr mulE = function_.expr(x);
-        const analysis::KnownBits kbA = analysis::computeKnownBits(function_, mulE.operands[0], 12);
-        const analysis::KnownBits kbB = analysis::computeKnownBits(function_, mulE.operands[1], 12);
+        const analysis::KnownBits kbA = analysis::computeKnownBits(function_, mulA, 12);
+        const analysis::KnownBits kbB = analysis::computeKnownBits(function_, mulB, 12);
         const uint64_t oneA = kbA.one & demMask;
         const uint64_t oneB = kbB.one & demMask;
         const uint64_t unkA = (~(kbA.one | kbA.zero)) & demMask;
@@ -397,33 +295,22 @@ class Algebra {
           }
         }
       }
-      const il::ExprId curId = unchanged(expr);
-      if (const auto vals = analysis::enumerateSmallDomainValues(function_, curId, 8, 64, 2);
+      if (const auto vals = analysis::enumerateSmallDomainValues(function_, id, 8, 64, 2);
           vals.has_value() && vals->size() == 1) {
         return function_.constant(expr.type, (*vals)[0]);
       }
     }
-    return unchanged(expr);
+    return function_.intern(expr);
   }
 
-  [[nodiscard]] il::ExprId rewriteOr(il::Expr expr) {
+  [[nodiscard]] il::ExprId rewriteOrIdioms(il::Expr expr, il::ExprId /*id*/) {
     normaliseCommutative(expr);
-    const il::ExprId x = expr.operands[0];
-    const il::ExprId y = expr.operands[1];
-    if (pred_.isZero(y) || x == y) {
-      return x;
-    }
-    if (pred_.isAllOnes(y)) {
-      return y;
-    }
     uint64_t k2 = 0;
-    if (pred_.constant(y, k2) && function_.expr(x).op == il::ExprOp::Or) {
-      const il::Expr inner = function_.expr(x);
-      uint64_t k1 = 0;
-      if (pred_.constant(inner.operands[1], k1)) {
-        return function_.binary(il::ExprOp::Or, inner.operands[0],
-                                function_.constant(expr.type, k1 | k2));
-      }
+    il::ExprId innerLhs;
+    uint64_t k1 = 0;
+    if (function_.asConstant(expr.operands[1], k2) &&
+        pat::match(function_, expr.operands[0], pat::m_Or(pat::m_Any(innerLhs), pat::m_Const(k1)))) {
+      return function_.binary(il::ExprOp::Or, innerLhs, function_.constant(expr.type, k1 | k2));
     }
     if (const il::ExprId wrap = simplifyWrapNonZeroOr(function_, expr); wrap.valid()) {
       return wrap;
@@ -434,84 +321,74 @@ class Algebra {
     if (const il::ExprId sext = matchSignExtend(function_, expr); sext.valid()) {
       return sext;
     }
-    if (const il::ExprId mba = matchMbaOr(function_, expr); mba.valid()) {
-      return mba;
+    if (const il::ExprId msbMba = matchMbaMsbSplitAdd(function_, expr); msbMba.valid()) {
+      return msbMba;
     }
     if (const il::ExprId carry = matchCarryCompareOr(function_, expr); carry.valid()) {
       return carry;
     }
-    return unchanged(expr);
+    return function_.intern(expr);
   }
 
-  [[nodiscard]] il::ExprId rewriteXor(il::Expr expr) {
+  [[nodiscard]] il::ExprId rewriteXorIdioms(il::Expr expr, il::ExprId /*id*/) {
     normaliseCommutative(expr);
-    const il::ExprId x = expr.operands[0];
-    const il::ExprId y = expr.operands[1];
-    if (pred_.isZero(y)) {
-      return x;
-    }
-    if (x == y) {
-      return function_.constant(expr.type, 0);
-    }
-    if (pred_.isAllOnes(y)) {
-      return function_.unary(il::ExprOp::Not, x);
-    }
     uint64_t k2 = 0;
-    if (pred_.constant(y, k2) && function_.expr(x).op == il::ExprOp::Xor) {
-      const il::Expr inner = function_.expr(x);
-      uint64_t k1 = 0;
-      if (pred_.constant(inner.operands[1], k1)) {
-        return function_.binary(il::ExprOp::Xor, inner.operands[0],
-                                function_.constant(expr.type, k1 ^ k2));
-      }
+    il::ExprId innerLhs;
+    uint64_t k1 = 0;
+    if (function_.asConstant(expr.operands[1], k2) &&
+        pat::match(function_, expr.operands[0],
+                   pat::m_Xor(pat::m_Any(innerLhs), pat::m_Const(k1)))) {
+      return function_.binary(il::ExprOp::Xor, innerLhs, function_.constant(expr.type, k1 ^ k2));
     }
     if (const il::ExprId bw = simplifyBitwiseXor(function_, expr); bw.valid()) {
       return simplify(bw);
     }
-    if (const il::ExprId mba = matchMbaXor(function_, expr); mba.valid()) {
-      return mba;
+    if (const il::ExprId msbMba = matchMbaMsbSplitAdd(function_, expr); msbMba.valid()) {
+      return msbMba;
     }
-    return unchanged(expr);
+    return function_.intern(expr);
   }
 
-  [[nodiscard]] il::ExprId rewriteNot(il::Expr expr) {
-    const il::Expr& inner = function_.expr(expr.operands[0]);
-    if (inner.op == il::ExprOp::Not) {
-      return inner.operands[0];
-    }
-    if (inner.op == il::ExprOp::Neg) {
-      return function_.binary(il::ExprOp::Sub, inner.operands[0],
-                              function_.constant(expr.type, 1));
-    }
-    if (expr.type.isBoolean()) {
-      if (const il::ExprId neg = analysis::negatePredicate(function_, expr.operands[0]);
-          neg.valid() && neg != unchanged(expr)) {
-        return neg;
-      }
-    }
-    return unchanged(expr);
-  }
-
-  [[nodiscard]] il::ExprId rewriteNeg(il::Expr expr) {
-    const il::Expr& inner = function_.expr(expr.operands[0]);
-    if (inner.op == il::ExprOp::Neg) {
-      return inner.operands[0];
-    }
-    if (inner.op == il::ExprOp::Not) {
-      return function_.binary(il::ExprOp::Add, inner.operands[0],
-                              function_.constant(expr.type, 1));
-    }
-    return unchanged(expr);
-  }
-
-  [[nodiscard]] il::ExprId rewriteShift(il::Expr expr) {
-    if (pred_.isZero(expr.operands[1])) {
+  [[nodiscard]] il::ExprId rewriteShift(il::Expr expr, il::ExprId id) {
+    uint64_t amt = 0;
+    if (function_.asConstant(expr.operands[1], amt) && amt == 0) {
       return expr.operands[0];
     }
     if (const il::ExprId sr = simplifyShiftAndRotate(function_, expr); sr.valid()) {
       return sr;
     }
-    return unchanged(expr);
+    return id;
+  }
+
+  [[nodiscard]] il::ExprId rewriteConcat(il::Expr expr, il::ExprId id) {
+    if (!expr.type.isScalarInteger() || expr.operandCount != 2) {
+      return id;
+    }
+    const il::Expr& hi = function_.expr(expr.operands[0]);
+    const il::Expr& lo = function_.expr(expr.operands[1]);
+    if (!hi.type.isScalarInteger() || !lo.type.isScalarInteger() ||
+        hi.type.bits() + lo.type.bits() != expr.type.bits()) {
+      return id;
+    }
+    const unsigned loBits = lo.type.bits();
+    il::ExprId x;
+    if (!pat::match(function_, expr.operands[1], pat::m_Trunc(pat::m_Any(x))) ||
+        function_.expr(x).type != expr.type) {
+      return id;
+    }
+    uint64_t sh = 0;
+    if ((pat::match(function_, expr.operands[0],
+                    pat::m_Trunc(pat::m_ShrU(pat::m_Specific(x), pat::m_Const(sh)))) ||
+         pat::match(function_, expr.operands[0],
+                    pat::m_Trunc(pat::m_ShrS(pat::m_Specific(x), pat::m_Const(sh))))) &&
+        sh == loBits) {
+      return x;
+    }
+    if (hi.op == il::ExprOp::Extract && hi.operandCount == 1 && hi.operands[0] == x &&
+        hi.immediate == loBits) {
+      return x;
+    }
+    return id;
   }
 
   [[nodiscard]] il::ExprId rewriteCast(il::Expr expr, il::ExprId id, unsigned depth) {
@@ -522,8 +399,8 @@ class Algebra {
         if (sourceType == expr.type) {
           return source;
         }
-        if (function_.expr(source).op == il::ExprOp::ZExt) {
-          const il::ExprId inner = function_.expr(source).operands[0];
+        il::ExprId inner;
+        if (pat::match(function_, source, pat::m_ZExt(pat::m_Any(inner)))) {
           const il::Type innerType = function_.expr(inner).type;
           if (innerType.isScalarInteger() && innerType.bits() <= sourceType.bits() &&
               sourceType.bits() <= expr.type.bits()) {
@@ -536,8 +413,8 @@ class Algebra {
         if (sourceType == expr.type) {
           return source;
         }
-        if (function_.expr(source).op == il::ExprOp::SExt) {
-          const il::ExprId inner = function_.expr(source).operands[0];
+        il::ExprId inner;
+        if (pat::match(function_, source, pat::m_SExt(pat::m_Any(inner)))) {
           const il::Type innerType = function_.expr(inner).type;
           if (innerType.isScalarInteger() && innerType.bits() <= sourceType.bits() &&
               sourceType.bits() <= expr.type.bits()) {
@@ -546,11 +423,21 @@ class Algebra {
         }
         break;
       }
-      case il::ExprOp::Trunc:
+      case il::ExprOp::Trunc: {
         if (const il::ExprId t = simplifyNarrowingTrunc(function_, expr); t.valid()) {
           return simplify(t, depth + 1);
         }
+        // Top-down DemandedBits pruning across the truncated width.
+        if (expr.type.isScalarInteger() && expr.type.bits() > 0 && expr.type.bits() <= 64 &&
+            sourceType.isScalarInteger() && sourceType.bits() <= 64) {
+          const uint64_t dem = expr.type.bits() >= 64 ? ~uint64_t{0} : lowMask(expr.type.bits());
+          const il::ExprId pruned = simplifyDemandedBits(function_, source, dem);
+          if (pruned != source) {
+            return simplify(function_.cast(il::ExprOp::Trunc, expr.type, pruned), depth + 1);
+          }
+        }
         break;
+      }
       case il::ExprOp::Extract:
         if (expr.immediate == 0 && expr.type == sourceType) {
           return source;
@@ -564,11 +451,10 @@ class Algebra {
         if (sourceType == expr.type) {
           return source;
         }
-        const il::Expr& srcExpr = function_.expr(source);
-        if (srcExpr.op == il::ExprOp::Bitcast && srcExpr.operandCount == 1 &&
-            function_.expr(srcExpr.operands[0]).type == expr.type &&
-            sourceType.bits() == expr.type.bits()) {
-          return srcExpr.operands[0];
+        il::ExprId inner;
+        if (pat::match(function_, source, pat::m_Bitcast(pat::m_Any(inner))) &&
+            function_.expr(inner).type == expr.type && sourceType.bits() == expr.type.bits()) {
+          return inner;
         }
         break;
       }
@@ -582,7 +468,6 @@ class Algebra {
   static constexpr unsigned kMaxRounds = 16;
 
   il::Function& function_;
-  Pred pred_;
   std::vector<il::ExprId> memo_;
   Stats stats_;
 };
@@ -596,18 +481,24 @@ il::ExprId simplifyAlgebra(il::Function& function, il::ExprId id) {
 bool simplifyAlgebra(il::Function& function) {
   Algebra algebra(function);
   bool changed = false;
+  std::vector<il::ExprId> rewritten;
   for (const il::BlockId blockId : function.blockHandles()) {
     for (const il::OpId opId : function.block(blockId).ops) {
       const auto operands = function.operands(function.op(opId));
       if (operands.empty()) {
         continue;
       }
-      std::vector<il::ExprId> rewritten(operands.begin(), operands.end());
       bool touched = false;
-      for (il::ExprId& operand : rewritten) {
-        const il::ExprId next = algebra.simplify(operand);
-        touched |= next != operand;
-        operand = next;
+      for (std::size_t i = 0; i < operands.size(); ++i) {
+        const il::ExprId orig = operands[i];
+        const il::ExprId next = algebra.simplify(orig);
+        if (next != orig) {
+          if (!touched) {
+            rewritten.assign(operands.begin(), operands.end());
+            touched = true;
+          }
+          rewritten[i] = next;
+        }
       }
       if (touched) {
         function.setOperands(opId, rewritten);

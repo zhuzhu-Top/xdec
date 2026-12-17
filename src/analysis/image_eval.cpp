@@ -196,15 +196,42 @@ ValueSet ImageEval::evalUnescapedStackLoad(il::ValueId loadVal, il::OpId loadOp,
     return ValueSet::top();
   }
 
-  // Flow-sensitive backward reachability from `loadBlock`: start from
-  // `loadBlock`'s predecessors without pre-inserting `loadBlock` so we also
-  // detect whether `loadBlock` lies on a loop cycle (`loadBlockInCycle`). If
-  // `loadBlock` can reach itself, stores *after* `loadOp` inside `loadBlock`
-  // can reach `loadOp` on the next loop iteration and MUST be included.
-  std::unordered_set<uint32_t> canReachLoad;
+  const int64_t slotEnd = info.delta + static_cast<int64_t>(size);
+  // Check static escape regions BEFORE running the backward CFG reachability
+  // walk (avoids O(|V|) work for escaped stack buffers / structs).
+  for (const StackEscapeRegion& reg : stackCache_.escapes->regions()) {
+    const int64_t regEnd = reg.baseDelta + static_cast<int64_t>(reg.sizeBytes);
+    if (info.delta < regEnd && reg.baseDelta < slotEnd) {
+      return ValueSet::top();
+    }
+  }
+  // Quick pre-check: if no store anywhere in the function overlaps this slot,
+  // skip the backward CFG walk completely.
+  bool anyOverlappingStore = false;
+  for (const auto& store : stackCache_.stores) {
+    if (store.delta < slotEnd &&
+        info.delta < store.delta + static_cast<int64_t>(store.size)) {
+      anyOverlappingStore = true;
+      break;
+    }
+  }
+  if (!anyOverlappingStore) {
+    return ValueSet::top();
+  }
+
+  // Flow-sensitive backward reachability from `loadBlock` using a flat byte
+  // vector (zero hash-table allocations). Start from `loadBlock`'s predecessors
+  // without pre-marking `loadBlock` so we also detect whether `loadBlock` lies
+  // on a loop cycle (`loadBlockInCycle`).
+  const std::size_t numBlocks = function_.blockCount();
+  std::vector<uint8_t> canReachLoad(numBlocks, 0);
   std::vector<il::BlockId> bwork;
+  std::vector<uint32_t> visitedBlocks;
   for (const il::BlockId pred : function_.block(loadBlock).predecessors) {
-    if (stackCache_.dominators->reachable(pred) && canReachLoad.insert(pred.index()).second) {
+    const uint32_t pidx = pred.index();
+    if (pidx < numBlocks && !canReachLoad[pidx] && stackCache_.dominators->reachable(pred)) {
+      canReachLoad[pidx] = 1;
+      visitedBlocks.push_back(pidx);
       bwork.push_back(pred);
     }
   }
@@ -212,27 +239,26 @@ ValueSet ImageEval::evalUnescapedStackLoad(il::ValueId loadVal, il::OpId loadOp,
     const il::BlockId cur = bwork.back();
     bwork.pop_back();
     for (const il::BlockId pred : function_.block(cur).predecessors) {
-      if (stackCache_.dominators->reachable(pred) && canReachLoad.insert(pred.index()).second) {
+      const uint32_t pidx = pred.index();
+      if (pidx < numBlocks && !canReachLoad[pidx] && stackCache_.dominators->reachable(pred)) {
+        canReachLoad[pidx] = 1;
+        visitedBlocks.push_back(pidx);
         bwork.push_back(pred);
       }
     }
   }
-  const bool loadBlockInCycle = canReachLoad.contains(loadBlock.index());
-  canReachLoad.insert(loadBlock.index());
+  const bool loadBlockInCycle = loadBlock.index() < numBlocks && canReachLoad[loadBlock.index()] != 0;
+  if (loadBlock.index() < numBlocks && !canReachLoad[loadBlock.index()]) {
+    canReachLoad[loadBlock.index()] = 1;
+    visitedBlocks.push_back(loadBlock.index());
+  }
 
-  const int64_t slotEnd = info.delta + static_cast<int64_t>(size);
-  for (const uint32_t bIdx : canReachLoad) {
+  for (const uint32_t bIdx : visitedBlocks) {
     if (stackCache_.dynEscapeBlocks.contains(bIdx)) {
       return ValueSet::top();
     }
     if (const auto it = stackCache_.blockMinDynDelta.find(bIdx);
         it != stackCache_.blockMinDynDelta.end() && slotEnd > it->second) {
-      return ValueSet::top();
-    }
-  }
-  for (const StackEscapeRegion& reg : stackCache_.escapes->regions()) {
-    const int64_t regEnd = reg.baseDelta + static_cast<int64_t>(reg.sizeBytes);
-    if (info.delta < regEnd && reg.baseDelta < slotEnd) {
       return ValueSet::top();
     }
   }
@@ -246,10 +272,10 @@ ValueSet ImageEval::evalUnescapedStackLoad(il::ValueId loadVal, il::OpId loadOp,
   // the slot via one of its reaching stores.
   std::vector<const StackSpillCache::StoreRec*> matching;
   for (const auto& store : stackCache_.stores) {
-    if (stackCache_.frame->mayAlias(store.addr, store.size, addr, size) == AliasResult::No) {
+    if (store.block.index() >= numBlocks || !canReachLoad[store.block.index()]) {
       continue;
     }
-    if (!canReachLoad.contains(store.block.index())) {
+    if (stackCache_.frame->mayAlias(store.addr, store.size, addr, size) == AliasResult::No) {
       continue;
     }
     if (!loadBlockInCycle && store.block == loadBlock && store.opIndex >= loadIdxIt->second) {

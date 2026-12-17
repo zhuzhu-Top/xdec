@@ -230,7 +230,7 @@ TEST_CASE("an unsigned call parameter absorbs a matching root zero extension",
   options.types = &database;
   const std::string text = f.emit(options);
   INFO(text);
-  CHECK(contains(text, "take_size((*(uint32_t*)(0x20000)));"));
+  CHECK(contains(text, "take_size(*(uint32_t*)0x20000);"));
   CHECK(!contains(text, "take_size(((uint64_t)"));
 }
 
@@ -251,5 +251,5 @@ TEST_CASE("a signed call destination keeps explicit zero-extension semantics",
   options.types = &database;
   const std::string text = f.emit(options);
   INFO(text);
-  CHECK(contains(text, "take_signed(((uint64_t)((*(uint32_t*)(0x20000)))));"));
+  CHECK(contains(text, "take_signed((uint64_t)*(uint32_t*)0x20000);"));
 }

@@ -6,6 +6,8 @@
 #include <optional>
 #include <set>
 #include <span>
+#include <unordered_map>
+#include <unordered_set>
 #include <utility>
 #include <vector>
 
@@ -18,8 +20,10 @@
 #include "xdec/analysis/image_eval.h"
 #include "xdec/analysis/index_bound.h"
 #include "xdec/analysis/jump_table.h"
+#include "xdec/binary/cache_pointer.h"
 #include "xdec/il/expr_roots.h"
 #include "xdec/il/function.h"
+#include "xdec/obs/span.h"
 #include "xdec/passes/const_fold_memory.h"
 #include "xdec/passes/resolve_call.h"
 #include "xdec/support/bits.h"
@@ -45,26 +49,67 @@ using namespace cfg_detail;
 /// dispatch.
 void removeOrphanedLoads(il::Function& function,
                          const std::vector<il::ExprId>& discardedTargets) {
+  if (discardedTargets.empty()) {
+    return;
+  }
+  XDEC_SPAN(span, "fold", "remove-orphaned-loads");
   std::set<uint32_t> candidates;
   for (const il::ExprId root : discardedTargets) {
     il::collectValueLeaves(function, root, candidates);
   }
+  if (candidates.empty()) {
+    return;
+  }
+
+  std::vector<uint8_t> visitedExpr;
+  std::vector<uint8_t> reached;
+  std::vector<il::ExprId> stack;
+  auto markValueLeaves = [&](il::ExprId root) {
+    if (!root.valid()) {
+      return;
+    }
+    stack.push_back(root);
+    while (!stack.empty()) {
+      const il::ExprId cur = stack.back();
+      stack.pop_back();
+      if (!cur.valid()) {
+        continue;
+      }
+      const uint32_t idx = cur.index();
+      if (idx >= visitedExpr.size() || visitedExpr[idx] != 0) {
+        continue;
+      }
+      visitedExpr[idx] = 1;
+      const il::Expr& expr = function.expr(cur);
+      if (expr.op == il::ExprOp::Value) {
+        const uint32_t valIdx = static_cast<uint32_t>(expr.immediate);
+        if (valIdx < reached.size()) {
+          reached[valIdx] = 1;
+        }
+        continue;
+      }
+      for (unsigned i = 0; i < expr.operandCount; ++i) {
+        stack.push_back(expr.operands[i]);
+      }
+    }
+  };
 
   bool removedAny = true;
   while (removedAny && !candidates.empty()) {
     removedAny = false;
-    std::set<uint32_t> reached;
+    visitedExpr.assign(function.exprCount(), 0);
+    reached.assign(function.valueCount(), 0);
     for (const il::BlockId blockId : function.blockHandles()) {
       for (const il::OpId opId : function.block(blockId).ops) {
         for (const il::ExprId operand : function.operands(function.op(opId))) {
-          il::collectValueLeaves(function, operand, reached);
+          markValueLeaves(operand);
         }
       }
     }
     std::set<uint32_t> nextCandidates;
     for (const uint32_t index : candidates) {
       const il::ValueId value{index};
-      if (!function.hasValue(value) || reached.contains(index)) {
+      if (!function.hasValue(value) || (index < reached.size() && reached[index] != 0)) {
         continue;
       }
       const il::OpId definition = function.value(value).definition;
@@ -95,8 +140,54 @@ void removeOrphanedLoads(il::Function& function,
   if (existingTargets.size() <= 1) {
     return std::nullopt;
   }
+  const auto resolveExisting = [&](uint64_t va) -> il::BlockId {
+    il::BlockId b = function.blockAt(va);
+    if (!b.valid()) {
+      static constexpr binary::CachePointerDecoder kCachePointer;
+      const uint64_t decoded = kCachePointer.decode(va);
+      if (decoded != va) {
+        b = function.blockAt(decoded);
+      }
+    }
+    for (unsigned hop = 0; hop < 8 && b.valid(); ++hop) {
+      if (std::find(existingTargets.begin(), existingTargets.end(), b) != existingTargets.end()) {
+        return b;
+      }
+      const il::Block& blk = function.block(b);
+      if (blk.ops.size() == 1 && function.op(blk.ops[0]).code == il::OpCode::Branch) {
+        const auto bt = function.targets(function.op(blk.ops[0]));
+        if (!bt.empty() && bt[0] != b) {
+          b = bt[0];
+          continue;
+        }
+      }
+      break;
+    }
+    return {};
+  };
+  // If constant folding, SCCP, or dominating branch conditions already proved
+  // the branch target expression evaluates to a single constant VA in the
+  // carried target set, collapse directly to that single target so dead
+  // sibling arms are pruned before emit.
+  {
+    uint64_t constVa = 0;
+    bool hasSingleVa = function.asConstant(targetExpr, constVa);
+    if (!hasSingleVa) {
+      const analysis::ValueSet directVs = eval.eval(targetExpr);
+      if (!directVs.isTop() && directVs.values().size() == 1) {
+        constVa = directVs.values()[0];
+        hasSingleVa = true;
+      }
+    }
+    if (hasSingleVa) {
+      if (const il::BlockId blk = resolveExisting(constVa); blk.valid()) {
+        return std::vector<il::BlockId>{blk};
+      }
+    }
+  }
   if (existingTargets.size() > 2) {
-    if (const auto direct = matchSelectLoadBranch(function, image, eval, targetExpr)) {
+    if (const auto direct =
+            matchSelectLoadBranch(function, image, eval, targetExpr, existingTargets)) {
       const bool hasT =
           std::find(existingTargets.begin(), existingTargets.end(), direct->trueTarget) !=
           existingTargets.end();
@@ -169,6 +260,11 @@ class FoldResolvedBranch final : public pass::FunctionPass {
     bool foldedCond = false;
     bool prunedEdges = false;
     std::vector<il::ExprId> discardedTargets;
+    // Defer Phi pruning and `rebuildEdges()` until the end of the pass so
+    // folding N branches does one O(V+E) edge rebuild and keeps one memoized
+    // `ImageEval` cache alive instead of O(N * (V+E)).
+    std::unordered_map<uint32_t, std::unordered_set<uint32_t>> droppedPredsByDst;
+
     for (const il::BlockId blockId : function.blockHandles()) {
       const il::Block& block = function.block(blockId);
       if (block.ops.empty()) {
@@ -185,14 +281,12 @@ class FoldResolvedBranch final : public pass::FunctionPass {
           const il::BlockId kept = targets[cval != 0 ? 0 : 1];
           const il::BlockId dropped = targets[cval != 0 ? 1 : 0];
           if (dropped != kept) {
-            dropPhiIncoming(function, blockId, dropped);
+            droppedPredsByDst[dropped.index()].insert(blockId.index());
             prunedEdges = true;
           }
           terminator.code = il::OpCode::Branch;
           function.setOperands(terminatorId, {});
           function.setTargets(terminatorId, std::vector<il::BlockId>{kept});
-          function.rebuildEdges();
-          eval.reset();
           changed = true;
           continue;
         }
@@ -215,13 +309,11 @@ class FoldResolvedBranch final : public pass::FunctionPass {
                 function, *image, *eval, function.operands(terminator)[0], oldTargets)) {
           for (const il::BlockId oldT : oldTargets) {
             if (std::find(tight->begin(), tight->end(), oldT) == tight->end()) {
-              dropPhiIncoming(function, blockId, oldT);
+              droppedPredsByDst[oldT.index()].insert(blockId.index());
               prunedEdges = true;
             }
           }
           function.setTargets(terminatorId, *tight);
-          function.rebuildEdges();
-          eval.reset();
           changed = true;
         }
       }
@@ -233,7 +325,11 @@ class FoldResolvedBranch final : public pass::FunctionPass {
         // its jump-table index to >1 values (e.g. a join block initially
         // reached only on an error path later gained a success predecessor).
         bool indexWidened = false;
-        if (image != nullptr && !function.operands(terminator).empty()) {
+        uint64_t literalTarget = 0;
+        const bool isLiteralTarget =
+            !function.operands(terminator).empty() &&
+            function.asConstant(function.operands(terminator)[0], literalTarget);
+        if (!isLiteralTarget && image != nullptr && !function.operands(terminator).empty()) {
           if (!eval.has_value()) {
             eval.emplace(function, *image, context.entryRegFacts(),
                        context.memoryFacts().immutable, context.callSiteFacts());
@@ -292,46 +388,78 @@ class FoldResolvedBranch final : public pass::FunctionPass {
       }
     }
     if (changed) {
+      // Batch-prune Phi incoming slots against the pre-rebuild predecessor list,
+      // then rebuild CFG edges exactly once.
+      for (const auto& [dstIdx, droppedPreds] : droppedPredsByDst) {
+        const il::BlockId dst{dstIdx};
+        const il::Block& dstBlk = function.block(dst);
+        std::vector<std::size_t> keepIndices;
+        keepIndices.reserve(dstBlk.predecessors.size());
+        for (std::size_t pi = 0; pi < dstBlk.predecessors.size(); ++pi) {
+          if (!droppedPreds.contains(dstBlk.predecessors[pi].index())) {
+            keepIndices.push_back(pi);
+          }
+        }
+        if (keepIndices.size() == dstBlk.predecessors.size()) {
+          continue;
+        }
+        for (const il::OpId oid : dstBlk.ops) {
+          const il::Op& op = function.op(oid);
+          if (op.code != il::OpCode::Phi) {
+            break;
+          }
+          const auto oldOps = function.operands(op);
+          if (oldOps.size() != dstBlk.predecessors.size()) {
+            continue;
+          }
+          std::vector<il::ExprId> keptOps;
+          keptOps.reserve(keepIndices.size());
+          for (const std::size_t ki : keepIndices) {
+            keptOps.push_back(oldOps[ki]);
+          }
+          function.setOperands(oid, keptOps);
+        }
+      }
       function.rebuildEdges();
+      bool phiSimplified = false;
       if (prunedEdges) {
         while (simplifyTrivialPhis(function)) {
+          phiSimplified = true;
         }
       }
       removeOrphanedLoads(function, discardedTargets);
       if (foldedCond || prunedEdges) {
-        const bool condChanged = propagateDominatingConditions(function);
-        const bool algChanged = simplifyAlgebra(function);
-        const bool sccpChanged = runSccp(function, image, &context.memoryFacts());
-        const bool postAlg = sccpChanged && simplifyAlgebra(function);
-        if (condChanged || algChanged || sccpChanged || postAlg || prunedEdges) {
-          bool callTouched = false;
-          for (const il::BlockId bid : function.blockHandles()) {
-            for (const il::OpId oid : function.block(bid).ops) {
-              const il::Op& op = function.op(oid);
-              const auto ops = function.operands(op);
-              if (ops.empty()) {
-                continue;
-              }
-              std::vector<il::ExprId> next(ops.begin(), ops.end());
-              bool touched = false;
-              for (il::ExprId& opnd : next) {
-                const il::ExprId folded = foldConstants(function, opnd);
-                touched |= folded != opnd;
-                opnd = folded;
-              }
-              if (touched) {
-                function.setOperands(oid, next);
-                if (op.code == il::OpCode::Call) {
-                  callTouched = true;
-                }
-              }
+        bool condChanged = false;
+        {
+          XDEC_SPAN(span, "fold", "dom-cond");
+          condChanged = propagateDominatingConditions(function);
+        }
+        bool sccpChanged = false;
+        {
+          XDEC_SPAN(span, "fold", "sccp");
+          sccpChanged = runSccp(function, image, &context.memoryFacts());
+        }
+        // Only run whole-function algebraic simplification when Phi pruning,
+        // dominating-condition propagation, or SCCP actually exposed new values.
+        bool algChanged = false;
+        if (phiSimplified || condChanged || sccpChanged) {
+          XDEC_SPAN(span, "fold", "algebra");
+          algChanged = simplifyAlgebra(function);
+        }
+        if (phiSimplified || condChanged || algChanged || sccpChanged || prunedEdges) {
+          bool foldedAnyConst = false;
+          {
+            XDEC_SPAN(span, "fold", "const-fold");
+            foldedAnyConst = foldConstants(function);
+            while (simplifyTrivialPhis(function)) {
             }
           }
-          while (simplifyTrivialPhis(function)) {
-          }
-          const auto cfmRes = makeConstFoldMemoryPass()->run(context);
-          if (callTouched || (cfmRes.hasValue() && *cfmRes)) {
-            (void)makeResolveCallPass()->run(context);
+          if (phiSimplified || condChanged || algChanged || sccpChanged) {
+            XDEC_SPAN(span, "fold", "cfm");
+            const auto cfmRes = makeConstFoldMemoryPass()->run(context);
+            if (foldedAnyConst || (cfmRes.hasValue() && *cfmRes)) {
+              (void)makeResolveCallPass()->run(context);
+            }
           }
         }
       }

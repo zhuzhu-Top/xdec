@@ -250,7 +250,6 @@ TEST_CASE("decompileFromIL lowers a 16-register Custom64 virtual ISA loop with s
   opts.abi = abi;
   opts.layeredMemory = &mem;
   opts.regions = &regions;
-  opts.emit.structuredExprs = true;
   opts.captureAst = true;
 
   auto res = decompileFromIL(std::move(*built), registry, opts);

@@ -4,6 +4,7 @@
 #include "xdec/passes/const_fold_memory.h"
 
 #include <array>
+#include <bit>
 #include <cstddef>
 #include <string>
 #include <string_view>
@@ -18,6 +19,7 @@
 #include "xdec/analysis/stack_frame.h"
 #include "xdec/il/ceval.h"
 #include "xdec/il/function.h"
+#include "xdec/support/bits.h"
 
 #include "common/transform.h"
 
@@ -273,6 +275,66 @@ class ConstFoldMemory final : public pass::FunctionPass {
       }
     }
 
+    // 1b. Fast in-place constant chain collapse for immutable image loads and
+    //     pure constant-returning calls (e.g. `Load(slot) -> Call(getter) ->
+    //     Load(table + off)`). Collapses multi-hop chains in one pass before
+    //     constructing `StackFrame` / `ImageEval`.
+    if (image != nullptr) {
+      for (unsigned chainRound = 0; chainRound < 6; ++chainRound) {
+        ValueSubst fastSubst;
+        std::vector<std::pair<il::BlockId, il::OpId>> fastFolded;
+        for (const il::BlockId blockId : function.blockHandles()) {
+          for (const il::OpId opId : function.block(blockId).ops) {
+            const il::Op& op = function.op(opId);
+            uint64_t val = 0;
+            if (foldableImageLoad(function, *image, facts, opId, val)) {
+              fastSubst.set(op.result, function.constant(op.type, val));
+              fastFolded.emplace_back(blockId, opId);
+              continue;
+            }
+            if (op.code == il::OpCode::Call && op.result.valid() &&
+                op.type.isScalarInteger() && op.type.bits() > 0 && op.type.bits() <= 64 &&
+                facts.pureConstantReturn) {
+              const auto ops = function.operands(op);
+              uint64_t calleeVa = 0;
+              if (!ops.empty() && function.asConstant(ops[0], calleeVa)) {
+                if (const auto retConst = facts.pureConstantReturnOf(calleeVa)) {
+                  fastSubst.set(op.result, function.constant(op.type, *retConst));
+                  fastFolded.emplace_back(blockId, opId);
+                }
+              }
+            }
+          }
+        }
+        if (fastFolded.empty()) {
+          break;
+        }
+        anyChanged = true;
+        for (const il::BlockId blockId : function.blockHandles()) {
+          for (const il::OpId opId : function.block(blockId).ops) {
+            const auto ops = function.operands(function.op(opId));
+            if (ops.empty()) continue;
+            std::vector<il::ExprId> next(ops.begin(), ops.end());
+            bool touched = false;
+            for (il::ExprId& opnd : next) {
+              const il::ExprId r = fastSubst.apply(function, opnd);
+              touched |= (r != opnd);
+              opnd = r;
+            }
+            if (touched) {
+              function.setOperands(opId, next);
+            }
+          }
+        }
+        for (const auto& [blockId, opId] : fastFolded) {
+          function.removeOp(blockId, opId);
+        }
+        // One memoized whole-function constant fold per chain round (avoids
+        // constructing an unmemoized folder per operand).
+        (void)foldConstants(function);
+      }
+    }
+
     // 2. Fold loads from immutable image memory and unmodified CallSiteFacts
     //    argument-buffer fields.
     ValueSubst subst;
@@ -406,9 +468,11 @@ class ConstFoldMemory final : public pass::FunctionPass {
 
     std::optional<analysis::StackFrame> stackFrame;
     std::optional<analysis::ImageEval> stackEval;
+    il::RegId spRoot{};
     if (image != nullptr) {
       stackFrame.emplace(analysis::StackFrame::compute(function));
-      if (stackFrame->stackPointer().valid()) {
+      spRoot = stackFrame->stackPointer();
+      if (spRoot.valid()) {
         stackEval.emplace(function, *image, context.entryRegFacts(), facts.immutable, callSite);
       }
     }
@@ -436,6 +500,55 @@ class ConstFoldMemory final : public pass::FunctionPass {
           folded.emplace_back(blockId, opId);
           continue;
         }
+        // AAPCS64 architectural invariant: `entry(sp)` is 16-byte aligned.
+        // If a Load's address depends exclusively on `entry(sp)[7:4]` and
+        // immutable image bytes and evaluates identically across all 16
+        // aligned values, fold it provably to that exact constant address/load.
+        if (image != nullptr && spRoot.valid() && op.code == il::OpCode::Load &&
+            op.result.valid() && op.type.isScalarInteger() && op.type.bits() > 0 &&
+            op.type.bits() <= 64 && op.type.bits() % 8 == 0) {
+          const auto ops = function.operands(op);
+          uint64_t foldedAddr = 0;
+          // Fast-reject plain constant addresses and plain `sp + offset` stack
+          // slots before invoking the 16-way `tryFoldSpAlignedConst` probe.
+          const bool skipSpProbe =
+              ops.empty() || function.expr(ops[0]).op == il::ExprOp::Const ||
+              stackFrame->classify(ops[0]).kind == analysis::AddressKind::StackSlot;
+          if (!skipSpProbe &&
+              tryFoldSpAlignedConst(function, *image, facts, spRoot, ops[0], foldedAddr)) {
+            const unsigned width = op.type.bits() / 8;
+            uint64_t loadedVal = 0;
+            if (readImmutable(*image, facts, foldedAddr, width, loadedVal)) {
+              subst.set(op.result, function.constant(op.type, loadedVal));
+              folded.emplace_back(blockId, opId);
+              continue;
+            }
+            const il::ExprId addrConst = function.constant(function.expr(ops[0]).type, foldedAddr);
+            if (addrConst != ops[0]) {
+              std::vector<il::ExprId> newOps(ops.begin(), ops.end());
+              newOps[0] = addrConst;
+              function.setOperands(opId, newOps);
+              anyChanged = true;
+            }
+          }
+        }
+        if (image != nullptr && spRoot.valid() && op.code == il::OpCode::Store) {
+          const auto ops = function.operands(op);
+          uint64_t foldedAddr = 0;
+          const bool skipSpProbe =
+              ops.empty() || function.expr(ops[0]).op == il::ExprOp::Const ||
+              stackFrame->classify(ops[0]).kind == analysis::AddressKind::StackSlot;
+          if (!skipSpProbe &&
+              tryFoldSpAlignedConst(function, *image, facts, spRoot, ops[0], foldedAddr)) {
+            const il::ExprId addrConst = function.constant(function.expr(ops[0]).type, foldedAddr);
+            if (addrConst != ops[0]) {
+              std::vector<il::ExprId> newOps(ops.begin(), ops.end());
+              newOps[0] = addrConst;
+              function.setOperands(opId, newOps);
+              anyChanged = true;
+            }
+          }
+        }
         // Fold unescaped single-constant local stack loads (e.g. constants
         // written before a shared inlined subroutine whose merged return hub
         // breaks strict static dominance for StackProp).
@@ -451,6 +564,21 @@ class ConstFoldMemory final : public pass::FunctionPass {
                 folded.emplace_back(blockId, opId);
                 continue;
               }
+            }
+          }
+        }
+
+        // Fold statically-proven pure constant-returning calls (e.g. lazy
+        // dispatch-table getters proven by `LazyTableIndex`).
+        if (op.code == il::OpCode::Call && op.result.valid() && op.type.isScalarInteger() &&
+            op.type.bits() > 0 && op.type.bits() <= 64 && facts.pureConstantReturn) {
+          const auto ops = function.operands(op);
+          uint64_t calleeVa = 0;
+          if (!ops.empty() && function.asConstant(ops[0], calleeVa)) {
+            if (const std::optional<uint64_t> retConst = facts.pureConstantReturnOf(calleeVa)) {
+              subst.set(op.result, function.constant(op.type, *retConst));
+              folded.emplace_back(blockId, opId);
+              continue;
             }
           }
         }
@@ -538,6 +666,296 @@ class ConstFoldMemory final : public pass::FunctionPass {
   }
 
  private:
+  [[nodiscard]] static bool readImmutable(const ByteReader& image, const MemoryFacts& facts,
+                                          uint64_t address, unsigned width, uint64_t& out) {
+    if (width == 0 || width > 8 || !facts.isImmutable(address, width)) {
+      return false;
+    }
+    std::array<std::byte, 8> bytes{};
+    if (!image(address, std::span<std::byte>(bytes).subspan(0, width))) {
+      return false;
+    }
+    uint64_t value = 0;
+    for (unsigned index = 0; index < width; ++index) {
+      value |= static_cast<uint64_t>(std::to_integer<uint8_t>(bytes[index])) << (index * 8);
+    }
+    out = value;
+    return true;
+  }
+
+  /// Proves that `root` depends ONLY on constants, immutable image `Load`s, and
+  /// bits `[7:0]` of `entry(spRoot)` (never on bits `[63:8]` of `sp` or any
+  /// other non-constant input).
+  [[nodiscard]] static bool dependsOnlyOnSpLow8(
+      const il::Function& fn, il::RegId spRoot, il::ExprId root, uint64_t neededMask,
+      bool& sawSp, unsigned depth, unsigned& budget) {
+    if (neededMask == 0) {
+      return true;
+    }
+    if (!root.valid() || depth > 32 || budget == 0) {
+      return false;
+    }
+    --budget;
+    uint64_t c = 0;
+    if (fn.asConstant(root, c)) {
+      return true;
+    }
+    const il::Expr& e = fn.expr(root);
+    if (!e.type.isScalarInteger() || e.type.bits() == 0 || e.type.bits() > 64) {
+      return false;
+    }
+    neededMask &= lowMask(e.type.bits());
+    if (neededMask == 0) {
+      return true;
+    }
+    switch (e.op) {
+      case il::ExprOp::EntryReg: {
+        const il::RegId reg{static_cast<uint32_t>(e.immediate)};
+        if (!fn.registers().contains(reg) || fn.registers().rootOf(reg) != spRoot) {
+          return false;
+        }
+        if ((neededMask & ~uint64_t{0xff}) != 0) {
+          return false;
+        }
+        sawSp = true;
+        return true;
+      }
+      case il::ExprOp::Value: {
+        const il::ValueId vid{static_cast<uint32_t>(e.immediate)};
+        if (!fn.hasValue(vid)) {
+          return false;
+        }
+        const il::OpId defId = fn.value(vid).definition;
+        if (!defId.valid() || !fn.hasOp(defId)) {
+          return false;
+        }
+        const il::Op& defOp = fn.op(defId);
+        if (defOp.code != il::OpCode::Load || !defOp.type.isScalarInteger() ||
+            defOp.type.bits() == 0 || defOp.type.bits() > 64 || defOp.type.bits() % 8 != 0) {
+          return false;
+        }
+        const auto ops = fn.operands(defOp);
+        if (ops.empty()) {
+          return false;
+        }
+        return dependsOnlyOnSpLow8(fn, spRoot, ops[0], ~uint64_t{0}, sawSp, depth + 1, budget);
+      }
+      case il::ExprOp::And: {
+        if (fn.asConstant(e.operands[1], c)) {
+          return dependsOnlyOnSpLow8(fn, spRoot, e.operands[0], neededMask & c, sawSp, depth + 1,
+                                     budget);
+        }
+        if (fn.asConstant(e.operands[0], c)) {
+          return dependsOnlyOnSpLow8(fn, spRoot, e.operands[1], neededMask & c, sawSp, depth + 1,
+                                     budget);
+        }
+        return dependsOnlyOnSpLow8(fn, spRoot, e.operands[0], neededMask, sawSp, depth + 1,
+                                   budget) &&
+               dependsOnlyOnSpLow8(fn, spRoot, e.operands[1], neededMask, sawSp, depth + 1, budget);
+      }
+      case il::ExprOp::Or: {
+        if (fn.asConstant(e.operands[1], c)) {
+          return dependsOnlyOnSpLow8(fn, spRoot, e.operands[0], neededMask & ~c, sawSp, depth + 1,
+                                     budget);
+        }
+        if (fn.asConstant(e.operands[0], c)) {
+          return dependsOnlyOnSpLow8(fn, spRoot, e.operands[1], neededMask & ~c, sawSp, depth + 1,
+                                     budget);
+        }
+        return dependsOnlyOnSpLow8(fn, spRoot, e.operands[0], neededMask, sawSp, depth + 1,
+                                   budget) &&
+               dependsOnlyOnSpLow8(fn, spRoot, e.operands[1], neededMask, sawSp, depth + 1, budget);
+      }
+      case il::ExprOp::Xor:
+        return dependsOnlyOnSpLow8(fn, spRoot, e.operands[0], neededMask, sawSp, depth + 1,
+                                   budget) &&
+               dependsOnlyOnSpLow8(fn, spRoot, e.operands[1], neededMask, sawSp, depth + 1, budget);
+      case il::ExprOp::Not:
+        return dependsOnlyOnSpLow8(fn, spRoot, e.operands[0], neededMask, sawSp, depth + 1, budget);
+      case il::ExprOp::Add:
+      case il::ExprOp::Sub:
+      case il::ExprOp::Mul: {
+        const unsigned hiBit = 63u - static_cast<unsigned>(std::countl_zero(neededMask));
+        const uint64_t carryMask = lowMask(hiBit + 1u);
+        return dependsOnlyOnSpLow8(fn, spRoot, e.operands[0], carryMask, sawSp, depth + 1,
+                                   budget) &&
+               dependsOnlyOnSpLow8(fn, spRoot, e.operands[1], carryMask, sawSp, depth + 1, budget);
+      }
+      case il::ExprOp::Neg: {
+        const unsigned hiBit = 63u - static_cast<unsigned>(std::countl_zero(neededMask));
+        return dependsOnlyOnSpLow8(fn, spRoot, e.operands[0], lowMask(hiBit + 1u), sawSp, depth + 1,
+                                   budget);
+      }
+      case il::ExprOp::Trunc:
+      case il::ExprOp::Bitcast:
+        return dependsOnlyOnSpLow8(fn, spRoot, e.operands[0], neededMask, sawSp, depth + 1, budget);
+      case il::ExprOp::ZExt: {
+        const unsigned srcBits = fn.expr(e.operands[0]).type.bits();
+        return dependsOnlyOnSpLow8(fn, spRoot, e.operands[0], neededMask & lowMask(srcBits), sawSp,
+                                   depth + 1, budget);
+      }
+      case il::ExprOp::SExt: {
+        const unsigned srcBits = fn.expr(e.operands[0]).type.bits();
+        if (srcBits == 0 || srcBits > 64) {
+          return false;
+        }
+        uint64_t srcMask = neededMask & lowMask(srcBits);
+        if ((neededMask & ~lowMask(srcBits)) != 0) {
+          srcMask |= (uint64_t{1} << (srcBits - 1u));
+        }
+        return dependsOnlyOnSpLow8(fn, spRoot, e.operands[0], srcMask, sawSp, depth + 1, budget);
+      }
+      case il::ExprOp::Shl:
+        if (fn.asConstant(e.operands[1], c) && c < e.type.bits()) {
+          return dependsOnlyOnSpLow8(fn, spRoot, e.operands[0], neededMask >> c, sawSp, depth + 1,
+                                     budget);
+        }
+        return false;
+      case il::ExprOp::ShrU:
+        if (fn.asConstant(e.operands[1], c) && c < e.type.bits()) {
+          const uint64_t shifted = (neededMask << c) & lowMask(e.type.bits());
+          return dependsOnlyOnSpLow8(fn, spRoot, e.operands[0], shifted, sawSp, depth + 1, budget);
+        }
+        return false;
+      default:
+        return false;
+    }
+  }
+
+  [[nodiscard]] static bool evalSpAlignedExpr(
+      const il::Function& fn, const ByteReader& image, const MemoryFacts& facts, il::RegId spRoot,
+      il::ExprId id, uint64_t spVal, std::unordered_map<uint32_t, uint64_t>& memo, unsigned depth,
+      uint64_t& out) {
+    if (!id.valid() || depth > 32) {
+      return false;
+    }
+    if (const auto it = memo.find(id.index()); it != memo.end()) {
+      out = it->second;
+      return true;
+    }
+    uint64_t c = 0;
+    if (fn.asConstant(id, c)) {
+      out = c;
+      memo.emplace(id.index(), out);
+      return true;
+    }
+    const il::Expr& e = fn.expr(id);
+    if (!e.type.isScalarInteger() || e.type.bits() == 0 || e.type.bits() > 64) {
+      return false;
+    }
+    const unsigned bits = e.type.bits();
+    const uint64_t mask = lowMask(bits);
+    uint64_t res = 0;
+    switch (e.op) {
+      case il::ExprOp::EntryReg: {
+        const il::RegId reg{static_cast<uint32_t>(e.immediate)};
+        if (!fn.registers().contains(reg) || fn.registers().rootOf(reg) != spRoot) {
+          return false;
+        }
+        res = spVal & mask;
+        break;
+      }
+      case il::ExprOp::Value: {
+        const il::ValueId vid{static_cast<uint32_t>(e.immediate)};
+        const il::Op& defOp = fn.op(fn.value(vid).definition);
+        uint64_t addr = 0;
+        if (!evalSpAlignedExpr(fn, image, facts, spRoot, fn.operands(defOp)[0], spVal, memo,
+                               depth + 1, addr)) {
+          return false;
+        }
+        if (!readImmutable(image, facts, addr, defOp.type.bits() / 8, res)) {
+          return false;
+        }
+        res &= mask;
+        break;
+      }
+      case il::ExprOp::Add:
+      case il::ExprOp::Sub:
+      case il::ExprOp::Mul:
+      case il::ExprOp::And:
+      case il::ExprOp::Or:
+      case il::ExprOp::Xor:
+      case il::ExprOp::Shl:
+      case il::ExprOp::ShrU: {
+        uint64_t a = 0;
+        uint64_t b = 0;
+        if (!evalSpAlignedExpr(fn, image, facts, spRoot, e.operands[0], spVal, memo, depth + 1,
+                               a) ||
+            !evalSpAlignedExpr(fn, image, facts, spRoot, e.operands[1], spVal, memo, depth + 1,
+                               b)) {
+          return false;
+        }
+        if (e.op == il::ExprOp::Add) res = (a + b) & mask;
+        else if (e.op == il::ExprOp::Sub) res = (a - b) & mask;
+        else if (e.op == il::ExprOp::Mul) res = (a * b) & mask;
+        else if (e.op == il::ExprOp::And) res = (a & b) & mask;
+        else if (e.op == il::ExprOp::Or) res = (a | b) & mask;
+        else if (e.op == il::ExprOp::Xor) res = (a ^ b) & mask;
+        else if (e.op == il::ExprOp::Shl) res = b < bits ? ((a << b) & mask) : 0;
+        else res = b < bits ? ((a & mask) >> b) : 0;
+        break;
+      }
+      case il::ExprOp::Not:
+      case il::ExprOp::Neg:
+      case il::ExprOp::Trunc:
+      case il::ExprOp::ZExt:
+      case il::ExprOp::SExt:
+      case il::ExprOp::Bitcast: {
+        uint64_t a = 0;
+        if (!evalSpAlignedExpr(fn, image, facts, spRoot, e.operands[0], spVal, memo, depth + 1,
+                               a)) {
+          return false;
+        }
+        const unsigned srcBits = fn.expr(e.operands[0]).type.bits();
+        if (e.op == il::ExprOp::Not) res = (~a) & mask;
+        else if (e.op == il::ExprOp::Neg) res = (0ULL - a) & mask;
+        else if (e.op == il::ExprOp::SExt) res = static_cast<uint64_t>(signExtend(a, srcBits)) & mask;
+        else res = (a & lowMask(srcBits)) & mask;
+        break;
+      }
+      default:
+        return false;
+    }
+    memo.emplace(id.index(), res);
+    out = res;
+    return true;
+  }
+
+  /// Exhaustively proves that `root` evaluates to one constant `out` for all
+  /// 16 AAPCS64-aligned values of `entry(sp)[7:0]` (`0x00, 0x10, ..., 0xf0`).
+  [[nodiscard]] static bool tryFoldSpAlignedConst(const il::Function& fn, const ByteReader& image,
+                                                  const MemoryFacts& facts, il::RegId spRoot,
+                                                  il::ExprId root, uint64_t& out) {
+    if (fn.arch() != Arch::AArch64 || !root.valid()) {
+      return false;
+    }
+    const il::Expr& re = fn.expr(root);
+    if (!re.type.isScalarInteger() || re.type.bits() == 0 || re.type.bits() > 64) {
+      return false;
+    }
+    bool sawSp = false;
+    unsigned budget = 160;
+    if (!dependsOnlyOnSpLow8(fn, spRoot, root, lowMask(re.type.bits()), sawSp, 0, budget) ||
+        !sawSp) {
+      return false;
+    }
+    uint64_t agreed = 0;
+    for (uint64_t spLow = 0; spLow < 256; spLow += 16) {
+      std::unordered_map<uint32_t, uint64_t> memo;
+      uint64_t val = 0;
+      if (!evalSpAlignedExpr(fn, image, facts, spRoot, root, spLow, memo, 0, val)) {
+        return false;
+      }
+      if (spLow == 0) {
+        agreed = val;
+      } else if (val != agreed) {
+        return false;
+      }
+    }
+    out = agreed;
+    return true;
+  }
+
   [[nodiscard]] static bool foldableImageLoad(const il::Function& function, const ByteReader& image,
                                               const MemoryFacts& facts, il::OpId opId,
                                               uint64_t& out) {
@@ -557,20 +975,7 @@ class ConstFoldMemory final : public pass::FunctionPass {
     if (!il::tryEvalConst(function, operands[0], address) || address.hi != 0) {
       return false;
     }
-    const unsigned width = op.type.bits() / 8;
-    if (!facts.isImmutable(address.lo, width)) {
-      return false;
-    }
-    std::array<std::byte, 8> bytes{};
-    if (!image(address.lo, std::span<std::byte>(bytes).subspan(0, width))) {
-      return false;
-    }
-    uint64_t value = 0;
-    for (unsigned index = 0; index < width; ++index) {
-      value |= static_cast<uint64_t>(std::to_integer<uint8_t>(bytes[index])) << (index * 8);
-    }
-    out = value;
-    return true;
+    return readImmutable(image, facts, address.lo, op.type.bits() / 8, out);
   }
 };
 

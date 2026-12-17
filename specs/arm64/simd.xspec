@@ -1782,6 +1782,60 @@ insn neon_rev64 {
   }
 }
 
+fn rev32_bytes_32(w: bits(32)) -> bits(32) {
+  return concat(concat(extract(w, 0, 8), extract(w, 8, 8)),
+                concat(extract(w, 16, 8), extract(w, 24, 8)));
+}
+
+fn rev32_halfwords_32(w: bits(32)) -> bits(32) {
+  return concat(extract(w, 0, 16), extract(w, 16, 16));
+}
+
+fn rev32_lanes64(lane_bits: int, v: bits(64)) -> bits(64) {
+  if lane_bits == 8 {
+    return concat(rev32_bytes_32(extract(v, 32, 32)),
+                  rev32_bytes_32(extract(v, 0, 32)));
+  } else {
+    return concat(rev32_halfwords_32(extract(v, 32, 32)),
+                  rev32_halfwords_32(extract(v, 0, 32)));
+  }
+}
+
+insn neon_rev32 {
+  encoding "0" Q:1 "101110" size:2 "10000" "00000" "10" Rn:5 Rd:5
+  require size <= 1;
+  asm "rev32 {Rd:vreg(64 << Q)}, {Rn:vreg(64 << Q)}"
+  semantics {
+    let low = rev32_lanes64(8 << size, vec[Rn].d);
+    if Q == 1 {
+      vec[Rd] = concat(rev32_lanes64(8 << size, extract(vec[Rn], 64, 64)), low);
+    } else {
+      vec[Rd].d = low;
+    }
+  }
+}
+
+fn rev16_bytes_64(v: bits(64)) -> bits(64) {
+  return concat(
+      concat(concat(extract(v, 48, 8), extract(v, 56, 8)),
+             concat(extract(v, 32, 8), extract(v, 40, 8))),
+      concat(concat(extract(v, 16, 8), extract(v, 24, 8)),
+             concat(extract(v, 0, 8), extract(v, 8, 8))));
+}
+
+insn neon_rev16 {
+  encoding "0" Q:1 "001110" "00" "10000" "00001" "10" Rn:5 Rd:5
+  asm "rev16 {Rd:vreg(64 << Q)}, {Rn:vreg(64 << Q)}"
+  semantics {
+    let low = rev16_bytes_64(vec[Rn].d);
+    if Q == 1 {
+      vec[Rd] = concat(rev16_bytes_64(extract(vec[Rn], 64, 64)), low);
+    } else {
+      vec[Rd].d = low;
+    }
+  }
+}
+
 insn neon_ushl_4s {
   encoding "01" "101110" "10" "1" Rm:5 "010001" Rn:5 Rd:5
   asm "ushl {Rd:vreg(128)}, {Rn:vreg(128)}, {Rm:vreg(128)}"
@@ -1825,6 +1879,286 @@ insn neon_bic_imm_32 {
       vec[Rd] = vec[Rd] & concat(half, half);
     } else {
       write_vec(Rd, 0, vec[Rd].d & half);
+    }
+  }
+}
+
+// ---------------------------------------------------------------------------
+// ARMv8.0 Cryptographic Extensions (AES, SHA-1, SHA-256, PMULL) and additional
+// Advanced SIMD instructions used heavily by crypto and libc routines.
+// ---------------------------------------------------------------------------
+
+insn crypto_aese {
+  encoding "01001110" "00101000" "010010" Rn:5 Rd:5
+  asm "aese {Rd:vreg(128)}.16b, {Rn:vreg(128)}.16b"
+  semantics {
+    vec[Rd] = intrinsic_value("aarch64.aese", 128, vec[Rd], vec[Rn]);
+  }
+}
+
+insn crypto_aesd {
+  encoding "01001110" "00101000" "010110" Rn:5 Rd:5
+  asm "aesd {Rd:vreg(128)}.16b, {Rn:vreg(128)}.16b"
+  semantics {
+    vec[Rd] = intrinsic_value("aarch64.aesd", 128, vec[Rd], vec[Rn]);
+  }
+}
+
+insn crypto_aesmc {
+  encoding "01001110" "00101000" "011010" Rn:5 Rd:5
+  asm "aesmc {Rd:vreg(128)}.16b, {Rn:vreg(128)}.16b"
+  semantics {
+    vec[Rd] = intrinsic_value("aarch64.aesmc", 128, vec[Rn]);
+  }
+}
+
+insn crypto_aesimc {
+  encoding "01001110" "00101000" "011110" Rn:5 Rd:5
+  asm "aesimc {Rd:vreg(128)}.16b, {Rn:vreg(128)}.16b"
+  semantics {
+    vec[Rd] = intrinsic_value("aarch64.aesimc", 128, vec[Rn]);
+  }
+}
+
+insn crypto_sha256h {
+  encoding "01011110" "000" Rm:5 "010000" Rn:5 Rd:5
+  asm "sha256h {Rd:vreg(128)}, {Rn:vreg(128)}, {Rm:vreg(128)}.4s"
+  semantics {
+    vec[Rd] = intrinsic_value("aarch64.sha256h", 128, vec[Rd], vec[Rn], vec[Rm]);
+  }
+}
+
+insn crypto_sha256h2 {
+  encoding "01011110" "000" Rm:5 "010100" Rn:5 Rd:5
+  asm "sha256h2 {Rd:vreg(128)}, {Rn:vreg(128)}, {Rm:vreg(128)}.4s"
+  semantics {
+    vec[Rd] = intrinsic_value("aarch64.sha256h2", 128, vec[Rd], vec[Rn], vec[Rm]);
+  }
+}
+
+insn crypto_sha256su0 {
+  encoding "01011110" "00101000" "001010" Rn:5 Rd:5
+  asm "sha256su0 {Rd:vreg(128)}.4s, {Rn:vreg(128)}.4s"
+  semantics {
+    vec[Rd] = intrinsic_value("aarch64.sha256su0", 128, vec[Rd], vec[Rn]);
+  }
+}
+
+insn crypto_sha256su1 {
+  encoding "01011110" "000" Rm:5 "011000" Rn:5 Rd:5
+  asm "sha256su1 {Rd:vreg(128)}.4s, {Rn:vreg(128)}.4s, {Rm:vreg(128)}.4s"
+  semantics {
+    vec[Rd] = intrinsic_value("aarch64.sha256su1", 128, vec[Rd], vec[Rn], vec[Rm]);
+  }
+}
+
+insn crypto_sha1c {
+  encoding "01011110" "000" Rm:5 "000000" Rn:5 Rd:5
+  asm "sha1c {Rd:vreg(128)}, s{Rn:dec}, {Rm:vreg(128)}.4s"
+  semantics {
+    vec[Rd] = intrinsic_value("aarch64.sha1c", 128, vec[Rd], vec[Rn].s, vec[Rm]);
+  }
+}
+
+insn crypto_sha1p {
+  encoding "01011110" "000" Rm:5 "000100" Rn:5 Rd:5
+  asm "sha1p {Rd:vreg(128)}, s{Rn:dec}, {Rm:vreg(128)}.4s"
+  semantics {
+    vec[Rd] = intrinsic_value("aarch64.sha1p", 128, vec[Rd], vec[Rn].s, vec[Rm]);
+  }
+}
+
+insn crypto_sha1m {
+  encoding "01011110" "000" Rm:5 "001000" Rn:5 Rd:5
+  asm "sha1m {Rd:vreg(128)}, s{Rn:dec}, {Rm:vreg(128)}.4s"
+  semantics {
+    vec[Rd] = intrinsic_value("aarch64.sha1m", 128, vec[Rd], vec[Rn].s, vec[Rm]);
+  }
+}
+
+insn crypto_sha1su0 {
+  encoding "01011110" "000" Rm:5 "001100" Rn:5 Rd:5
+  asm "sha1su0 {Rd:vreg(128)}.4s, {Rn:vreg(128)}.4s, {Rm:vreg(128)}.4s"
+  semantics {
+    vec[Rd] = intrinsic_value("aarch64.sha1su0", 128, vec[Rd], vec[Rn], vec[Rm]);
+  }
+}
+
+insn crypto_sha1h {
+  encoding "01011110" "00101000" "000010" Rn:5 Rd:5
+  asm "sha1h s{Rd:dec}, s{Rn:dec}"
+  semantics {
+    vec[Rd].s = intrinsic_value("aarch64.sha1h", 32, vec[Rn].s);
+  }
+}
+
+insn crypto_sha1su1 {
+  encoding "01011110" "00101000" "000110" Rn:5 Rd:5
+  asm "sha1su1 {Rd:vreg(128)}.4s, {Rn:vreg(128)}.4s"
+  semantics {
+    vec[Rd] = intrinsic_value("aarch64.sha1su1", 128, vec[Rd], vec[Rn]);
+  }
+}
+
+insn crypto_pmull_1q {
+  encoding "00" "001110" "11" "1" Rm:5 "111000" Rn:5 Rd:5
+  asm "pmull {Rd:vreg(128)}.1q, {Rn:vreg(64)}.1d, {Rm:vreg(64)}.1d"
+  semantics {
+    vec[Rd] = intrinsic_value("aarch64.pmull64", 128, vec[Rn].d, vec[Rm].d);
+  }
+}
+
+insn crypto_pmull2_1q {
+  encoding "01" "001110" "11" "1" Rm:5 "111000" Rn:5 Rd:5
+  asm "pmull2 {Rd:vreg(128)}.1q, {Rn:vreg(128)}.2d, {Rm:vreg(128)}.2d"
+  semantics {
+    vec[Rd] = intrinsic_value("aarch64.pmull64", 128,
+                              extract(vec[Rn], 64, 64),
+                              extract(vec[Rm], 64, 64));
+  }
+}
+
+insn crypto_pmull_8h {
+  encoding "00" "001110" "00" "1" Rm:5 "111000" Rn:5 Rd:5
+  asm "pmull {Rd:vreg(128)}.8h, {Rn:vreg(64)}.8b, {Rm:vreg(64)}.8b"
+  semantics {
+    vec[Rd] = intrinsic_value("aarch64.pmull8", 128, vec[Rn].d, vec[Rm].d);
+  }
+}
+
+insn crypto_pmull2_8h {
+  encoding "01" "001110" "00" "1" Rm:5 "111000" Rn:5 Rd:5
+  asm "pmull2 {Rd:vreg(128)}.8h, {Rn:vreg(128)}.16b, {Rm:vreg(128)}.16b"
+  semantics {
+    vec[Rd] = intrinsic_value("aarch64.pmull8", 128,
+                              extract(vec[Rn], 64, 64),
+                              extract(vec[Rm], 64, 64));
+  }
+}
+
+// Per-lane equality mask (all-1s when lanes match, 0 otherwise).
+insn neon_cmeq_lanes {
+  encoding "0" Q:1 "101110" size:2 "1" Rm:5 "100011" Rn:5 Rd:5
+  require Q == 1 || size != 3;
+  asm "cmeq {Rd:vreg(64 << Q)}, {Rn:vreg(64 << Q)}, {Rm:vreg(64 << Q)}"
+  semantics {
+    let lo_n = vec[Rn].d;
+    let lo_m = vec[Rm].d;
+    let low = ~(cmhi_half(8 << size, lo_n, lo_m) | cmhi_half(8 << size, lo_m, lo_n));
+    if Q == 1 {
+      let hi_n = extract(vec[Rn], 64, 64);
+      let hi_m = extract(vec[Rm], 64, 64);
+      vec[Rd] = concat(~(cmhi_half(8 << size, hi_n, hi_m) |
+                         cmhi_half(8 << size, hi_m, hi_n)),
+                       low);
+    } else {
+      vec[Rd].d = low;
+    }
+  }
+}
+
+// Single-register 16-byte vector table lookup (len == 00, op == 0).
+insn neon_tbl_1 {
+  encoding "0" Q:1 "001110" "000" Rm:5 "000000" Rn:5 Rd:5
+  asm "tbl {Rd:vreg(64 << Q)}, [{Rn:vreg(128)}.16b], {Rm:vreg(64 << Q)}"
+  semantics {
+    write_vec(Rd, Q, intrinsic_value("aarch64.tbl1", 64 << Q, vec[Rn], read_vec(Rm, Q)));
+  }
+}
+
+// Unsigned/signed min/max across vector lanes.
+insn neon_uminv {
+  encoding "0" Q:1 "101110" size:2 "110001" "101010" Rn:5 Rd:5
+  require size != 3 && (size != 2 || Q == 1);
+  asm "uminv {Rd:vreg(8 << size)}, {Rn:vreg(64 << Q)}"
+  semantics {
+    if size == 0 {
+      vec[Rd].b = intrinsic_value("aarch64.uminv", 8, read_vec(Rn, Q));
+    } else if size == 1 {
+      vec[Rd].h = intrinsic_value("aarch64.uminv", 16, read_vec(Rn, Q));
+    } else {
+      vec[Rd].s = intrinsic_value("aarch64.uminv", 32, read_vec(Rn, Q));
+    }
+  }
+}
+
+insn neon_umaxv {
+  encoding "0" Q:1 "101110" size:2 "110000" "101010" Rn:5 Rd:5
+  require size != 3 && (size != 2 || Q == 1);
+  asm "umaxv {Rd:vreg(8 << size)}, {Rn:vreg(64 << Q)}"
+  semantics {
+    if size == 0 {
+      vec[Rd].b = intrinsic_value("aarch64.umaxv", 8, read_vec(Rn, Q));
+    } else if size == 1 {
+      vec[Rd].h = intrinsic_value("aarch64.umaxv", 16, read_vec(Rn, Q));
+    } else {
+      vec[Rd].s = intrinsic_value("aarch64.umaxv", 32, read_vec(Rn, Q));
+    }
+  }
+}
+
+fn ushl64(v: bits(64), control: bits(64)) -> bits(64) {
+  let amount = sext(extract(control, 0, 8), 64);
+  let negative = amount < imm(0, 64);
+  let magnitude = select(negative, imm(0, 64) - amount, amount);
+  let inrange = magnitude <u imm(64, 64);
+  let safe = select(inrange, magnitude, imm(0, 64));
+  return select(inrange, select(negative, v >> safe, v << safe), imm(0, 64));
+}
+
+insn neon_ushl_2d {
+  encoding "01" "101110" "11" "1" Rm:5 "010001" Rn:5 Rd:5
+  asm "ushl {Rd:vreg(128)}.2d, {Rn:vreg(128)}.2d, {Rm:vreg(128)}.2d"
+  semantics {
+    vec[Rd] = concat(ushl64(extract(vec[Rn], 64, 64), extract(vec[Rm], 64, 64)),
+                     ushl64(extract(vec[Rn], 0, 64), extract(vec[Rm], 0, 64)));
+  }
+}
+
+fn sshr_lanes8_64(v: bits(64), amount: int) -> bits(64) {
+  let amt = imm(amount, 8);
+  return concat(
+      concat(concat(extract(v, 56, 8) >>> amt, extract(v, 48, 8) >>> amt),
+             concat(extract(v, 40, 8) >>> amt, extract(v, 32, 8) >>> amt)),
+      concat(concat(extract(v, 24, 8) >>> amt, extract(v, 16, 8) >>> amt),
+             concat(extract(v, 8, 8) >>> amt, extract(v, 0, 8) >>> amt)));
+}
+
+fn sshr_lanes16_64(v: bits(64), amount: int) -> bits(64) {
+  let amt = imm(amount, 16);
+  return concat(concat(extract(v, 48, 16) >>> amt, extract(v, 32, 16) >>> amt),
+                concat(extract(v, 16, 16) >>> amt, extract(v, 0, 16) >>> amt));
+}
+
+fn sshr_lanes32_64(v: bits(64), amount: int) -> bits(64) {
+  let amt = imm(amount, 32);
+  return concat(extract(v, 32, 32) >>> amt, extract(v, 0, 32) >>> amt);
+}
+
+fn sshr_lanes64(lane_bits: int, v: bits(64), amount: int) -> bits(64) {
+  if lane_bits == 8 {
+    return sshr_lanes8_64(v, amount);
+  } else if lane_bits == 16 {
+    return sshr_lanes16_64(v, amount);
+  } else if lane_bits == 32 {
+    return sshr_lanes32_64(v, amount);
+  } else {
+    return v >>> imm(amount, 64);
+  }
+}
+
+insn neon_sshr_lanes {
+  encoding "0" Q:1 "001111" "0" immh:4 immb:3 "000001" Rn:5 Rd:5
+  require immh != 0 && (Q == 1 || immh != 8);
+  asm "sshr {Rd:vreg(64 << Q)}, {Rn:vreg(64 << Q)}, #{(16 << highestbit_int(immh)) - ((immh << 3) | immb):dec}"
+  semantics {
+    let lane_bits = 8 << highestbit_int(immh);
+    let amount = (lane_bits << 1) - ((immh << 3) | immb);
+    let low = sshr_lanes64(lane_bits, vec[Rn].d, amount);
+    if Q == 1 {
+      vec[Rd] = concat(sshr_lanes64(lane_bits, extract(vec[Rn], 64, 64), amount), low);
+    } else {
+      vec[Rd].d = low;
     }
   }
 }

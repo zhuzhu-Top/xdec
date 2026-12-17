@@ -45,6 +45,15 @@ struct LinearDag {
   unsigned bits = 0;
   std::vector<il::ExprId> leaves;
   std::unordered_map<uint32_t, unsigned> leafIndex;
+  /// Non-uniform bitwise constant value -> leaf index, so complementary masks
+  /// (`M` and `~M`) share one boolean variable instead of splitting into two
+  /// unrelated leaves.
+  std::unordered_map<uint64_t, unsigned> constValToLeaf;
+  /// Expression ID of a constant `~M` bound to `~leaves[idx]`.
+  std::unordered_map<uint32_t, unsigned> negatedConstLeaf;
+  /// Bitwise affine leaves `L = base + D` promoted to opaque leaves even in
+  /// outer arithmetic mode so `L` stays unified across both sides of the DAG.
+  std::unordered_set<uint32_t> forcedLeaves;
   bool pureBitwiseRoot = false;
   bool hasMixedOps = false;
   std::size_t visitedOps = 0;

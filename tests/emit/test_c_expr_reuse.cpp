@@ -127,9 +127,9 @@ TEST_CASE(
   // its assignment moves into the switch's own condition instead, so the
   // pair collapses from two statements to one and the reread in target0
   // just reads `var_10` back.
-  CHECK(occurrences(text, "(arg1 + 0x1000)") == 1);
-  CHECK(occurrences(text, "var_10 = (arg1 + 0x1000);") == 0);
-  CHECK(occurrences(text, "switch (var_10 = (arg1 + 0x1000)) {") == 1);
+  CHECK(occurrences(text, "arg1 + 0x1000") == 1);
+  CHECK(occurrences(text, "var_10 = arg1 + 0x1000;") == 0);
+  CHECK(occurrences(text, "switch (var_10 = arg1 + 0x1000) {") == 1);
   CHECK(occurrences(text, "_cse") == 0);
 }
 
@@ -192,7 +192,7 @@ TEST_CASE("a shared pointer offset materializes as a pointer temporary",
   const std::string text = f.emit();
   INFO(text);
   CHECK(contains(text, "uint8_t* _cse0;"));
-  CHECK(contains(text, "_cse0 = ((uint8_t*)(arg1) + 0x8);"));
+  CHECK(contains(text, "_cse0 = arg1 + 0x8;"));
   CHECK(!contains(text, "uint64_t _cse0;"));
   CHECK(!contains(text, "(uint64_t)(_cse0)"));
 }
@@ -227,7 +227,7 @@ TEST_CASE(
 
   const std::string text = f.emit();
   INFO(text);
-  CHECK(occurrences(text, "_cse0 = (arg1 & 0x3);") == 1);
+  CHECK(occurrences(text, "_cse0 = arg1 & 0x3;") == 1);
   // The clamp select is the switch's inline discriminant, not a second _cseN.
   CHECK(occurrences(text, "switch (") == 1);
   CHECK(occurrences(text, "? 0x2 : _cse0") >= 1);

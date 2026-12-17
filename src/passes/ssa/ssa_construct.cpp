@@ -151,14 +151,12 @@ class SsaBuilder {
   /// far: everything it depends on dominates the call and is already renamed.
   /// Def-site collection does not ask, and does not need to: counting such a
   /// call as a definition only places a phi whose inputs all agree.
-  [[nodiscard]] bool callsRegisterPreservingHelper(const il::Op& call) {
+  [[nodiscard]] analysis::RegisterPreservingCall analyzePreservingCall(const il::Op& call) {
     const auto operands = function_.operands(call);
     if (operands.empty()) {
-      return false;
+      return {};
     }
-    const std::optional<std::string> name =
-        analysis::callTargetName(function_, operands[0], callNames_);
-    return name.has_value() && analysis::isRegisterPreservingHelper(*name);
+    return analysis::analyzeRegisterPreservingCall(function_, operands[0], callNames_);
   }
 
   /// Cytron over the dominance frontier, per register with more than one
@@ -253,9 +251,10 @@ class SsaBuilder {
         }
         case il::OpCode::Call: {
           // A helper with a private contract (see analysis/call_abi.h) reads
-          // no argument register and destroys only the scratch pair, so the
-          // caller's own incoming arguments stay live across it.
-          const bool preserving = callsRegisterPreservingHelper(op);
+          // no argument register and destroys only its proved scratch subset,
+          // so the caller's own incoming arguments and size registers stay live.
+          const analysis::RegisterPreservingCall preserved = analyzePreservingCall(op);
+          const bool preserving = preserved.matched;
           // The calling-convention arguments are exactly the argument
           // registers' current versions; record them before the clobber
           // below, so later stages (emission) see what was passed without
@@ -285,8 +284,7 @@ class SsaBuilder {
             if (!clobbers(root)) {
               continue;
             }
-            if (preserving && !analysis::registerPreservingHelperClobbers(
-                                  function_.registers().nameOf(root))) {
+            if (preserving && !preserved.clobbersRegister(function_.registers().nameOf(root))) {
               continue;
             }
             // The result register's new version is the call's defined value:
@@ -313,6 +311,12 @@ class SsaBuilder {
           // again the moment the branch resolves to blocks in this function.
           if (!function_.targets(op).empty()) {
             break;
+          }
+          if (spRoot_.valid() && versions_.contains(spRoot_)) {
+            if (const auto delta = evalSpDelta(current(spRoot_));
+                delta.has_value() && *delta < 0) {
+              function_.op(opId).payload |= il::kIndirectBranchFrameLive;
+            }
           }
           std::vector<il::ExprId> args;
           for (const il::RegId root : argRoots_) {

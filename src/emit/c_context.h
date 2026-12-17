@@ -19,11 +19,13 @@
 #include <vector>
 
 #include "xdec/analysis/address_expr.h"
+#include "xdec/analysis/dynamic_alloca.h"
 #include "xdec/analysis/image_literals.h"
 #include "xdec/analysis/stack_frame.h"
 #include "xdec/analysis/string_store_fold.h"
 #include "xdec/analysis/variables.h"
 #include "xdec/analysis/vtable_call.h"
+#include "xdec/emit/ast.h"
 #include "xdec/emit/c_printer.h"
 #include "xdec/emit/structure.h"
 #include "xdec/il/function.h"
@@ -63,36 +65,25 @@ struct RegVar {
   uint32_t width = 64;
 };
 
-/// A `Value` substituted directly with the text of the stack slot a
-/// `analysis::findFoldableStackLoads` load reads, in place of a temporary:
-/// `var_980` where the ordinary path would have declared `t294 = var_980;`
-/// and every use of `t294` read the temporary back. `pointer` mirrors the
-/// same fact `tempFor`'s own pointer temps carry, so a use of this text in
-/// address arithmetic still casts back to an integer where it needs to (see
-/// ExprPrinter::integerOperand).
+/// A `Value` substituted directly with the stack slot a
+/// `analysis::findFoldableStackLoads` load reads, in place of a temporary.
 struct InlinedStackLoad {
-  std::string text;
+  int64_t delta = 0;
+  uint32_t width = 0;
   bool pointer = false;
 };
 
-/// A `Value` substituted with a freshly re-rendered `(*(T*)ADDR)`, for a
-/// `analysis::findFoldableMemoryLoads` load whose address is not a stack
-/// slot: unlike a stack slot, there is no fixed name to precompute at
-/// analysis time, so this carries just the address expression and width,
-/// and `ExprPrinter::value` renders the dereference itself at the point of
-/// substitution (see that function).
+/// A `Value` substituted with a freshly re-rendered `*(T*)ADDR`, for a
+/// `analysis::findFoldableMemoryLoads` load whose address is not a stack slot.
 struct InlinedMemoryLoad {
   il::ExprId address;
   uint32_t width = 0;  // bits
 };
 
-/// What printFoldedStringStore needs to print an
-/// analysis::findFoldableStringStores run as one synthesized `strcpy` line:
-/// the destination pointer, already rendered the way `CContext::
-/// addressOfLocal` would ("&var_6b"), and the decoded string, not yet
-/// C-escaped (see analysis::quoteCString).
+/// Data needed to emit an `analysis::findFoldableStringStores` run as a
+/// synthesized `strcpy(&local, "...")`.
 struct StringStoreText {
-  std::string address;
+  il::ExprId addressExpr;
   std::string text;
 };
 
@@ -124,6 +115,9 @@ class CContext {
   /// bases. Shared by field naming, address rendering and expression CSE so
   /// those consumers do not independently guess pointer provenance.
   analysis::AddressExprAnalysis addressExpressions;
+  /// Dynamic stack allocations (VLA / `alloca`) proven via dominance over
+  /// `entry(sp) - dynSize + offset` trees.
+  analysis::DynamicStackAllocs dynamicAllocs;
 
   /// Value index -> temporary name, for results that must not be re-evaluated
   /// at each use: loads, calls, intrinsics, and untracked register reads.
@@ -280,17 +274,14 @@ class CContext {
   /// discrepancy to hide behind a wrong field name -- it is a reinterpretation
   /// the listing should say out loud, anchored to the buffer it happens in.
   /// See `byteBufferView`.
-  [[nodiscard]] std::string fieldAccess(il::ExprId address, uint32_t width,
+  [[nodiscard]] HlExprPtr fieldAccessHl(il::ExprId address, uint32_t width,
                                         il::ValueId result);
 
-  /// `(*(uint32_t*)&reply->payload[16])`: a `width`-bit access `byteOffset`
-  /// bytes into a declared array of bytes. Empty unless the array really is
+  /// `*(uint32_t*)&reply->payload[0x10]`: a `width`-bit access `byteOffset`
+  /// bytes into a declared array of bytes. Null unless the array really is
   /// one of bytes, the access is wider than a byte, and the whole of it fits
-  /// inside the declared length -- an out-of-bounds or straddling read would
-  /// be exactly the disagreement between header and code that `fieldAccess`
-  /// refuses to paper over.
-  [[nodiscard]] std::string byteBufferView(const std::string& baseName,
-                                           const std::string& path,
+  /// inside the declared length.
+  [[nodiscard]] HlExprPtr byteBufferViewHl(HlExprPtr fieldExpr,
                                            const types::TypeEntry& array, uint64_t byteOffset,
                                            uint32_t width, types::TypeId baseType);
 
@@ -367,24 +358,17 @@ class CContext {
   /// `(struct timeval*)(__entry_sp + -0x10)` -- not wrong, since the slot is
   /// declared as that struct, but a needless trip through arithmetic and a
   /// cast for what is now just one named local's address.
-  [[nodiscard]] std::string addressOfLocal(il::ExprId address);
+  [[nodiscard]] HlExprPtr addressOfLocalHl(il::ExprId address);
 
   /// `var_50.tv_sec` for a `width`-bit access to the stack slot at `delta`,
-  /// when that slot is (or aliases into, see analysis::Variable::aliasBase) a
-  /// struct TypedVariables typed and the access lands on one field exactly.
-  /// Empty otherwise -- including a struct's own base slot read at some other
-  /// width than any single field, which is memoryLvalue's cast fallback to
-  /// handle, the same as it would for a local with no imported type at all.
-  [[nodiscard]] std::string localFieldAccess(int64_t delta, uint32_t width) const;
+  /// when that slot is (or aliases into) a struct TypedVariables typed and the
+  /// access lands on one field exactly. Null otherwise.
+  [[nodiscard]] HlExprPtr localFieldAccessHl(int64_t delta, uint32_t width) const;
 
-  /// The lvalue text for a `width`-bit StackSlot access at `delta`: a named
-  /// local, its aliased struct field, or a cast dereference of the local's
-  /// address -- whichever `memoryLvalue`'s own StackSlot branch would have
-  /// printed. Empty when no local was recovered there. Factored out so the
-  /// constructor's stack-load-fold prepass can compute the identical text a
-  /// folded load's one use should read instead of a temporary (see
-  /// `inlinedStackLoads`).
-  [[nodiscard]] std::string stackSlotLvalue(int64_t delta, uint32_t width) const;
+  /// Structured lvalue expression for a `width`-bit StackSlot access at
+  /// `delta`: a named local, its aliased struct field, or a cast dereference
+  /// of the local's address. Null when no local was recovered there.
+  [[nodiscard]] HlExprPtr stackSlotLvalueHl(int64_t delta, uint32_t width) const;
 
   /// Names, and on first sight declares, the variable for a full register.
   [[nodiscard]] const RegVar& registerVariable(il::RegId root);

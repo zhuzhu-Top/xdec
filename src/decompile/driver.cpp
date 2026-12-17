@@ -250,11 +250,10 @@ struct Probe {
     };
     XDEC_TRY_VOID(runFoldBurst());
 
-    // 1b. Now that SCCP inside fold-resolved-branch has folded indirect call
-    //     targets to constants, retry on-demand single-block leaf helper
-    //     inlining if unresolved indirect branches remain.
-    if (tryInlineLeafHelpers(function, engine, reader, registry, options, leafCache)) {
-      foldedAny = true;
+    // 1b. Only retry leaf helper inlining if `runFoldBurst` actually folded new
+    //     branches AND unresolved indirect branches still remain.
+    if (foldedAny && hasUnresolvedIndirectBranch(function) &&
+        tryInlineLeafHelpers(function, engine, reader, registry, options, leafCache)) {
       pass::Manager ssaMgr(options.discoveryObserver);
       configure(ssaMgr, reader, options);
       XDEC_TRY_VOID(ssaMgr.runTo(function, registry, il::Maturity::Ssa));
@@ -326,6 +325,7 @@ Result<DriverResult> decompileImpl(const spec::SpecEngine& engine, const ByteRea
     std::unique_ptr<il::Function> function;
     std::size_t entryCount = 0;
     std::size_t resolvedEdgeCount = 0;
+    bool ranDeep = false;
   };
   CachedSsa cachedSsa;
 
@@ -482,6 +482,22 @@ Result<DriverResult> decompileImpl(const spec::SpecEngine& engine, const ByteRea
 
   LeafHelperCache leafCache;
 
+  // Fast/Deep adaptive settle split:
+  //   - `isSettleFastSkipped`: skipped on the initial fast settle probe
+  //     (`stack-prop`, `const-fold-memory-post`, `ssa-post-stack` + post-discovery
+  //     passes). If fast probe finds 0 new targets/edges while unresolved branches
+  //     remain, we escalate in-place to the deep settle passes (`stack-prop`,
+  //     `const-fold-memory-post`, `ssa-post-stack`) before concluding convergence.
+  //   - `isSettleDeferredPass`: always deferred to `finish()` (post-discovery
+  //     call/DSE finalization).
+  auto isSettleDeepOnlyPass = [](std::string_view name) noexcept {
+    return name == "stack-prop" || name == "const-fold-memory-post" || name == "ssa-post-stack";
+  };
+  auto isSettleDeferredPass = [](std::string_view name) noexcept {
+    return name == "region-dse" || name == "recover-tailcall" || name == "resolve-call" ||
+           name == "recover-syscall" || name == "apply-types";
+  };
+
   // The one run whose result is returned: the whole pipeline, observed so dumps
   // land, over every entry with every proved edge already in place. When the
   // last settle pass already produced an untouched Maturity::Ssa function from
@@ -509,6 +525,20 @@ Result<DriverResult> decompileImpl(const spec::SpecEngine& engine, const ByteRea
         cachedSsa.resolvedEdgeCount == resolvedEdges &&
         options.observer == nullptr) {
       finalFn = std::move(cachedSsa.function);
+      // Run any Ssa-level passes deferred during settle before advancing past Ssa.
+      XDEC_TRY(const std::vector<pass::Pass*> ssaPlan,
+               registry.resolve(il::Maturity::Cfg, il::Maturity::Ssa));
+      std::vector<pass::Pass*> deferredSsa;
+      for (pass::Pass* p : ssaPlan) {
+        if (p->info().level == il::Maturity::Ssa && p->info().produces == il::Maturity::Ssa &&
+            (isSettleDeferredPass(p->info().name) ||
+             (!cachedSsa.ranDeep && isSettleDeepOnlyPass(p->info().name)))) {
+          deferredSsa.push_back(p);
+        }
+      }
+      if (!deferredSsa.empty()) {
+        XDEC_TRY_VOID(manager.run(*finalFn, deferredSsa));
+      }
       if (options.target > il::Maturity::Ssa) {
         XDEC_TRY(const std::vector<pass::Pass*> tail,
                  registry.resolve(il::Maturity::Ssa, options.target));
@@ -555,8 +585,20 @@ Result<DriverResult> decompileImpl(const spec::SpecEngine& engine, const ByteRea
             XDEC_TRY_VOID(manager.runTo(*finalFn, registry, il::Maturity::Ssa));
           }
         }
+        // Advance strictly past Ssa without re-running the Ssa->Ssa passes we
+        // just ran above.
+        XDEC_TRY(const std::vector<pass::Pass*> tail,
+                 registry.resolve(il::Maturity::Ssa, options.target));
+        auto firstPastSsa = std::find_if(tail.begin(), tail.end(), [](const pass::Pass* p) {
+          return p->info().produces > il::Maturity::Ssa;
+        });
+        const std::span<pass::Pass* const> remaining(
+            firstPastSsa == tail.end() ? nullptr : &*firstPastSsa,
+            static_cast<std::size_t>(tail.end() - firstPastSsa));
+        XDEC_TRY_VOID(manager.run(*finalFn, remaining));
+      } else {
+        XDEC_TRY_VOID(manager.runTo(*finalFn, registry, options.target));
       }
-      XDEC_TRY_VOID(manager.runTo(*finalFn, registry, options.target));
     }
     // The second half of the jump-table candidate defence (see
     // analysis/reachability.h): every block the candidate filtering and the
@@ -683,6 +725,7 @@ Result<DriverResult> decompileImpl(const spec::SpecEngine& engine, const ByteRea
                           report.rounds, budget,
                           obs::kv("round", report.rounds, "settle", settle + 1, "blocks",
                                   lifted->function->blockCount(), "entries", entries.size()));
+      bool ranDeepThisSettle = false;
       {
         pass::Manager manager(options.discoveryObserver);
         configure(manager, reader, options);
@@ -690,9 +733,25 @@ Result<DriverResult> decompileImpl(const spec::SpecEngine& engine, const ByteRea
         // over them; see the header for why doing it after would be too late.
         XDEC_TRY_VOID(manager.runTo(*lifted->function, registry, il::Maturity::Cfg));
         applyResolutions(*lifted->function, resolved);
-        XDEC_TRY_VOID(manager.runTo(*lifted->function, registry, il::Maturity::Ssa));
-        if (tryInlineLeafHelpers(*lifted->function, engine, reader, registry, options, leafCache)) {
-          XDEC_TRY_VOID(manager.runTo(*lifted->function, registry, il::Maturity::Ssa));
+        auto runSettleSsa = [&](bool includeDeep) -> Result<void> {
+          XDEC_TRY(const std::vector<pass::Pass*> plan,
+                   registry.resolve(il::Maturity::Cfg, il::Maturity::Ssa));
+          std::vector<pass::Pass*> filtered;
+          filtered.reserve(plan.size());
+          for (pass::Pass* p : plan) {
+            if (p->info().level == il::Maturity::Ssa && p->info().produces == il::Maturity::Ssa) {
+              if (isSettleDeferredPass(p->info().name)) continue;
+              if (!includeDeep && isSettleDeepOnlyPass(p->info().name)) continue;
+            }
+            filtered.push_back(p);
+          }
+          XDEC_TRY_VOID(manager.run(*lifted->function, filtered));
+          return ok();
+        };
+        XDEC_TRY_VOID(runSettleSsa(/*includeDeep=*/false));
+        if (hasUnresolvedIndirectBranch(*lifted->function) &&
+            tryInlineLeafHelpers(*lifted->function, engine, reader, registry, options, leafCache)) {
+          XDEC_TRY_VOID(runSettleSsa(/*includeDeep=*/false));
         }
       }
 
@@ -704,6 +763,31 @@ Result<DriverResult> decompileImpl(const spec::SpecEngine& engine, const ByteRea
                  probe.run(*lifted->function, engine, reader, registry, options, leafCache));
         probeChanged = mutated;
         probeSpan.set("discoveries", probe.discoveries.size());
+      }
+
+      // Escalate in-place to deep settle passes (`stack-prop` + `const-fold-memory-post`
+      // + `ssa-post-stack`) ONLY if the fast probe found no new targets/edges while
+      // unresolved indirect branches still remain.
+      if (probe.discoveries.empty() && probe.pending.empty() &&
+          hasUnresolvedIndirectBranch(*lifted->function)) {
+        ranDeepThisSettle = true;
+        pass::Manager manager(options.discoveryObserver);
+        configure(manager, reader, options);
+        XDEC_TRY(const std::vector<pass::Pass*> plan,
+                 registry.resolve(il::Maturity::Cfg, il::Maturity::Ssa));
+        std::vector<pass::Pass*> deepOnly;
+        for (pass::Pass* p : plan) {
+          if (p->info().level == il::Maturity::Ssa && p->info().produces == il::Maturity::Ssa &&
+              isSettleDeepOnlyPass(p->info().name)) {
+            deepOnly.push_back(p);
+          }
+        }
+        if (!deepOnly.empty()) {
+          XDEC_TRY_VOID(manager.run(*lifted->function, deepOnly));
+          XDEC_TRY(const bool deepMutated,
+                   probe.run(*lifted->function, engine, reader, registry, options, leafCache));
+          probeChanged |= deepMutated;
+        }
       }
 
       const std::size_t liftedFrom = entries.size();  // before this pass's finds
@@ -723,29 +807,52 @@ Result<DriverResult> decompileImpl(const spec::SpecEngine& engine, const ByteRea
       // one stands still.
       const Resolutions found = harvest(*lifted->function);
       std::size_t passEdges = absorb(resolved, found);
-      passEdges += absorb(resolved, probe.pending);
-      for (const auto& [branchVa, tightVas] : probe.tightened) {
-        resolved[branchVa] = tightVas;
+      for (const auto& [branchVa, pendingVas] : probe.pending) {
+        if (probe.tightened.contains(branchVa)) continue;
+        std::vector<uint64_t>& mine = resolved[branchVa];
+        for (const uint64_t va : pendingVas) {
+          if (std::find(mine.begin(), mine.end(), va) == mine.end()) {
+            mine.push_back(va);
+            ++passEdges;
+          }
+        }
       }
-      if (!probe.tightened.empty()) {
-        // Tightening pruned bogus jump-table edges; re-lift on the next round
-        // so downstream SSA/SCCP sees the cleaner CFG and can resolve newly
-        // exposed constants.
-        foundEdges += probe.tightened.size();
+      std::size_t tightenedChanged = 0;
+      for (const auto& [branchVa, tightVas] : probe.tightened) {
+        std::vector<uint64_t> sortedNew = tightVas;
+        std::sort(sortedNew.begin(), sortedNew.end());
+        sortedNew.erase(std::unique(sortedNew.begin(), sortedNew.end()), sortedNew.end());
+        auto it = resolved.find(branchVa);
+        bool differs = (it == resolved.end());
+        if (!differs) {
+          std::vector<uint64_t> sortedOld = it->second;
+          std::sort(sortedOld.begin(), sortedOld.end());
+          sortedOld.erase(std::unique(sortedOld.begin(), sortedOld.end()), sortedOld.end());
+          differs = (sortedOld != sortedNew);
+        }
+        if (differs) {
+          resolved[branchVa] = std::move(sortedNew);
+          ++tightenedChanged;
+        }
+      }
+      if (tightenedChanged > 0) {
+        // Tightening genuinely pruned bogus jump-table edges; re-lift on the
+        // next round so downstream SSA/SCCP sees the cleaner CFG.
+        foundEdges += tightenedChanged;
       }
       resolvedEdges += passEdges;
       foundEdges += passEdges;
       XDEC_LOG_INFO(driverLog(),
                     "round {} pass {}: {} block(s) from {} entr(ies), {} branch(es) "
-                    "resolved, {} new address(es), {} new edge(s)",
+                    "resolved, {} new address(es), {} new edge(s), {} tightened",
                     report.rounds, settle + 1, lifted->function->blockCount(), liftedFrom,
-                    found.size(), passNew, passEdges);
+                    found.size(), passNew, passEdges, tightenedChanged);
       settleSpan.set("new_addresses", passNew);
       settleSpan.set("new_edges", passEdges);
       if (passNew == 0) {
-        if (!probeChanged && passEdges == 0) {
+        if (passEdges == 0 && tightenedChanged == 0) {
           cachedSsa = CachedSsa{std::move(lifted->function), liftedEntryCount,
-                                liftedResolvedEdges};
+                                liftedResolvedEdges, ranDeepThisSettle};
         }
         // Nothing this pass admitted needs lifting; another pass over the
         // same blocks would just re-derive what this one already proved.

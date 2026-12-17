@@ -18,12 +18,24 @@
 // runtime functions that are documented to never return.
 #pragma once
 
+#include <cstdint>
 #include <string_view>
+#include <unordered_map>
 
 #include "xdec/analysis/plt_stub.h"
 #include "xdec/support/reader.h"
 
+namespace xdec::spec {
+class SpecEngine;
+}
+
 namespace xdec::analysis {
+
+/// Memoises `isProvablyNoreturnTarget` verdicts across a single lift or pass
+/// run so hot panic/canary-fail callees are proven at most once.
+struct NoreturnCache {
+  std::unordered_map<uint64_t, bool> results;
+};
 
 /// Whether `name` is a widely used C runtime / libc entry point documented to
 /// never return control to its caller. Deliberately a short, conservative
@@ -42,5 +54,19 @@ namespace xdec::analysis {
 /// already has.
 [[nodiscard]] bool isNoreturnCallTarget(uint64_t target, const ByteReader& reader,
                                        const MemoryFacts& facts);
+
+/// Provably sound static non-termination check for statically linked /
+/// stripped binaries (no PLT/import metadata).
+///
+/// Returns true iff `isNoreturnCallTarget` holds OR a bounded direct-CFG
+/// exploration from `target` proves that *every* reachable execution path
+/// terminates in `FlowKind::Unreachable` (e.g. `brk`), calls a proven
+/// noreturn callee, or enters a closed loop with no exit — never reaching a
+/// `Return`, `IndirectBranch`, `Unknown` instruction, unmapped address, or the
+/// exploration budget. Zero heuristics: any uncertain path immediately returns
+/// false.
+[[nodiscard]] bool isProvablyNoreturnTarget(const spec::SpecEngine& engine, uint64_t target,
+                                            const ByteReader& reader, const MemoryFacts& facts,
+                                            NoreturnCache* cache = nullptr);
 
 }  // namespace xdec::analysis

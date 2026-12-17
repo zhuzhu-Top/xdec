@@ -474,4 +474,66 @@ TEST_CASE("dce stays correct and fast when many ops share one subexpression",
   CHECK(writesToX2 == 1);
 }
 
+TEST_CASE("FlagBit over Add/AddCarry/SubCarry lowers bit-exactly to integer comparisons",
+          "[passes][local][flags]") {
+  Fixture f;
+  const ExprId a = f.read(f.x0);
+  const ExprId b = f.read(f.x1);
+  const ExprId cIn = f.function.binary(ExprOp::CmpNe, f.read(f.x2), f.constant(0));
+
+  const std::array<ExprId, 3> ops{a, b, cIn};
+  const ExprId addCarryFlags = f.function.flagDef(il::FlagOp::AddCarry, 64, ops);
+  const ExprId subCarryFlags = f.function.flagDef(il::FlagOp::SubCarry, 64, ops);
+
+  const ExprId cOutAdd = f.function.cast(
+      ExprOp::ZExt, Type::integer(64),
+      f.function.flagBitOf(addCarryFlags, il::FlagBitIndex::Carry));
+  const ExprId cOutSub = f.function.cast(
+      ExprOp::ZExt, Type::integer(64),
+      f.function.flagBitOf(subCarryFlags, il::FlagBitIndex::Carry));
+
+  f.write(f.x0, cOutAdd);
+  f.write(f.x1, cOutSub);
+  f.finish();
+
+  auto evalPair = [&](uint64_t va, uint64_t vb, uint64_t vc) {
+    il::Interpreter interp(f.function);
+    interp.writeRegister(f.x0, ConcreteValue{va, 0});
+    interp.writeRegister(f.x1, ConcreteValue{vb, 0});
+    interp.writeRegister(f.x2, ConcreteValue{vc, 0});
+    REQUIRE(interp.runBlock(f.function.entryBlock()).stop == il::ExecStop::Return);
+    return std::pair{interp.readRegister(f.x0).lo, interp.readRegister(f.x1).lo};
+  };
+
+  const std::vector<std::tuple<uint64_t, uint64_t, uint64_t>> vectors = {
+      {0, 0, 0},
+      {0, 0, 1},
+      {~uint64_t{0}, 0, 1},
+      {~uint64_t{0}, 1, 0},
+      {~uint64_t{0}, ~uint64_t{0}, 1},
+      {5, 5, 0},
+      {5, 5, 1},
+      {5, 6, 1},
+      {6, 5, 0},
+  };
+  std::vector<std::pair<uint64_t, uint64_t>> expected;
+  for (const auto& [va, vb, vc] : vectors) {
+    expected.push_back(evalPair(va, vb, vc));
+  }
+
+  REQUIRE(xdec::passes::foldFlagConditions(f.function));
+  REQUIRE(verifiesClean(f.function));
+
+  // Verify no FlagBit or FlagDef remains in the lowered operands.
+  for (const il::OpId opId : f.function.block(f.block).ops) {
+    for (const il::ExprId operand : f.function.operands(f.function.op(opId))) {
+      CHECK(f.function.expr(operand).op != ExprOp::FlagBit);
+    }
+  }
+  for (std::size_t i = 0; i < vectors.size(); ++i) {
+    const auto& [va, vb, vc] = vectors[i];
+    CHECK(evalPair(va, vb, vc) == expected[i]);
+  }
+}
+
 }  // namespace

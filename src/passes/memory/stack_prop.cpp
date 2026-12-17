@@ -812,6 +812,13 @@ class StackProp {
     if (toRemove.empty()) {
       return false;
     }
+    // Single-pass cycle-safe transitive substitution so chains forwarded in
+    // arbitrary block-ID order resolve completely without risking exponential
+    // blowup on self-referential Phi cycles.
+    TransitiveSubst transitive;
+    for (const auto& [vid, repl] : subst.entries()) {
+      transitive.set(vid, repl);
+    }
     for (const il::BlockId blockId : function_.blockHandles()) {
       for (const il::OpId opId : function_.block(blockId).ops) {
         const auto operands = function_.operands(function_.op(opId));
@@ -821,7 +828,7 @@ class StackProp {
         std::vector<il::ExprId> rewritten(operands.begin(), operands.end());
         bool touched = false;
         for (il::ExprId& operand : rewritten) {
-          const il::ExprId next = subst.apply(function_, operand);
+          const il::ExprId next = transitive.apply(function_, operand);
           touched |= next != operand;
           operand = next;
         }

@@ -11,6 +11,7 @@
 #include <span>
 #include <stdexcept>
 #include <string>
+#include <unordered_map>
 #include <vector>
 
 #include "xdec/devirt/memory.h"
@@ -28,6 +29,8 @@ class SpecEngine;
 }
 
 namespace xdec::analysis {
+class LazyTableIndex;
+class WriteFreeDataIndex;
 class CallSiteFacts;
 }
 
@@ -137,21 +140,33 @@ class PyImage {
   [[nodiscard]] py::bytes readBytes(uint64_t va, std::size_t size) const;
   [[nodiscard]] std::optional<std::string> symbolAt(uint64_t va) const;
   [[nodiscard]] std::optional<uint64_t> findSymbol(const std::string& name) const;
-  [[nodiscard]] std::shared_ptr<PyLayeredMemory> makeLayeredMemory() const;
+  [[nodiscard]] std::shared_ptr<PyLayeredMemory> makeLayeredMemory(
+      bool foldWriteFreeData = false, bool bindSymbolicImports = false) const;
+  [[nodiscard]] std::unordered_map<uint64_t, std::string> symbolicImportMap() const;
+  [[nodiscard]] bool isWriteFreeData(uint64_t va, uint64_t size = 8) const;
   [[nodiscard]] std::shared_ptr<PyFunctionBox> lift(
       uint64_t entryVa, const std::vector<uint64_t>& extraEntries = {});
   [[nodiscard]] PyDecompileResult decompile(
       uint64_t entryVa, bool structuredExprs = true, bool allowUnresolved = true,
       unsigned maxRounds = 8, uint64_t maxSpan = 0, bool captureAst = true,
-      const std::shared_ptr<xdec::analysis::CallSiteFacts>& callsiteFacts = nullptr);
+      const std::shared_ptr<xdec::analysis::CallSiteFacts>& callsiteFacts = nullptr,
+      const std::shared_ptr<PyLayeredMemory>& memory = nullptr,
+      bool foldWriteFreeData = true);
   [[nodiscard]] std::shared_ptr<xdec::decompile::ProgramAnalysisResult> analyzeProgram(
       const std::vector<uint64_t>& roots, std::size_t maxFunctions = 128, unsigned maxDepth = 6,
       unsigned perFunctionRounds = 4);
   [[nodiscard]] std::vector<uint64_t> discoverRoots() const;
 
  private:
+  [[nodiscard]] std::shared_ptr<const xdec::analysis::WriteFreeDataIndex>
+  ensureWriteFreeData() const;
+  [[nodiscard]] std::shared_ptr<const xdec::analysis::LazyTableIndex>
+  ensureLazyTables() const;
+
   std::shared_ptr<xdec::binary::BinaryImage> image_;
-  std::unique_ptr<xdec::spec::SpecEngine> engine_;
+  mutable std::unique_ptr<xdec::spec::SpecEngine> engine_;
+  mutable std::shared_ptr<const xdec::analysis::WriteFreeDataIndex> writeFreeData_;
+  mutable std::shared_ptr<const xdec::analysis::LazyTableIndex> lazyTables_;
 };
 
 // Domain module registration entry points.
@@ -160,6 +175,7 @@ void bindAst(py::module_& m);
 void bindAnalysis(py::module_& m);
 void bindDevirt(py::module_& m);
 void bindImage(py::module_& m);
+void bindDex(py::module_& m);
 void bindExec(py::module_& m);
 
 }  // namespace xdec::pybind

@@ -6,7 +6,7 @@
 #include <format>
 
 #include "address_render.h"
-#include "c_stmt.h"
+#include "dead_ops.h"
 #include "xdec/analysis/emit_redundancy.h"
 #include "xdec/analysis/import_callee.h"
 #include "xdec/analysis/typed_variables.h"
@@ -36,6 +36,12 @@ CContext::CContext(const il::Function& theFunction, const analysis::VariableTabl
                   ? collectDeadOps(theFunction, theFrame, theVariables, *theStructured.root,
                                    theOptions)
                   : std::unordered_set<uint32_t>{}) {
+  if (options.dominators != nullptr) {
+    dynamicAllocs = analysis::DynamicStackAllocs::analyze(function, frame, *options.dominators);
+  } else {
+    const analysis::Dominators doms = analysis::Dominators::compute(function);
+    dynamicAllocs = analysis::DynamicStackAllocs::analyze(function, frame, doms);
+  }
   if (options.types != nullptr) {
     binder_.emplace(*options.types, [this](uint64_t va) {
       const SymbolRef symbol = symbolAt(va);
@@ -67,13 +73,12 @@ CContext::CContext(const il::Function& theFunction, const analysis::VariableTabl
   const analysis::EmitRedundancyPrep prep = analysis::prepareEmitRedundancy(
       function, frame, variables, std::move(deadOps),
       [&](uint32_t opIndex, const analysis::FoldableStackLoad& load) {
-        std::string text = stackSlotLvalue(load.delta, load.width);
-        if (text.empty()) {
+        if (!stackSlotLvalueHl(load.delta, load.width)) {
           return false;  // no local recovered at this slot; leave the ordinary temp path
         }
         const analysis::Variable* local = variables.localAt(load.delta);
         const bool pointer = local != nullptr && local->type.pointerDepth > 0;
-        stackLoadTexts.emplace(opIndex, InlinedStackLoad{std::move(text), pointer});
+        stackLoadTexts.emplace(opIndex, InlinedStackLoad{load.delta, load.width, pointer});
         return true;
       });
   deadOps = prep.deadOps;
@@ -108,15 +113,15 @@ CContext::CContext(const il::Function& theFunction, const analysis::VariableTabl
       continue;  // the run's first Store is already dead for some other reason
     }
     const il::Op& firstStore = function.op(il::OpId{opIndex});
-    std::string address = addressOfLocal(function.operands(firstStore)[0]);
-    if (address.empty()) {
+    const il::ExprId addrExpr = function.operands(firstStore)[0];
+    if (!addressOfLocalHl(addrExpr)) {
       continue;
     }
     for (const uint32_t continuation : candidate.continuationOps) {
       deadOps.insert(continuation);
     }
     foldableStringStores.emplace(opIndex,
-                                 StringStoreText{std::move(address), std::move(candidate.text)});
+                                 StringStoreText{addrExpr, std::move(candidate.text)});
   }
 }
 
@@ -304,30 +309,33 @@ bool CContext::valueIsPointer(il::ValueId value) const {
   return entry != nullptr && entry->kind == types::TypeKind::Pointer;
 }
 
-std::string CContext::byteBufferView(const std::string& baseName, const std::string& path,
+HlExprPtr CContext::byteBufferViewHl(HlExprPtr fieldExpr,
                                      const types::TypeEntry& array, uint64_t byteOffset,
                                      uint32_t width, types::TypeId baseType) {
   const types::TypeDatabase& database = *options.types;
   const types::TypeEntry* element = database.get(database.resolveTypedef(array.element));
   if (element == nullptr || element->kind != types::TypeKind::Int || element->bitWidth != 8) {
-    return {};  // only a buffer of bytes has no element worth naming
+    return nullptr;  // only a buffer of bytes has no element worth naming
   }
   if (width <= 8 || width % 8 != 0) {
-    return {};
+    return nullptr;
   }
   const uint64_t bytes = width / 8;
   if (array.arrayLength == types::kUnknownArrayLength ||
       byteOffset + bytes > array.arrayLength) {
-    return {};  // straddles the end: the header and the code disagree
+    return nullptr;  // straddles the end: the header and the code disagree
   }
   (void)spell(baseType);
-  return std::format("(*({}*)&{}->{}[0x{:x}])", intType(width), baseName, path, byteOffset);
+  return HlExpr::makeDeref(
+      intType(width),
+      HlExpr::makeAddressOf(
+          HlExpr::makeIndex(std::move(fieldExpr), HlExpr::makeConst(byteOffset))));
 }
 
-std::string CContext::fieldAccess(il::ExprId address, uint32_t width,
+HlExprPtr CContext::fieldAccessHl(il::ExprId address, uint32_t width,
                                   il::ValueId result) {
   if (!binder_) {
-    return {};
+    return nullptr;
   }
   Displacement at = split(function, address);
   if (const std::optional<analysis::AddressExpr> proven =
@@ -348,20 +356,17 @@ std::string CContext::fieldAccess(il::ExprId address, uint32_t width,
     const analysis::Variable* arg =
         variables.argumentFor(il::RegId{static_cast<uint32_t>(base.immediate)});
     if (arg == nullptr) {
-      return {};
+      return nullptr;
     }
     baseName = argumentName(*arg);
     baseType = argumentType(*arg);
   } else if (base.op == il::ExprOp::Value) {
-    // A load's result is named through tempNames rather than the variable
-    // table (see Assembler::nameResultTemps), and a load is exactly what the
-    // interesting base is here: the pointer field read one hop earlier.
     const il::ValueId value{static_cast<uint32_t>(base.immediate)};
     const std::string* named = tempFor(value);
     if (named == nullptr) {
       const analysis::Variable* temp = variables.tempFor(value);
       if (temp == nullptr) {
-        return {};
+        return nullptr;
       }
       baseName = temp->name;
     } else {
@@ -369,29 +374,29 @@ std::string CContext::fieldAccess(il::ExprId address, uint32_t width,
     }
     baseType = typeOfValue(value);
   } else {
-    return {};
+    return nullptr;
   }
 
   const types::TypeDatabase& database = *options.types;
   const types::TypeEntry* record = binder_->pointeeRecord(baseType);
   if (record == nullptr) {
-    return {};
+    return nullptr;
   }
 
   const types::TypeEntry* pointer =
       database.get(database.resolveTypedef(baseType));
   if (pointer == nullptr || pointer->kind != types::TypeKind::Pointer) {
-    return {};
+    return nullptr;
   }
   types::TypeDatabase::FieldPath field =
       database.fieldAt(pointer->element, at.offset, width);
   if (!field.found()) {
-    return {};
+    return nullptr;
   }
 
-  std::string path;
-  for (const std::string& name : field.names) {
-    path += path.empty() ? name : "." + name;
+  HlExprPtr cur = HlExpr::makeVar(std::move(baseName));
+  for (std::size_t i = 0; i < field.names.size(); ++i) {
+    cur = HlExpr::makeMember(std::move(cur), field.names[i], /*arrow=*/i == 0);
   }
   types::TypeId accessedType = field.type;
   const types::TypeEntry* accessed =
@@ -400,42 +405,32 @@ std::string CContext::fieldAccess(il::ExprId address, uint32_t width,
     const std::optional<uint64_t> elementSize =
         database.sizeOf(accessed->element);
     if (!elementSize.has_value() || *elementSize == 0) {
-      return {};
+      return nullptr;
     }
     if (*elementSize * 8 != width) {
-      // A wider access inside a byte buffer: the header described wire bytes
-      // (a MIG descriptor, a packed payload) and the machine read an integer
-      // out of them. No element names that, but the buffer does, and saying
-      // which byte of which field is being reinterpreted beats an offset from
-      // the object's own head that the reader has to subtract by hand.
-      return byteBufferView(baseName, path, *accessed, field.remainder, width,
-                            baseType);
+      return byteBufferViewHl(std::move(cur), *accessed, field.remainder, width, baseType);
     }
     if (field.remainder % *elementSize != 0) {
-      return {};
+      return nullptr;
     }
     const uint64_t index = field.remainder / *elementSize;
     if (accessed->arrayLength != types::kUnknownArrayLength &&
         index >= accessed->arrayLength) {
-      return {};
+      return nullptr;
     }
-    path += std::format("[0x{:x}]", index);
+    cur = HlExpr::makeIndex(std::move(cur), HlExpr::makeConst(index));
     accessedType = accessed->element;
     field.remainder = 0;
   }
   const std::optional<uint64_t> size = database.sizeOf(accessedType);
   if (field.remainder != 0 || !size.has_value() || *size * 8 != width) {
-    return {};  // a covering field is not enough: the access must name one
-                // complete field/element rather than span wire-layout bytes
+    return nullptr;
   }
-  // Only a pointer is carried forward. Reading an `int32_t` field says
-  // nothing further about the value that is worth changing a declaration
-  // for; reading an `EvalNode*` one is what makes the next hop nameable.
   if (result.valid() && binder_->pointeeRecord(accessedType) != nullptr) {
     valueTypes.emplace(result.index(), accessedType);
   }
   (void)spell(baseType);
-  return std::format("{}->{}", baseName, path);
+  return cur;
 }
 
 std::string CContext::spell(types::TypeId id) {
@@ -531,75 +526,84 @@ std::string CContext::positionalArgumentName(int position) const {
                                       : std::format("a{}", position);
 }
 
-std::string CContext::localFieldAccess(int64_t delta, uint32_t width) const {
+HlExprPtr CContext::localFieldAccessHl(int64_t delta, uint32_t width) const {
   const analysis::Variable* local = variables.localAt(delta);
   if (local == nullptr) {
-    return {};
+    return nullptr;
   }
   if (local->aliasBase.has_value()) {
     if (local->type.width != width) {
-      return {};
+      return nullptr;
     }
     const analysis::Variable* base = variables.localAt(*local->aliasBase);
-    return base == nullptr ? std::string{}
-                           : std::format("{}.{}", base->name, local->aliasField);
+    if (base == nullptr) {
+      return nullptr;
+    }
+    HlExprPtr cur = HlExpr::makeVar(base->name);
+    std::string_view rest = local->aliasField;
+    while (!rest.empty()) {
+      const std::size_t dot = rest.find('.');
+      const std::string_view seg = dot == std::string_view::npos ? rest : rest.substr(0, dot);
+      cur = HlExpr::makeMember(std::move(cur), std::string{seg}, /*arrow=*/false);
+      if (dot == std::string_view::npos) {
+        break;
+      }
+      rest.remove_prefix(dot + 1);
+    }
+    return cur;
   }
   if (!local->importedType.has_value()) {
-    return {};
+    return nullptr;
   }
   const types::TypeDatabase& database = *options.types;
   const types::TypeDatabase::FieldPath field = database.fieldAt(*local->importedType, 0);
   if (!field.found() || field.remainder != 0 ||
       database.sizeOf(field.type).value_or(0) * 8 != width) {
-    return {};
+    return nullptr;
   }
-  std::string path;
+  HlExprPtr cur = HlExpr::makeVar(local->name);
   for (const std::string& name : field.names) {
-    path += path.empty() ? name : "." + name;
+    cur = HlExpr::makeMember(std::move(cur), name, /*arrow=*/false);
   }
-  return std::format("{}.{}", local->name, path);
+  return cur;
 }
 
-std::string CContext::stackSlotLvalue(int64_t delta, uint32_t width) const {
-  if (std::string field = localFieldAccess(delta, width); !field.empty()) {
+HlExprPtr CContext::stackSlotLvalueHl(int64_t delta, uint32_t width) const {
+  if (HlExprPtr field = localFieldAccessHl(delta, width)) {
     return field;
   }
   const analysis::Variable* local = variables.localAt(delta);
   if (local == nullptr) {
-    return {};
+    return nullptr;
   }
   if (local->aliasBase.has_value()) {
-    // An aliased local has no declaration of its own (see c_printer.cpp's
-    // declarations), so an access at some other width than the field it
-    // stands for has to be reached through the base struct's address rather
-    // than by name.
     const analysis::Variable* base = variables.localAt(*local->aliasBase);
-    return base == nullptr ? std::string{}
-                           : std::format("(*({}*)((uint8_t*)&{} + {}))", intType(width),
-                                          base->name, delta - *local->aliasBase);
+    if (base == nullptr) {
+      return nullptr;
+    }
+    const int64_t off = delta - *local->aliasBase;
+    HlExprPtr basePtr =
+        HlExpr::makeCast("uint8_t*", HlExpr::makeAddressOf(HlExpr::makeVar(base->name)));
+    HlExprPtr addr =
+        off == 0 ? std::move(basePtr)
+                 : HlExpr::makeBinary(off > 0 ? "+" : "-", std::move(basePtr),
+                                      HlExpr::makeConst(static_cast<uint64_t>(off > 0 ? off : -off)));
+    return HlExpr::makeDeref(intType(width), std::move(addr));
   }
   if (local->type.width == width) {
-    // Bare name whether or not the slot has been recognised as a pointer
-    // (see analysis::VariableTable's stack-slot pointer refinement): a
-    // pointer-typed local read at its own width already denotes the address
-    // it holds, no deref-through-cast needed.
-    return local->name;
+    return HlExpr::makeVar(local->name);
   }
-  return std::format("(*({}*)(&{}))", intType(width), local->name);
+  return HlExpr::makeDeref(intType(width), HlExpr::makeAddressOf(HlExpr::makeVar(local->name)));
 }
 
-std::string CContext::addressOfLocal(il::ExprId address) {
-  // Global and Other addresses are never this renderer's business to guess
-  // at from here -- checked before AddressRenderer even sees the
-  // expression, so this stays exactly as safe as it always was for every
-  // caller that expects "" for anything but a recovered local's own slot.
+HlExprPtr CContext::addressOfLocalHl(il::ExprId address) {
   if (frame.classify(address).kind != analysis::AddressKind::StackSlot) {
-    return {};
+    return nullptr;
   }
-  if (const auto rendered = AddressRenderer(*this).render(address, AddressRole::AddressOf, 0)) {
-    return rendered->text;
+  if (auto rendered = AddressRenderer(*this).render(address, AddressRole::AddressOf, 0)) {
+    return std::move(rendered->expr);
   }
-  return {};
+  return nullptr;
 }
 
 bool CContext::argumentIsPointer(const analysis::Variable& variable) const {

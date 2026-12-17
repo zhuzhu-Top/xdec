@@ -56,6 +56,12 @@ class RecoverSyscall final : public pass::FunctionPass {
       return false;
     }
 
+    uint64_t imm16 = 0;
+    if (function.asConstantThroughCasts(operands[kSyscallImmOperand], imm16) && imm16 != 0) {
+      annotateOnce(function, opId, std::format("svc #{:#x}", imm16));
+      return false;
+    }
+
     uint64_t number = 0;
     // A zero-extended `mov w8, #nr` or a thunk's truncated parameter is still
     // the same syscall, so the number is read through those adjustments.

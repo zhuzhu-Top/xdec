@@ -65,8 +65,7 @@ struct TargetProfile {
   std::vector<EntryRegOffset> entryRegOffsets;
   /// Entry registers this platform can name as a fixed value with no
   /// companion image at all -- x28's kernel-handoff residue, measured as "0"
-  /// on every device this project has tried (see docs/20 §7.4). A sidecar's
-  /// own literal for the same register overrides this per binary.
+  /// on every device this project has tried (see docs/20 §7.4).
   std::unordered_map<std::string, uint64_t> entryRegLiterals;
 };
 

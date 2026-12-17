@@ -374,6 +374,34 @@ TEST_CASE("a branch through a writable global pointer slot is a tail call",
   CHECK(tail.note.starts_with("tail call through a writable global pointer"));
 }
 
+TEST_CASE("indirect branch through a pointer returned by a Call is a tail call",
+          "[passes][tailcall]") {
+  // 0x1000: bl 0x1100; ldr x16, [x0]; br x16
+  // 0x1100: ret
+  Space space;
+  space.word(0x1000, 0x94000040u);  // bl +0x100 -> 0x1100
+  space.word(0x1004, ldr(16, 0));   // ldr x16, [x0]
+  space.word(0x1008, br(16));       // br x16
+  space.word(0x1100, 0xd65f03c0u);  // ret
+
+  const Ran ran = run(space, Maturity::Ssa, /*boundSlot=*/false, /*withImmutableTest=*/true);
+  const TailCall tail = expectTailCall(ran);
+  CHECK(tail.note.starts_with("tail call through a pointer the caller passed in"));
+}
+
+TEST_CASE("scalar load from an external unmapped pointer address is a tail call",
+          "[passes][tailcall]") {
+  // 0x1000: movz x9, #0x9000 (not mapped in Space); ldr x8, [x9]; br x8
+  Space space;
+  space.word(0x1000, movImm(9, 0x9000));
+  space.word(0x1004, ldr(8, 9));
+  space.word(0x1008, br(8));
+
+  const Ran ran = run(space, Maturity::Ssa, /*boundSlot=*/false, /*withImmutableTest=*/true);
+  const TailCall tail = expectTailCall(ran);
+  CHECK(tail.note.starts_with("tail call through a writable global pointer"));
+}
+
 // Built-in passes must carry no per-run mutable instance state so even a
 // shared pass::Registry stays data-race free under concurrent worker threads.
 TEST_CASE("builtin pipeline is thread-safe when shared across concurrent workers",
@@ -420,4 +448,35 @@ TEST_CASE("builtin pipeline is thread-safe when shared across concurrent workers
     th.join();
   }
   CHECK(failures.load() == 0);
+}
+
+TEST_CASE("an indirect branch with an unrestored stack frame is never rewritten as a tail call",
+          "[passes][recover-tailcall]") {
+  // sub sp, sp, #0x40; stp x29, x30, [sp, #0x30]; br x0
+  // `sp` is still shifted below entry(sp) at `br x0`, so it is architecturally
+  // an intra-function dispatch rather than an inter-function tail call.
+  Space space;
+  space.word(0x1000, 0xd10103ffu);  // sub sp, sp, #0x40
+  space.word(0x1004, 0xa9037bfdu);  // stp x29, x30, [sp, #48]
+  space.word(0x1008, 0xd61f0000u);  // br x0
+
+  auto lifted = xdec::spec::liftFunction(engine(), space.reader(), Space::kCode);
+  REQUIRE(lifted);
+  xdec::pass::Registry registry;
+  xdec::passes::registerBuiltinPasses(registry);
+  xdec::pass::Manager manager;
+  manager.setImage(space.reader());
+  manager.setMemoryFacts(Space::facts(false, true));
+  manager.setSealUnresolvedBranches(true);
+  REQUIRE(manager.runTo(*lifted->function, registry, Maturity::Vars));
+
+  unsigned callOps = 0;
+  for (const il::BlockId bid : lifted->function->blockHandles()) {
+    for (const il::OpId oid : lifted->function->block(bid).ops) {
+      if (lifted->function->op(oid).code == OpCode::Call) {
+        ++callOps;
+      }
+    }
+  }
+  CHECK(callOps == 0);
 }

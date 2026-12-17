@@ -459,4 +459,17 @@ TEST_CASE("fairplayd vector coverage rules execute lane-accurate semantics",
     CHECK(memory.read(0x2000, 4)->lo == 0x44332211);
     CHECK(interpreter.readRegister(reg(function, "x29")).lo == 0x2020);
   }
+
+  SECTION("REV32 byte-swaps each 32-bit lane independently") {
+    // 0x6e200800 = rev32 v0.16b, v0.16b
+    xdec::il::Function function = lift(0x6e200800);
+    xdec::il::Interpreter interpreter{function};
+    interpreter.writeRegister(reg(function, "q0"),
+                              {0x0706050403020100ULL, 0x0f0e0d0c0b0a0908ULL});
+    REQUIRE(interpreter.runBlock(function.entryBlock()).stop ==
+            xdec::il::ExecStop::Return);
+    const auto out = interpreter.readRegister(reg(function, "q0"));
+    CHECK(out.lo == 0x0405060700010203ULL);
+    CHECK(out.hi == 0x0c0d0e0f08090a0bULL);
+  }
 }

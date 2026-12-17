@@ -96,7 +96,7 @@ TEST_CASE("a scalar load with one fresh reader prints the local's name, not a te
   CHECK(occurrences(text, "var_984") >= 1);
   // No temporary ever holds the reloaded value.
   CHECK(occurrences(text, "= var_984;") == 0);
-  CHECK(occurrences(text, "(var_984 + 0x1)") == 1);
+  CHECK(occurrences(text, "var_984 + 0x1") == 1);
 }
 
 TEST_CASE("a load whose only reader is a store's address promotes the slot to a pointer",
@@ -139,6 +139,6 @@ TEST_CASE("two live readers of one load in the same block both name the local di
   // Both sinks name the local directly; no temp ever holds the reload.
   CHECK(occurrences(text, "= var_10;") == 2);   // each sink names the local directly
   CHECK(occurrences(text, "t0 = var_10;") == 0);
-  CHECK(occurrences(text, "(*(uint32_t*)(0x9000)) = var_10;") == 1);
-  CHECK(occurrences(text, "(*(uint32_t*)(0x9008)) = var_10;") == 1);
+  CHECK(occurrences(text, "*(uint32_t*)0x9000 = var_10;") == 1);
+  CHECK(occurrences(text, "*(uint32_t*)0x9008 = var_10;") == 1);
 }

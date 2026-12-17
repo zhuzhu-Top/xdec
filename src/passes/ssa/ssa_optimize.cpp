@@ -99,10 +99,38 @@ class SsaOptimize final : public pass::FunctionPass {
   }
 };
 
+class SsaFastOptimize final : public pass::FunctionPass {
+ public:
+  explicit SsaFastOptimize(std::string name)
+      : FunctionPass([&name] {
+          pass::PassInfo info;
+          info.name = std::move(name);
+          info.level = il::Maturity::Ssa;
+          info.produces = il::Maturity::Ssa;
+          info.fixpoint = false;
+          info.invalidates = {"dominators", "scc"};
+          return info;
+        }()) {}
+
+  Result<bool> run(pass::Context& context) override {
+    il::Function& function = context.function();
+    bool changed = false;
+    changed |= simplifyPhis(function);
+    changed |= simplifyAlgebra(function);
+    changed |= elidePhiTrampolines(function);
+    changed |= ssaDce(function);
+    return changed;
+  }
+};
+
 }  // namespace
 
 std::unique_ptr<pass::Pass> makeSsaOptimizePass(std::string name) {
   return std::make_unique<SsaOptimize>(std::move(name));
+}
+
+std::unique_ptr<pass::Pass> makeSsaFastOptimizePass(std::string name) {
+  return std::make_unique<SsaFastOptimize>(std::move(name));
 }
 
 }  // namespace xdec::passes

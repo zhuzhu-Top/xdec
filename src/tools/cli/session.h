@@ -16,11 +16,17 @@
 #include <vector>
 
 #include "xdec/analysis/entry_reg.h"
+#include "xdec/analysis/lazy_table.h"
+#include "xdec/analysis/write_free_data.h"
 #include "xdec/binary/image.h"
 #include "xdec/binary/target_profile.h"
 #include "xdec/decompile/driver.h"
+#include "xdec/emit/ast.h"
 #include "xdec/emit/c_printer.h"
+#include "xdec/emit/structure.h"
 #include "xdec/pass/pass.h"
+#include "xdec/pass/registry.h"
+#include "xdec/plugin/loader.h"
 #include "xdec/spec/engine.h"
 #include "xdec/support/reader.h"
 #include "xdec/support/result.h"
@@ -51,16 +57,23 @@ xdec::Result<xdec::types::TypeDatabase> loadTypes(std::span<const std::string> s
 /// The address-space facts beyond raw bytes that only a real image can state
 /// (see pass::Context::setMemoryFacts). The image must outlive every pipeline
 /// the result is handed to, which for every caller here is the whole command.
-[[nodiscard]] xdec::MemoryFacts memoryFactsOf(const BinaryImage& image);
+[[nodiscard]] xdec::MemoryFacts memoryFactsOf(
+    const BinaryImage& image,
+    std::shared_ptr<const xdec::analysis::WriteFreeDataIndex> writeFreeData = {},
+    std::shared_ptr<const xdec::analysis::LazyTableIndex> lazyTables = {});
 
 /// The image's symbol table, as the emitter asks about it (see
 /// emit::SymbolResolver). Same lifetime requirement as memoryFactsOf.
-[[nodiscard]] xdec::emit::SymbolResolver symbolResolverOf(const BinaryImage& image);
+[[nodiscard]] xdec::emit::SymbolResolver symbolResolverOf(
+    const BinaryImage& image,
+    std::shared_ptr<const xdec::analysis::LazyTableIndex> lazyTables = {});
 
 /// Raw bytes, as the emitter's AddressRenderer reads them to recover a
 /// constant pointer argument's referent (see emit::COptions::imageReader).
 /// Same lifetime requirement as memoryFactsOf.
-[[nodiscard]] xdec::ByteReader imageReaderOf(const BinaryImage& image);
+[[nodiscard]] xdec::ByteReader imageReaderOf(
+    const BinaryImage& image,
+    std::shared_ptr<const xdec::analysis::LazyTableIndex> lazyTables = {});
 
 /// The same table, as the passes ask about it (see pass::Context::setNames):
 /// exact starts only, with one addition beyond the symbol table itself: a PLT
@@ -68,10 +81,10 @@ xdec::Result<xdec::types::TypeDatabase> loadTypes(std::span<const std::string> s
 /// stub's own bytes and the relocation its GOT slot carries are just as exact
 /// a fact about what starts there. This is what turns `sub_1d28a0` into
 /// `__errno_location` everywhere a name feeds a prototype lookup.
-[[nodiscard]] xdec::pass::NameAt nameResolverOf(const BinaryImage& image,
-                                                 const xdec::ByteReader& reader,
-                                                 const xdec::MemoryFacts& facts,
-                                                 const xdec::binary::TargetProfile& profile);
+[[nodiscard]] xdec::pass::NameAt nameResolverOf(
+    const BinaryImage& image, const xdec::ByteReader& reader, const xdec::MemoryFacts& facts,
+    const xdec::binary::TargetProfile& profile,
+    std::shared_ptr<const xdec::analysis::LazyTableIndex> lazyTables = {});
 
 /// Where an address lives and whether it can change (see emit::AddressFacts).
 /// Same lifetime requirement as memoryFactsOf.
@@ -155,7 +168,7 @@ struct SessionContext : ToolSession {
   /// method returns. Passing the members themselves keeps the reference
   /// valid for as long as this session is.
   [[nodiscard]] xdec::pass::NameAt names() const {
-    return nameResolverOf(*image, reader_, memory_, profile);
+    return nameResolverOf(*image, reader_, memory_, profile, lazyTables_);
   }
   /// Where an address lives and whether it can change (see
   /// emit::AddressDescriber). Same lifetime requirement.
@@ -164,7 +177,9 @@ struct SessionContext : ToolSession {
   }
   /// How to name a callee/the function itself (see emit::SymbolResolver).
   /// Same lifetime requirement.
-  [[nodiscard]] xdec::emit::SymbolResolver symbols() const { return symbolResolverOf(*image); }
+  [[nodiscard]] xdec::emit::SymbolResolver symbols() const {
+    return symbolResolverOf(*image, lazyTables_);
+  }
 
   /// What the platform says a leaked entry register holds, once any
   /// companion images it names have actually been opened (see
@@ -187,6 +202,8 @@ struct SessionContext : ToolSession {
   /// (names()/driverOptions()) captures these by reference (see names()'s
   /// own doc comment), so they must be stable member storage, not a fresh
   /// memoryFactsOf(*image)/imageReaderOf(*image) each time they are read.
+  std::shared_ptr<xdec::analysis::WriteFreeDataIndex> writeFreeData_;
+  std::shared_ptr<xdec::analysis::LazyTableIndex> lazyTables_;
   xdec::MemoryFacts memory_;
   /// Reads the primary image, then -- once buildEntryRegFacts() has opened
   /// any companion it needed -- falls through to each of those in turn (see
@@ -208,5 +225,23 @@ struct SessionContext : ToolSession {
   /// `reader_` are both set.
   void buildEntryRegFacts(const std::filesystem::path& binaryPath);
 };
+
+/// Owns loaded plugins together with the pass registry and AST transform hooks
+/// they populated. `plugins` is declared first so C++ tears down `registry`
+/// and transforms before unloading plugin shared libraries.
+struct PipelineBundle {
+  std::vector<xdec::plugin::Plugin> plugins;
+  xdec::pass::Registry registry;
+  std::vector<xdec::emit::AstTransformFn> astTransforms;
+  std::vector<xdec::emit::HlAstTransformFn> hlTransforms;
+  std::vector<std::string> resolvedPluginPaths;
+};
+
+/// Initializes builtin passes, auto-attaches default platform plugins (such as
+/// `objc_libcxx` on Mach-O) when `includeDefaultPlugins` is true, and loads
+/// every requested plugin into a single `PipelineBundle`.
+[[nodiscard]] xdec::Result<PipelineBundle> loadPipelineBundle(
+    const BinaryImage& image, std::vector<std::string> pluginPaths,
+    bool includeDefaultPlugins, bool logLoaded = false);
 
 }  // namespace xdec::cli

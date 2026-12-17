@@ -1,6 +1,8 @@
 # Project-wide build options.
 
 option(XDEC_BUILD_TESTS "Build the xdec test suite" ON)
+option(XDEC_DISCOVER_TESTS "Register each Catch2 test case individually in CTest (slower on Windows)" OFF)
+set(XDEC_TEST_SHARDS "8" CACHE STRING "Number of Catch2 shards registered in CTest when XDEC_DISCOVER_TESTS is OFF")
 option(XDEC_BUILD_TOOLS "Build xdec command-line tools" ON)
 option(XDEC_BUILD_DECOMPILE "Build the decompiler and analysis stack" ON)
 option(XDEC_BUILD_PYTHON "Build the pyxdec Python extension module" OFF)

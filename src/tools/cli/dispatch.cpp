@@ -37,6 +37,7 @@ int commandObserve(std::string_view path, uint64_t address,
                     std::span<const std::string_view> options);
 int commandDecompile(std::string_view path, std::span<const std::string_view> args);
 int commandTypes(std::span<const std::string_view> args);
+int commandDex(std::span<const std::string_view> args);
 int commandCoverage(std::string_view path, uint64_t limit);
 int commandLogCategories();
 int commandDecode();
@@ -83,6 +84,9 @@ int dispatch(std::span<const std::string_view> args) {
   }
   if (command == "types") {
     return commandTypes(std::span<const std::string_view>{args}.subspan(1));
+  }
+  if (command == "dex") {
+    return commandDex(std::span<const std::string_view>{args}.subspan(1));
   }
   if (!requireArgs(1)) {
     printError("'{}' needs a binary path", command);

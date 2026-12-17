@@ -6,12 +6,15 @@ xdec_add_library(xdec_passes
     common/phi_utils.cpp
 
     # Expression algebra & MBA simplification
+    algebra/affine_norm.cpp
     algebra/algebra.cpp
     algebra/algebra_bitwise.cpp
     algebra/algebra_bool_select.cpp
     algebra/algebra_compare.cpp
     algebra/algebra_idioms.cpp
     algebra/algebra_rules.cpp
+    algebra/bool_norm.cpp
+    algebra/demanded_bits.cpp
     algebra/mba_linear.cpp
     algebra/mba_poly2.cpp
     algebra/mba_solver.cpp

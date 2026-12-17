@@ -32,6 +32,8 @@ std::string_view toString(Arch arch) noexcept {
       return "ppc64";
     case Arch::LoongArch64:
       return "loongarch64";
+    case Arch::Dalvik:
+      return "dalvik";
     case Arch::Custom32:
       return "custom32";
     case Arch::Custom64:
@@ -64,6 +66,8 @@ bool parseArch(std::string_view name, Arch& out) noexcept {
     out = Arch::PowerPc64;
   } else if (name == "loongarch64") {
     out = Arch::LoongArch64;
+  } else if (name == "dalvik" || name == "dex") {
+    out = Arch::Dalvik;
   } else if (name == "custom32") {
     out = Arch::Custom32;
   } else if (name == "custom64") {
@@ -89,6 +93,7 @@ unsigned pointerBits(Arch arch) noexcept {
     case Arch::X86:
     case Arch::RiscV32:
     case Arch::Mips32:
+    case Arch::Dalvik:
     case Arch::Custom32:
       return 32;
     case Arch::Unknown:
@@ -113,6 +118,7 @@ unsigned fixedInstructionSize(Arch arch) noexcept {
     case Arch::RiscV64:
     case Arch::X86:
     case Arch::X86_64:
+    case Arch::Dalvik:
     case Arch::Custom32:
     case Arch::Custom64:
     case Arch::Unknown:

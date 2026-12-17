@@ -596,3 +596,25 @@ TEST_CASE("a memory fault inside a block is an error, not a guess", "[il][interp
   CHECK(outcome.va == 0x1000);
   CHECK(outcome.detail.find("unmapped") != std::string::npos);
 }
+
+TEST_CASE("runFunction dynamically dispatches unresolved IndirectBranch across Phi-free blocks",
+          "[il][interp]") {
+  Rig rig;
+  const BlockId targetBlk = rig.function.createBlock(0x2000);
+  rig.function.setEntryBlock(rig.block);
+
+  // Entry: indirect-branch to x1 (no static targets attached -> not in targetBlk.predecessors).
+  const xdec::il::ValueId tgtVal = rig.function.appendReadReg(rig.block, 0x1000, rig.reg("x1"));
+  rig.function.appendIndirectBranch(rig.block, 0x1004, rig.function.valueRef(tgtVal));
+
+  // Target block (no Phis): x0 = 0x777; return.
+  rig.function.appendWriteReg(targetBlk, 0x2000, rig.reg("x0"),
+                              rig.function.constant(Type::integer(64), 0x777));
+  rig.function.appendReturn(targetBlk, 0x2004);
+  rig.function.rebuildEdges();
+
+  rig.interp.writeRegister(rig.reg("x1"), c(0x2000));
+  const auto outcome = rig.interp.runFunction(rig.block, {}, 0, 64);
+  CHECK(outcome.stop == ExecStop::Return);
+  CHECK(rig.interp.readRegister(rig.reg("x0")) == c(0x777));
+}

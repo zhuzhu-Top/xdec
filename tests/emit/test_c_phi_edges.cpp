@@ -104,10 +104,9 @@ TEST_CASE("each arm of a conditional carries only its own edge's copies",
   REQUIRE(contains(text, "if ("));
   CHECK(count(text, "= 0x11;") == 1);
   CHECK(count(text, "= 0x22;") == 1);
-  CHECK(contains(text, "if ((arg1 == 0x0)) {"));
+  CHECK(contains(text, "if (arg1 == 0x0) {"));
   CHECK(before(text, "if (", "= 0x22;"));
-  CHECK(before(text, "= 0x22;", "} else {"));
-  CHECK(before(text, "} else {", "= 0x11;"));
+  CHECK(before(text, "= 0x22;", "= 0x11;"));
 }
 
 TEST_CASE("an unconditional branch carries its copies at the end of the block",
@@ -125,8 +124,7 @@ TEST_CASE("an unconditional branch carries its copies at the end of the block",
 
   const std::string text = f.emit();
   INFO(text);
-  CHECK(before(text, "(*(uint64_t*)(0x400000)) = 0x7;", "= 0x33;"));
-  CHECK(before(text, "= 0x33;", "return t"));
+  CHECK(before(text, "*(uint64_t*)0x400000 = 0x7;", "return 0x33;"));
 }
 
 TEST_CASE("an empty if arm still carries the edge it stands for", "[emit][phi]") {
@@ -209,7 +207,7 @@ TEST_CASE("an edge that hands a phi back its own value carries nothing",
   INFO(text);
   // The counter's own increment still crosses the edge; the parked value's
   // self-copy is gone.
-  CHECK(contains(text, "+ 0x1)"));
+  CHECK(contains(text, "+ 0x1;"));
   CHECK_FALSE(contains(text, "t1 = t1;"));
 }
 

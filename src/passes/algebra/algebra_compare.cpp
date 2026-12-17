@@ -39,7 +39,85 @@ namespace {
 }  // namespace
 
 il::ExprId simplifyCompareExpr(il::Function& function, const il::Expr& expr, il::ExprId id) {
+  // Reflexive comparison identities: `x == x`, `x <= x` -> true; `x != x`, `x < x` -> false.
+  if (expr.operandCount == 2 && expr.operands[0] == expr.operands[1]) {
+    switch (expr.op) {
+      case il::ExprOp::CmpEq:
+      case il::ExprOp::CmpLeU:
+      case il::ExprOp::CmpLeS:
+        return function.constant(expr.type, 1);
+      case il::ExprOp::CmpNe:
+      case il::ExprOp::CmpLtU:
+      case il::ExprOp::CmpLtS:
+        return function.constant(expr.type, 0);
+      default:
+        break;
+    }
+  }
   if ((expr.op == il::ExprOp::CmpEq || expr.op == il::ExprOp::CmpNe) && expr.operandCount == 2) {
+    // Common additive-term cancellation in Z / 2^W Z (addition/subtraction is a bijection):
+    //   (a + x) == (a + y) <=> x == y,  (x - a) == (y - a) <=> x == y,
+    //   (a - x) == (a - y) <=> x == y,  (a +/- x) == a     <=> x == 0.
+    const il::Expr e0 = function.expr(expr.operands[0]);
+    const il::Expr e1 = function.expr(expr.operands[1]);
+    if (e0.type.isScalarInteger() && e0.type.bits() >= 1 && e0.type.bits() <= 64) {
+      if (e0.op == il::ExprOp::Add && e1.op == il::ExprOp::Add &&
+          e0.operandCount == 2 && e1.operandCount == 2) {
+        for (int i = 0; i < 2; ++i) {
+          for (int j = 0; j < 2; ++j) {
+            if (e0.operands[i] == e1.operands[j]) {
+              return function.binary(expr.op, e0.operands[i ^ 1], e1.operands[j ^ 1]);
+            }
+          }
+        }
+      }
+      if (e0.op == il::ExprOp::Sub && e1.op == il::ExprOp::Sub &&
+          e0.operandCount == 2 && e1.operandCount == 2) {
+        if (e0.operands[0] == e1.operands[0]) {
+          return function.binary(expr.op, e0.operands[1], e1.operands[1]);
+        }
+        if (e0.operands[1] == e1.operands[1]) {
+          return function.binary(expr.op, e0.operands[0], e1.operands[0]);
+        }
+      }
+      if ((e0.op == il::ExprOp::Add || e0.op == il::ExprOp::Sub) && e0.operandCount == 2 &&
+          e1.op == il::ExprOp::Sub && e1.operandCount == 2) {
+        // `(a + c1) == (a - c2)` <=> `c1 == -c2` (handy when one side has Add and the other Sub).
+        if (e0.op == il::ExprOp::Add) {
+          for (int i = 0; i < 2; ++i) {
+            if (e0.operands[i] == e1.operands[0]) {
+              return function.binary(expr.op, e0.operands[i ^ 1],
+                                     function.unary(il::ExprOp::Neg, e1.operands[1]));
+            }
+          }
+        }
+      }
+      if (e0.op == il::ExprOp::Sub && e0.operandCount == 2 &&
+          e1.op == il::ExprOp::Add && e1.operandCount == 2) {
+        for (int j = 0; j < 2; ++j) {
+          if (e0.operands[0] == e1.operands[j]) {
+            return function.binary(expr.op, function.unary(il::ExprOp::Neg, e0.operands[1]),
+                                   e1.operands[j ^ 1]);
+          }
+        }
+      }
+      for (const int arm : {0, 1}) {
+        const il::Expr side = function.expr(expr.operands[arm]);
+        const il::ExprId other = expr.operands[arm ^ 1];
+        if (side.op == il::ExprOp::Add && side.operandCount == 2) {
+          if (side.operands[0] == other) {
+            return function.binary(expr.op, side.operands[1], function.constant(e0.type, 0));
+          }
+          if (side.operands[1] == other) {
+            return function.binary(expr.op, side.operands[0], function.constant(e0.type, 0));
+          }
+        } else if (side.op == il::ExprOp::Sub && side.operandCount == 2 &&
+                   side.operands[0] == other) {
+          return function.binary(expr.op, side.operands[1], function.constant(e0.type, 0));
+        }
+      }
+    }
+
     for (const int arm : {0, 1}) {
       const il::Expr lhs = function.expr(expr.operands[arm]);
       uint64_t k = 0;
@@ -57,6 +135,24 @@ il::ExprId simplifyCompareExpr(il::Function& function, const il::Expr& expr, il:
                      : analysis::negatePredicate(function, lhs.operands[0]);
         }
         return function.constant(expr.type, expr.op == il::ExprOp::CmpNe ? 1 : 0);
+      }
+      // Exact modular-ring bijection in Z / 2^W Z (e.g. AArch64 `cmn x, #k`):
+      //   (x + c) == d  <=>  x == (d - c) mod 2^W
+      //   (x - c) == d  <=>  x == (d + c) mod 2^W
+      if ((lhs.op == il::ExprOp::Add || lhs.op == il::ExprOp::Sub) && lhs.operandCount == 2 &&
+          lhs.type.isScalarInteger() && lhs.type.bits() >= 1 && lhs.type.bits() <= 64 &&
+          function.asConstant(expr.operands[arm ^ 1], k)) {
+        const uint64_t widthMask = lowMask(lhs.type.bits());
+        uint64_t c = 0;
+        if (function.asConstant(lhs.operands[1], c)) {
+          const uint64_t rhs =
+              lhs.op == il::ExprOp::Add ? ((k - c) & widthMask) : ((k + c) & widthMask);
+          return function.binary(expr.op, lhs.operands[0], function.constant(lhs.type, rhs));
+        }
+        if (lhs.op == il::ExprOp::Add && function.asConstant(lhs.operands[0], c)) {
+          const uint64_t rhs = (k - c) & widthMask;
+          return function.binary(expr.op, lhs.operands[1], function.constant(lhs.type, rhs));
+        }
       }
     }
   }

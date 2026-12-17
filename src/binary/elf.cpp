@@ -796,8 +796,10 @@ class ElfLoader {
     // Walk the chain of the bucket containing the highest symbol until the
     // terminator bit is set; that entry is the last dynamic symbol.
     const uint64_t chainsOffset = bucketsOffset + bucketCount * 4;
+    const uint64_t maxEntries =
+        chainsOffset < file_.bytes().size() ? (file_.bytes().size() - chainsOffset) / 4 : 0;
     uint64_t chainIndex = highestSymbol - symbolOffset;
-    while (true) {
+    while (chainIndex < maxEntries) {
       const uint64_t value = reader_.u32(chainsOffset + chainIndex * 4);
       if (reader_.failed()) {
         reader_.clearFailure();

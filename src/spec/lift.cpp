@@ -15,8 +15,11 @@
 #include <deque>
 #include <map>
 #include <set>
+#include <unordered_map>
 
 #include "xdec/analysis/noreturn.h"
+#include "xdec/analysis/outlined_fragment.h"
+#include "xdec/spec/abstract_eval.h"
 
 namespace xdec::spec {
 
@@ -166,6 +169,54 @@ class Discovery {
       }
     }
 
+    // Lightweight spec-driven abstract evaluator to pre-discover intra-function
+    // targets of indirect branches that load solely from provably immutable
+    // memory slots (e.g. write-free `.data` trampoline chains). Still leaves the
+    // `IndirectBranch` unresolved so `resolve-indirect` verifies and attaches
+    // every CFG edge on Round 1 instead of spending one Driver round per hop.
+    const bool trackImmutableBranches = (coverage_ == nullptr && static_cast<bool>(facts_.immutable));
+    AbstractState blockState(engine_.program().registers);
+    const std::vector<uint32_t> calleeSavedSlots =
+        trackImmutableBranches ? calleeSavedRootSlots(engine_.program(), blockState)
+                               : std::vector<uint32_t>{};
+    std::unordered_map<uint64_t, AbstractState> entryStates;
+    AbstractScratch abstractScratch;
+    std::vector<uint64_t> immutableIndirectTargets;
+    AbstractHooks abstractHooks;
+    if (trackImmutableBranches) {
+      abstractHooks.readImmutable = [this](uint64_t va, unsigned bytes, uint64_t& out) -> bool {
+        if (bytes == 0 || bytes > 8 || !facts_.immutable(va, bytes)) {
+          return false;
+        }
+        std::array<std::byte, 8> raw{};
+        if (!reader_(va, std::span<std::byte>{raw}.first(bytes)).hasValue()) {
+          return false;
+        }
+        uint64_t v = 0;
+        for (unsigned i = 0; i < bytes; ++i) {
+          v |= static_cast<uint64_t>(std::to_integer<uint8_t>(raw[i])) << (i * 8u);
+        }
+        out = v;
+        return true;
+      };
+      abstractHooks.onIndirectBranch = [&](uint64_t, const AbstractVal& target) {
+        if (!target.isFinite()) {
+          return;
+        }
+        for (const uint64_t va : target.finiteValues()) {
+          immutableIndirectTargets.push_back(va);
+        }
+      };
+    }
+
+    auto propagateEntryState = [&](uint64_t targetVa, const AbstractState& outState) {
+      if (!trackImmutableBranches) return;
+      auto [it, inserted] = entryStates.try_emplace(targetVa, outState);
+      if (!inserted) {
+        (void)it->second.meetFrom(outState);
+      }
+    };
+
     while (!worklist.empty()) {
       const uint64_t start = worklist.front();
       worklist.pop_front();
@@ -173,6 +224,13 @@ class Discovery {
         continue;
       }
       tailCalls_.erase(start);
+      if (trackImmutableBranches) {
+        if (const auto sit = entryStates.find(start); sit != entryStates.end()) {
+          blockState = sit->second;
+        } else {
+          blockState.clear();
+        }
+      }
 
       uint64_t at = start;
       while (true) {
@@ -196,16 +254,27 @@ class Discovery {
         }
         const DecodedInsn insn =
             engine_.decode(std::span<const std::byte>{storage}.first(width_), at);
-        const InsnFlow flow = engine_.probe(insn);
+        immutableIndirectTargets.clear();
+        const InsnFlow flow =
+            trackImmutableBranches
+                ? stepAbstract(engine_, insn, blockState, abstractHooks, &abstractScratch)
+                : engine_.probe(insn);
         at += width_;
         if (flow.calls && flow.callTargetKnown &&
-            analysis::isNoreturnCallTarget(flow.callTarget, reader_, facts_)) {
-          // A call that is known to never return ends the block right here:
-          // its fall-through is not more of this function, it is whatever
-          // code happens to sit next in the image (see analysis/noreturn.h).
-          // Leaving it unscanned is what a real return address would also
-          // leave unscanned; nothing downstream needs to know why.
+            analysis::isProvablyNoreturnTarget(engine_, flow.callTarget, reader_, facts_,
+                                               &noreturnCache_)) {
+          // A call that is provably noreturn (via imported symbol OR bounded
+          // static CFG non-termination proof) ends the block right here: its
+          // fall-through is not more of this function, even if another branch
+          // in this function legitimately jumps to `at` (another error block).
+          noreturnBlocks_.insert(start);
           break;
+        }
+        if (flow.calls && trackImmutableBranches) {
+          // Preserve ABI callee-saved registers across calls during speculative
+          // Phase-1 discovery so immutable constants held in x19..x28 survive
+          // across calls (every CFG edge is still proved from scratch by SSA).
+          blockState.clearExcept(calleeSavedSlots);
         }
         if (!flow.terminates()) {
           continue;
@@ -224,8 +293,9 @@ class Discovery {
           }
         } else {
           if (flow.kind == FlowKind::Branch && flow.target != 0 &&
-              isTailCall_ && !extents_.contains(flow.target) &&
-              isTailCall_(at - width_, flow.target)) {
+              !extents_.contains(flow.target) &&
+              ((isTailCall_ && isTailCall_(at - width_, flow.target)) ||
+               isCallOnlyLandingPadTailTarget(flow.target))) {
             tailCalls_[start] = flow.target;
             break;
           }
@@ -233,6 +303,22 @@ class Discovery {
             unresolved_.push_back(start);
           }
           targets = {flow.target, flow.fallthrough};
+          if (flow.kind == FlowKind::IndirectBranch && !immutableIndirectTargets.empty()) {
+            const uint64_t brVa = at - width_;
+            for (const uint64_t cand : immutableIndirectTargets) {
+              if (cand == 0 || !fence_.contains(cand) || !readable(cand)) {
+                continue;
+              }
+              if (facts_.executable && !facts_.executable(cand)) {
+                continue;
+              }
+              if ((isTailCall_ && isTailCall_(brVa, cand)) ||
+                  isCallOnlyLandingPadTailTarget(cand)) {
+                continue;
+              }
+              targets.push_back(cand);
+            }
+          }
         }
         for (const uint64_t target : targets) {
           if (target == 0) {
@@ -244,6 +330,7 @@ class Discovery {
             external_.insert(target);
             continue;
           }
+          propagateEntryState(target, blockState);
           if (leaders_.insert(target).second) {
             worklist.push_back(target);
           }
@@ -257,6 +344,8 @@ class Discovery {
             if (before->first < target && target < before->second &&
                 !existing_.contains(before->first)) {
               worklist.push_back(before->first);
+              noreturnBlocks_.erase(before->first);
+              tailCalls_.erase(before->first);
               extents_.erase(before);
             }
           }
@@ -308,8 +397,18 @@ class Discovery {
           break;  // mapped in phase one; if it vanished, end the block here
         }
         site.address = at;
-        XDEC_TRY_VOID(engine_.elaborate(
-            engine_.decode(std::span<const std::byte>{storage}.first(width_), at), site));
+        const DecodedInsn insn =
+            engine_.decode(std::span<const std::byte>{storage}.first(width_), at);
+        const InsnFlow flow = engine_.probe(insn);
+        if (coverage_ == nullptr && flow.calls && flow.callTargetKnown) {
+          const analysis::OutlinedFragment frag = analysis::analyzeOutlinedFragment(
+              engine_, flow.callTarget, reader_, facts_, &outlinedCache_);
+          if (frag.valid()) {
+            XDEC_TRY_VOID(elaborateOutlinedFragment(frag, at, site));
+            continue;
+          }
+        }
+        XDEC_TRY_VOID(engine_.elaborate(insn, site));
       }
       function_.block(block).endVa = end;
       if (tailIt != tailCalls_.end()) {
@@ -321,18 +420,19 @@ class Discovery {
       }
       const il::Block& built = function_.block(block);
       if (built.ops.empty() || !function_.op(built.ops.back()).isTerminator()) {
-        const il::BlockId next = site.blockAt(end);
         const uint64_t attributedTo = end >= width_ ? end - width_ : end;
-        if (next.valid() && next != block) {
+        if (noreturnBlocks_.contains(start)) {
+          // Proven noreturn call: never fall through even if another block
+          // starts at `end`.
+          function_.appendUnreachable(block, attributedTo);
+        } else if (const il::BlockId next = site.blockAt(end); next.valid() && next != block) {
           // Attributed to the last instruction, like the fall-through edges
           // the engine itself emits.
           function_.appendBranch(block, attributedTo, next);
         } else {
-          // No block picks up where this one stopped: either the scan ended
-          // it on a known-noreturn call (see the check in scan() above) or it
-          // ran off mapped memory mid-block. Either way nothing legitimately
-          // follows, so the block gets a real terminator instead of silently
-          // trailing off without one.
+          // No block picks up where this one stopped: either the scan ran off
+          // mapped memory mid-block or stopped at a fence. Either way nothing
+          // legitimately follows, so the block gets a real terminator.
           function_.appendUnreachable(block, attributedTo);
         }
       }
@@ -387,6 +487,44 @@ class Discovery {
     return reader_(va, storage.first(width_));
   }
 
+  /// Inlines a provably non-AAPCS64 straight-line outlined fragment at its
+  /// `BL` call site (`callVa`). Each body instruction is decoded at its true
+  /// VA so PC-relative `adr`/`adrp`/`ldr literal` operands compute exact
+  /// addresses while the emitted IL ops carry `callVa` provenance.
+  [[nodiscard]] Result<void> elaborateOutlinedFragment(const analysis::OutlinedFragment& frag,
+                                                       uint64_t callVa,
+                                                       const LiftSite& site) {
+    const il::RegId x30 = function_.registers().find("x30");
+    if (x30.valid()) {
+      function_.appendWriteReg(site.block, callVa, x30,
+                               function_.constant(il::Type::integer(64), callVa + width_));
+    }
+    for (const uint64_t bodyVa : frag.bodyInsns) {
+      std::array<std::byte, 16> storage{};
+      if (!readWord(bodyVa, storage)) {
+        return err(DiagCode::LiftFailure, "outlined fragment instruction became unreadable");
+      }
+      const DecodedInsn bodyInsn =
+          engine_.decode(std::span<const std::byte>{storage}.first(width_), bodyVa);
+      XDEC_TRY_VOID(engine_.elaborate(bodyInsn, site));
+    }
+    if (frag.kind == analysis::OutlinedFragment::Kind::TailBranch) {
+      (void)function_.appendCall(site.block, callVa,
+                                 function_.constant(il::Type::integer(64), frag.tailTarget),
+                                 il::Type::integer(64));
+    }
+    return ok();
+  }
+
+  /// Architectural call-only indirect-branch landing pad (e.g. ARMv8.5-A
+  /// `BTI c`), recognized purely via `SpecEngine` semantics (zero bitmasks).
+  [[nodiscard]] bool isCallOnlyLandingPadTailTarget(uint64_t target) const {
+    if (target == function_.entryVa()) {
+      return false;
+    }
+    return isCallOnlyLandingPad(engine_, reader_, target);
+  }
+
   const SpecEngine& engine_;
   const ByteReader& reader_;
   il::Function& function_;
@@ -398,11 +536,14 @@ class Discovery {
 
   std::set<uint64_t> leaders_;
   std::set<uint64_t> external_;
+  std::set<uint64_t> noreturnBlocks_;
   std::map<uint64_t, uint64_t> tailCalls_;
   std::map<uint64_t, uint64_t> extents_;  // block start -> just past its end
   std::map<uint64_t, il::BlockId> blocks_;
   std::set<uint64_t> existing_;           // starts that already have content
   std::vector<uint64_t> unresolved_;
+  analysis::NoreturnCache noreturnCache_;
+  analysis::OutlinedFragmentCache outlinedCache_;
 };
 
 }  // namespace

@@ -12,15 +12,6 @@ il::ExprId simplifyBitwiseAnd(il::Function& function, const il::Expr& expr) {
   const il::ExprId x = expr.operands[0];
   const il::ExprId y = expr.operands[1];
 
-  // Boolean absorption: a & (a | b) -> a.
-  for (const int arm : {0, 1}) {
-    const il::Expr other = function.expr(expr.operands[arm ^ 1]);
-    if (other.op == il::ExprOp::Or &&
-        (other.operands[0] == expr.operands[arm] || other.operands[1] == expr.operands[arm])) {
-      return expr.operands[arm];
-    }
-  }
-
   // Lift boolean conjunction out of ZExt: zext(p1:i1) & zext(p2:i1) -> zext(p1 & p2).
   {
     const il::Expr ex = function.expr(x);
@@ -64,8 +55,13 @@ il::ExprId simplifyBitwiseAnd(il::Function& function, const il::Expr& expr) {
     }
 
     const analysis::KnownBits kb = analysis::computeKnownBits(function, x, 8);
-    if (kb.width == bits && ((~k2) & kb.possibleOnes()) == 0) {
-      return x;
+    if (kb.width == bits) {
+      if ((mask & kb.possibleOnes()) == 0) {
+        return function.constant(expr.type, 0);
+      }
+      if (((~mask) & kb.possibleOnes()) == 0) {
+        return x;
+      }
     }
   }
 
@@ -100,15 +96,6 @@ il::ExprId simplifyBitwiseAnd(il::Function& function, const il::Expr& expr) {
 il::ExprId simplifyBitwiseOr(il::Function& function, const il::Expr& expr) {
   const il::ExprId x = expr.operands[0];
   const il::ExprId y = expr.operands[1];
-
-  // Boolean absorption: a | (a & b) -> a.
-  for (const int arm : {0, 1}) {
-    const il::Expr other = function.expr(expr.operands[arm ^ 1]);
-    if (other.op == il::ExprOp::And &&
-        (other.operands[0] == expr.operands[arm] || other.operands[1] == expr.operands[arm])) {
-      return expr.operands[arm];
-    }
-  }
 
   // Lift boolean disjunction out of ZExt: zext(p1:i1) | zext(p2:i1) -> zext(p1 | p2).
   {
@@ -354,22 +341,80 @@ il::ExprId simplifyNarrowingTrunc(il::Function& function, const il::Expr& expr) 
       return function.cast(il::ExprOp::Trunc, expr.type, inner);
     }
   }
-  // Push narrowing trunc through low-bit-closed binary ops when at least one
-  // operand is a constant or extension (exposes width-mismatched cancellation
-  // such as `trunc32((x ^ C1) * C2) == (trunc32(x) ^ trunc32(C1)) * trunc32(C2)`).
+  // Push narrowing trunc through low-bit-closed ops when doing so introduces
+  // at most one distinct non-constant/non-extension leaf (eliminates width
+  // mismatches such as `trunc32((x ^ C1) * C2)` and `trunc32(x - ((x & C) << 1))`
+  // without splitting ordinary multi-variable arithmetic `(uint32_t)(a + b)`).
   if (sourceType.isScalarInteger() && expr.type.isScalarInteger() &&
-      expr.type.bits() < sourceType.bits() && srcExpr.operandCount == 2 &&
-      (srcExpr.op == il::ExprOp::Add || srcExpr.op == il::ExprOp::Sub ||
-       srcExpr.op == il::ExprOp::Mul || srcExpr.op == il::ExprOp::And ||
-       srcExpr.op == il::ExprOp::Or || srcExpr.op == il::ExprOp::Xor)) {
-    const auto isCheapToNarrow = [&](il::ExprId childId) {
-      const il::ExprOp op = function.expr(childId).op;
-      return op == il::ExprOp::Const || op == il::ExprOp::ZExt || op == il::ExprOp::SExt;
+      expr.type.bits() < sourceType.bits()) {
+    const auto isLowBitClosed = [&](const il::Expr& e) -> bool {
+      if (e.type != sourceType) {
+        return false;
+      }
+      switch (e.op) {
+        case il::ExprOp::Add:
+        case il::ExprOp::Sub:
+        case il::ExprOp::Mul:
+        case il::ExprOp::And:
+        case il::ExprOp::Or:
+        case il::ExprOp::Xor:
+          return e.operandCount == 2;
+        case il::ExprOp::Not:
+        case il::ExprOp::Neg:
+          return e.operandCount == 1;
+        case il::ExprOp::Shl: {
+          uint64_t amt = 0;
+          return e.operandCount == 2 && function.asConstant(e.operands[1], amt);
+        }
+        default:
+          return false;
+      }
     };
-    if (isCheapToNarrow(srcExpr.operands[0]) || isCheapToNarrow(srcExpr.operands[1])) {
-      const il::ExprId lhs = function.cast(il::ExprOp::Trunc, expr.type, srcExpr.operands[0]);
-      const il::ExprId rhs = function.cast(il::ExprOp::Trunc, expr.type, srcExpr.operands[1]);
-      return function.binary(srcExpr.op, lhs, rhs);
+    if (isLowBitClosed(srcExpr)) {
+      il::ExprId singleLeaf;
+      bool canNarrow = true;
+      auto collectNonCheap = [&](auto&& self, il::ExprId curId, unsigned depth) -> void {
+        if (!canNarrow) {
+          return;
+        }
+        const il::Expr& cur = function.expr(curId);
+        if (cur.op == il::ExprOp::Const || cur.op == il::ExprOp::ZExt ||
+            cur.op == il::ExprOp::SExt) {
+          return;
+        }
+        if (depth < 4 && isLowBitClosed(cur)) {
+          const unsigned n = cur.op == il::ExprOp::Shl ? 1u : cur.operandCount;
+          for (unsigned i = 0; i < n; ++i) {
+            self(self, cur.operands[i], depth + 1);
+          }
+          return;
+        }
+        if (!singleLeaf.valid()) {
+          singleLeaf = curId;
+        } else if (singleLeaf != curId) {
+          canNarrow = false;
+        }
+      };
+      collectNonCheap(collectNonCheap, source, 0);
+      if (canNarrow) {
+        if (srcExpr.op == il::ExprOp::Shl) {
+          uint64_t amt = 0;
+          if (function.asConstant(srcExpr.operands[1], amt)) {
+            if (amt >= expr.type.bits()) {
+              return function.constant(expr.type, 0);
+            }
+            const il::ExprId lhs = function.cast(il::ExprOp::Trunc, expr.type, srcExpr.operands[0]);
+            return function.binary(il::ExprOp::Shl, lhs, function.constant(expr.type, amt));
+          }
+        } else if (srcExpr.operandCount == 1) {
+          const il::ExprId inner = function.cast(il::ExprOp::Trunc, expr.type, srcExpr.operands[0]);
+          return function.unary(srcExpr.op, inner);
+        } else {
+          const il::ExprId lhs = function.cast(il::ExprOp::Trunc, expr.type, srcExpr.operands[0]);
+          const il::ExprId rhs = function.cast(il::ExprOp::Trunc, expr.type, srcExpr.operands[1]);
+          return function.binary(srcExpr.op, lhs, rhs);
+        }
+      }
     }
   }
   return {};

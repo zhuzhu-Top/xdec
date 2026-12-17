@@ -766,4 +766,89 @@ TEST_CASE("predicate-aware SCCP preserves loop-carried state invariant across a 
   CHECK(printed.find("0x2a") != std::string::npos);
 }
 
+TEST_CASE("simplifyPhis rejects compound self-referential phi cycles without stack overflow",
+          "[passes][ssaopt][phis]") {
+  // Reproduces the crash seen on SEP outlined tail-call functions (e.g. skg 0x16ce4):
+  // when phi A collapses to a compound expression mentioning phi B, and phi B
+  // has operands `[A, B]`, rewriting B yields `B = phi(add(B, 1), B)`. That is
+  // a recurrence, NOT a trivial copy; collapsing B would insert a self-cycle
+  // into `substMap` and trigger infinite recursion in `applyLocal`.
+  Builder b;
+  const BlockId b0 = b.block(0x1000);
+  const BlockId b1 = b.block(0x1010);
+  const BlockId b2 = b.block(0x1020);
+
+  // Build directly at Ssa maturity with a reachable loop carrying cyclic phis.
+  const Type u64 = Type::integer(64);
+  b.function.appendBranch(b0, 0x1000, b1);
+
+  const il::ValueId phiB = b.function.prependPhi(b1, 0x1010, u64);
+  const il::ValueId phiA = b.function.prependPhi(b2, 0x1020, u64);
+
+  const ExprId cond = b.function.binary(ExprOp::CmpNe, b.function.valueRef(phiB), b.i64(0));
+  b.function.appendCondBranch(b1, 0x1014, cond, b2, b1);
+  b.function.appendBranch(b2, 0x1024, b1);
+
+  // phiA only receives `add(phiB, 1)` from its sole predecessor b1.
+  b.function.setOperands(
+      b.function.value(phiA).definition,
+      std::vector<ExprId>{b.function.binary(ExprOp::Add, b.function.valueRef(phiB), b.i64(1))});
+  // phiB receives `phiB` from b0/b1 (self) and `phiA` from b2 -> after phiA
+  // collapses to `add(phiB, 1)`, phiB's operands become `[phiB, phiB, add(phiB, 1)]`.
+  b.function.setOperands(
+      b.function.value(phiB).definition,
+      std::vector<ExprId>{b.function.valueRef(phiB), b.function.valueRef(phiB),
+                          b.function.valueRef(phiA)});
+
+  b.function.rebuildEdges();
+  b.function.setMaturity(Maturity::Ssa);
+
+  xdec::pass::Registry registry;
+  xdec::passes::registerBuiltinPasses(registry);
+  xdec::pass::Manager manager;
+  xdec::pass::Pass* optPass = registry.find("ssa-optimize");
+  REQUIRE(optPass != nullptr);
+  const std::array<xdec::pass::Pass*, 1> pipeline{optPass};
+  REQUIRE(manager.run(b.function, pipeline).hasValue());
+  REQUIRE(verifiesCleanAt(b.function, Maturity::Ssa));
+}
+
+TEST_CASE("dominating-condition propagation never treats a loop back-edge to entry as dominating",
+          "[passes][ssa][dom-cond]") {
+  // Entry block b0 is also a loop header with a single CFG predecessor (the
+  // back-edge b1 -> b0). Propagating `status != 0` along `b1 -> b0` into b0/b1
+  // would miscompile the loop's own exit branch into an infinite loop.
+  Builder b;
+  const Type u32 = Type::integer(32);
+  const BlockId b0 = b.block(0x1000);
+  const BlockId b1 = b.block(0x1010);
+  const BlockId b2 = b.block(0x1020);
+  const il::ValueId v = b.function.appendLoad(
+      b0, 0x1000, u32, b.function.entryReg(b.function.registers().find("x0")));
+  const ExprId zero32 = b.function.constant(u32, 0);
+  b.function.appendCondBranch(
+      b0, 0x1004, b.function.binary(ExprOp::CmpNe, b.function.valueRef(v), zero32), b2, b1);
+  const il::OpId intrinOp =
+      b.function.appendIntrinsic(b1, 0x1010, "aarch64.store_exclusive_status", u32, {});
+  const il::ValueId status = b.function.resultOf(intrinOp);
+  b.function.appendCondBranch(
+      b1, 0x1014, b.function.binary(ExprOp::CmpNe, b.function.valueRef(status), zero32), b0, b2);
+  b.function.appendReturn(b2, 0x1020);
+
+  b.function.rebuildEdges();
+  b.function.setMaturity(Maturity::Ssa);
+
+  xdec::pass::Registry registry;
+  xdec::passes::registerBuiltinPasses(registry);
+  xdec::pass::Manager manager;
+  xdec::pass::Pass* optPass = registry.find("ssa-optimize");
+  REQUIRE(optPass != nullptr);
+  const std::array<xdec::pass::Pass*, 1> pipeline{optPass};
+  REQUIRE(manager.run(b.function, pipeline).hasValue());
+  REQUIRE(verifiesCleanAt(b.function, Maturity::Ssa));
+
+  const il::Op& b1Term = b.function.op(b.function.block(b1).ops.back());
+  CHECK(b1Term.code == OpCode::CondBranch);
+}
+
 }  // namespace

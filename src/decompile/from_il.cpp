@@ -64,6 +64,31 @@ Result<DecompileToCResult> decompileFromIL(std::unique_ptr<il::Function> functio
     driverReport.stop = DriverStop::NoDiscovery;
     driverReport.converged = true;
     if (function->maturity() < il::Maturity::Vars) {
+      // When input IL is pre-Resolved and may contain indirect branches whose
+      // targets already exist as lifted blocks in `function` (e.g. from
+      // `extra_entries`), run a bounded settle loop before sealing so newly
+      // connected blocks receive full SSA promotion and constant folding.
+      if (function->maturity() < il::Maturity::Resolved) {
+        manager.setSealUnresolvedBranches(false);
+        for (unsigned round = 0; round < 8; ++round) {
+          std::size_t edgeCountBefore = 0;
+          for (const il::BlockId bid : function->blockHandles()) {
+            edgeCountBefore += function->block(bid).successors.size();
+          }
+          XDEC_TRY(std::vector<pass::RunStats> rStats,
+                   manager.runTo(*function, registry, il::Maturity::Resolved));
+          (void)rStats;
+          std::size_t edgeCountAfter = 0;
+          for (const il::BlockId bid : function->blockHandles()) {
+            edgeCountAfter += function->block(bid).successors.size();
+          }
+          if (edgeCountAfter <= edgeCountBefore) {
+            break;
+          }
+          function->setMaturity(il::Maturity::Cfg);
+        }
+        manager.setSealUnresolvedBranches(options.sealUnresolvedBranches);
+      }
       XDEC_TRY(std::vector<pass::RunStats> stats,
                manager.runTo(*function, registry, il::Maturity::Vars));
       (void)stats;

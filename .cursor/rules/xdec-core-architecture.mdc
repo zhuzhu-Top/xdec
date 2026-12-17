@@ -1,0 +1,23 @@
+---
+description: xdec core architecture principles — extensibility, readability, robustness, generality, soundness, and clean tests
+alwaysApply: true
+---
+
+# xdec Core Development Standards
+
+Follow `docs/00-core-vs-plugin-prompt.md` as the primary architecture constraint.
+
+## Engineering Pillars
+- **Extensibility**: Design clean, composable abstractions, clear layer boundaries (`spec` -> `il` -> `analysis` -> `passes` -> `emit`), and stable extension points (plugins, AST transforms, backends) rather than patching ad-hoc branches into existing passes.
+- **Readability**: Prefer straightforward, self-documenting code with clear names and small focused helpers. **Never use clever tricks, fragile bit/string hacks, or convoluted shortcuts** to work around a root cause.
+- **Robustness**: Handle cyclic graphs, depth/iteration bounds, unmapped memory, malformed/stripped inputs, and edge widths safely without stack overflow, UB, or silent corruption.
+
+## Generality & Soundness
+- **Zero case specialization**: Never specialize core code (`src/`, `include/xdec/`, `passes/`, `analysis/`, `emit/`) for a specific binary, library, address, or narrow input pattern. Put target/obfuscator-specific logic in plugins (`plugins/`).
+- **Provably sound only**: Never guess semantics, silently drop unproven paths, or add heuristic / fallback mechanisms. If an analysis cannot prove a property, fail fast or leave it explicit.
+- **No compatibility baggage**: Do not keep deprecated dual-track code paths or legacy string-concatenation fallbacks. Keep one unified `HlExpr`/`HlStmt` AST emit pipeline.
+
+## C++20 & Verification
+- Target strict C++20 (`cmake/XdecWarnings.cmake`: `-Wall -Wextra -Wpedantic -Wshadow -Wconversion -Wsign-conversion -Wformat=2`). Fix narrowing/sign conversions explicitly rather than silencing warnings.
+- Verify changes with `cmake --build build`, `ctest --test-dir build --output-on-failure`, and `PYTEST_DISABLE_PLUGIN_AUTOLOAD=1 python -m pytest tests/python/test_pyxdec.py`.
+- Keep Catch2 tests concise and cohesive using synthetic IL fixtures covering full semantic invariants; avoid sprawling repetitive micro-tests.

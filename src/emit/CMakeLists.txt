@@ -2,17 +2,21 @@ xdec_add_library(xdec_emit
   SOURCES
     ast_lower.cpp
     backend_c.cpp
+    backend_java.cpp
     backend_objc.cpp
     dead_ops.cpp
+    hl_goto_elim.cpp
+    hl_simplify.cpp
     phi_lowering.cpp
     structure.cpp
     structure_dispatch.cpp
     structure_dispatch_region.cpp
+    structure_rewrite.cpp
+    structure_switch.cpp
     address_render.cpp
     c_context.cpp
     c_expr.cpp
     c_flags.cpp
-    c_stmt.cpp
     c_helpers.cpp
     c_printer.cpp
   DEPS

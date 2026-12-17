@@ -247,10 +247,43 @@ constexpr auto kCommands = std::to_array<CommandHelp>({
         "  --reuse-report <path>      write expression-reuse diagnostics JSON\n"
         "  --emit-report <path>       write emitter/structuring diagnostics JSON\n"
         "\n"
+        "decompiling Apple / caller-obfuscated binaries:\n"
+        "  Regular binaries can be decompiled at any function address directly.\n"
+        "  Apple Mach-O daemons & frameworks often salt indirect branch targets into\n"
+        "  stack/context structs before calling internal helpers, so decompiling an\n"
+        "  internal callee in isolation leaves its indirect jumps unresolved.\n"
+        "  Start from the program entry or exported root and propagate via IPA:\n"
+        "    1. Locate entry/functions:  xdec info <bin>  |  xdec functions <bin>\n"
+        "       (dyld shared cache:      xdec cache-locate <cache> 0x<addr>)\n"
+        "    2. Decompile entry root:    xdec decompile <bin> 0x<entry> --allow-unresolved\n"
+        "    3. Propagate into callee:   xdec decompile <bin> 0x<callee> --ipa --ipa-root 0x<entry> --allow-unresolved\n"
+        "       - Deep call chains:      raise --ipa-depth <N> (default 4) / --ipa-max-funcs <N>\n"
+        "       - Single known caller:   use --caller 0x<caller> instead of full IPA\n"
+        "       - ObjC methods:          add --lang objc\n"
+        "       - External heap targets: add --engine <tracedb-dir> for trace-guided discovery\n"
+        "\n"
         "examples:\n"
         "  xdec decompile app.bin 0x10002f594 --allow-unresolved\n"
         "  xdec decompile app.bin 0x100007eb0 --ipa --ipa-root 0x100003d30 --allow-unresolved\n"
         "  xdec decompile app.bin 0x10002f594 --caller 0x100003d30 --rounds 24",
+    },
+
+    {
+        "dex",
+        HelpCategory::Decompilation,
+        "dex <subcmd> <apk|dex> [args]",
+        "Android APK/DEX fast inspection, zero-index xrefs, Java decompile & JNI bridge",
+        "subcmds: info | manifest | classes | methods | strings | xrefs | disasm | decompile | jni",
+        "subcommands:\n"
+        "  info <apk|dex>                              list DEX units, native libs & manifest\n"
+        "  manifest <apk>                              decode binary AndroidManifest.xml (AXML)\n"
+        "  classes <apk|dex> [--prefix P] [--grep G] [--native] [--limit N]\n"
+        "  methods <apk|dex> [--class C] [--grep G] [--native] [--limit N]\n"
+        "  strings <apk|dex> [--grep G] [--limit N]\n"
+        "  xrefs <apk|dex> <string|type|method|field|extends|impl> <target> [opts]\n"
+        "  disasm <apk|dex> <class> <method>\n"
+        "  decompile <apk|dex> <class> [method] [--deep] [--dump-il]\n"
+        "  jni <apk> [--class C] [--abi arm64-v8a]",
     },
 
     // -- Emulation & Spec ----------------------------------------------------
@@ -394,10 +427,29 @@ void printGeneralHelp() {
     printLine("");
   }
 
-  printLine("quick workflows:");
-  printLine("  single function (tolerant):   xdec decompile <bin> 0x<addr> --allow-unresolved");
-  printLine("  obfuscated callee (with IPA): xdec decompile <bin> 0x<callee> --ipa --ipa-root 0x<entry> --allow-unresolved");
-  printLine("  persistent MCP server:        xdec serve <bin> --mcp");
+  printLine("workflows & usage guide:");
+  printLine("  standard binary (any function directly):");
+  printLine("    xdec decompile <bin> 0x<addr> [--allow-unresolved]");
+  printLine("");
+  printLine("  Apple / caller-obfuscated Mach-O & dyld shared cache:");
+  printLine("    Internal callees often rely on salted context/targets written by their");
+  printLine("    callers (starting from program entry or an exported API), so decompiling");
+  printLine("    an internal function alone cannot resolve its indirect jumps. Instead:");
+  printLine("    1. Find entry & functions:   xdec info <bin>  |  xdec functions <bin>");
+  printLine("       (or in dyld shared cache: xdec cache-locate <cache> 0x<addr>)");
+  printLine("    2. Decompile entry/export:   xdec decompile <bin> 0x<entry> --allow-unresolved");
+  printLine("    3. Propagate into callees:   xdec decompile <bin> 0x<callee> --ipa --ipa-root 0x<entry> --allow-unresolved");
+  printLine("       (tune --ipa-depth / --ipa-max-funcs for deeper chains, --caller 0x<addr>");
+  printLine("        for a single caller, --lang objc for ObjC, or --engine <tracedb> for");
+  printLine("        runtime-only heap dispatch)");
+  printLine("");
+  printLine("  Android APK / DEX + Native .so unified MCP server:");
+  printLine("    xdec serve <app.apk|classes.dex> --mcp");
+  printLine("    xdec dex decompile <app.apk> <com.example.Cls> [method] [--deep]");
+  printLine("    xdec dex jni <app.apk>");
+  printLine("");
+  printLine("  persistent MCP / JSON-RPC server (native ELF/Mach-O, keeps image loaded):");
+  printLine("    xdec serve <bin> --mcp");
   printLine("");
   printLine("run options (any command, anywhere on the line):");
   printLine("  --log <spec>          category levels, e.g. driver=info,pass=debug (repeatable;");

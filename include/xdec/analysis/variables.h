@@ -54,6 +54,11 @@ struct Variable {
   il::RegId argRoot{};
   /// Local: displacement from the entry stack pointer.
   int64_t stackDelta = 0;
+  /// True when this stack slot sits in the caller's outgoing stack-argument
+  /// area (`delta >= 0` on link-register ABIs like AArch64; `delta >= ptrBytes`
+  /// on stack-return-address ABIs like x86_64) and should be emitted as a
+  /// function parameter rather than an uninitialised local variable.
+  bool isStackParam = false;
   /// Temp: the phi value backing this variable.
   il::ValueId value{};
   /// What a call or syscall this variable was passed to (or, for a temp, was

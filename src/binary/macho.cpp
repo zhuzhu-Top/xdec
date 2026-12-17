@@ -213,19 +213,26 @@ class MachOLoader {
         case kLcMain:
           parseEntryPoint(offset);
           break;
+        case kLcUnixThread:
+          parseUnixThread(offset, cmdSize);
+          break;
         case kLcLoadDylib:
           parseLoadDylib(offset);
           break;
         case kLcDyldChainedFixups:
           parseChainedFixupsCommand(offset);
           break;
+        case kLcFunctionStarts:
+          parseFunctionStartsCommand(offset);
+          break;
         default:
           break;
       }
       offset += cmdSize;
     }
-    if (!haveEntryPoint_) {
-      XDEC_LOG_WARN(logBinary(), "'{}' has no LC_MAIN; entry point left unset", path_);
+    if (!haveEntryPoint_ && !haveEntryVa_) {
+      XDEC_LOG_WARN(logBinary(), "'{}' has no LC_MAIN or LC_UNIXTHREAD; entry point left unset",
+                    path_);
     }
     return ok();
   }
@@ -310,6 +317,49 @@ class MachOLoader {
     haveEntryPoint_ = true;
   }
 
+  void parseUnixThread(uint64_t base, uint32_t cmdSize) {
+    // thread_command: {cmd(4), cmdsize(4), [flavor(4), count(4), state(count*4)]...}
+    if (cmdSize < 8 || base > file_.bytes().size() || cmdSize > file_.bytes().size() - base) {
+      return;
+    }
+    uint64_t pos = base + 8;
+    const uint64_t end = base + cmdSize;
+    while (end - pos >= 8) {
+      const auto flavor = static_cast<uint32_t>(reader_.u32(pos));
+      const auto countWords = static_cast<uint32_t>(reader_.u32(pos + 4));
+      if (reader_.failed()) {
+        reader_.clearFailure();
+        return;
+      }
+      const uint64_t stateBase = pos + 8;
+      const uint64_t stateBytes = uint64_t{countWords} * 4;
+      if (stateBytes > end - stateBase) {
+        return;
+      }
+      uint64_t pcOffset = 0;
+      bool matched = false;
+      if (arch_ == Arch::AArch64 && flavor == kArmThreadState64 &&
+          kArmThreadState64PcOffset + 8 <= stateBytes) {
+        pcOffset = kArmThreadState64PcOffset;
+        matched = true;
+      } else if (arch_ == Arch::X86_64 && flavor == kX86ThreadState64 &&
+                 kX86ThreadState64RipOffset + 8 <= stateBytes) {
+        pcOffset = kX86ThreadState64RipOffset;
+        matched = true;
+      }
+      if (matched) {
+        const uint64_t pc = reader_.u64(stateBase + pcOffset);
+        if (!reader_.failed() && pc != 0) {
+          entryVa_ = pc;
+          haveEntryVa_ = true;
+          return;
+        }
+        reader_.clearFailure();
+      }
+      pos = stateBase + stateBytes;
+    }
+  }
+
   void parseChainedFixupsCommand(uint64_t base) {
     chainedFixupsDataOff_ = static_cast<uint32_t>(reader_.u32(base + kLinkeditDataOff));
     chainedFixupsDataSize_ = static_cast<uint32_t>(reader_.u32(base + kLinkeditDataSize));
@@ -318,6 +368,44 @@ class MachOLoader {
       return;
     }
     haveChainedFixups_ = true;
+  }
+
+  void parseFunctionStartsCommand(uint64_t base) {
+    functionStartsOff_ = static_cast<uint32_t>(reader_.u32(base + kLinkeditDataOff));
+    functionStartsSize_ = static_cast<uint32_t>(reader_.u32(base + kLinkeditDataSize));
+    if (reader_.failed()) {
+      reader_.clearFailure();
+      return;
+    }
+    haveFunctionStarts_ = true;
+  }
+
+  [[nodiscard]] std::vector<uint64_t> decodeFunctionStarts(uint64_t textBase) const {
+    std::vector<uint64_t> starts;
+    if (!haveFunctionStarts_ || functionStartsSize_ == 0 || textBase == 0) {
+      return starts;
+    }
+    const std::span<const std::byte> bytes = file_.bytes();
+    if (functionStartsOff_ > bytes.size() ||
+        functionStartsSize_ > bytes.size() - functionStartsOff_) {
+      return starts;
+    }
+    const std::span<const std::byte> stream =
+        bytes.subspan(functionStartsOff_, functionStartsSize_);
+    std::size_t pos = 0;
+    uint64_t addr = textBase;
+    while (pos < stream.size()) {
+      const uint64_t delta = readUleb(stream, pos);
+      if (delta == 0) {
+        break;
+      }
+      if (delta > std::numeric_limits<uint64_t>::max() - addr) {
+        break;
+      }
+      addr += delta;
+      starts.push_back(addr);
+    }
+    return starts;
   }
 
   void parseLoadDylib(uint64_t base) {
@@ -801,13 +889,16 @@ class MachOLoader {
     // 4-byte stride for both formats this loader decodes (arm64e's is 8);
     // see DYLD_CHAINED_PTR_64/64_OFFSET in dyld's fixup-chains.h.
     constexpr uint64_t kStride = 4;
+    const uint64_t fileSize = file_.bytes().size();
     while (true) {
-      const uint64_t fileOffset = segment.fileoff + pageBase + offsetInPage;
-      if (fileOffset + 8 > file_.bytes().size()) {
+      if (segment.fileoff > fileSize || pageBase > fileSize - segment.fileoff ||
+          offsetInPage > fileSize - segment.fileoff - pageBase ||
+          fileSize - (segment.fileoff + pageBase + offsetInPage) < 8) {
         XDEC_LOG_WARN(logBinary(), "'{}': fixup chain in segment '{}' runs past end of file",
                       path_, segment.name);
         return;
       }
+      const uint64_t fileOffset = segment.fileoff + pageBase + offsetInPage;
       const uint64_t word = reader_.u64(fileOffset);
       if (reader_.failed()) {
         reader_.clearFailure();
@@ -920,8 +1011,9 @@ class MachOLoader {
     contents.arch = arch_;
     contents.endian = Endian::Little;
     contents.pointerBits = kPointerSize * 8;
-    contents.entryPoint = haveEntryPoint_ ? fileOffsetToVa(entryFileOffset_) : 0;
-    contents.hasEntryPoint = haveEntryPoint_ && contents.entryPoint != 0;
+    contents.entryPoint =
+        haveEntryPoint_ ? fileOffsetToVa(entryFileOffset_) : (haveEntryVa_ ? entryVa_ : 0);
+    contents.hasEntryPoint = contents.entryPoint != 0;
     contents.path = path_;
     contents.neededLibraries = std::move(neededLibraries_);
     contents.symbols = std::move(symbols_);
@@ -991,7 +1083,8 @@ class MachOLoader {
         meta.objcCatlist = range;
       }
     }
-    contents.formatMetadata = std::make_unique<MachOMetadata>(meta);
+    std::vector<uint64_t> fnStarts = decodeFunctionStarts(meta.imageBase);
+    contents.formatMetadata = std::make_unique<MachOMetadata>(meta, std::move(fnStarts));
 
     contents.memory = std::move(memory_);
     contents.store.addPart(path_, std::move(file_));
@@ -1008,6 +1101,8 @@ class MachOLoader {
 
   uint64_t entryFileOffset_ = 0;
   bool haveEntryPoint_ = false;
+  uint64_t entryVa_ = 0;
+  bool haveEntryVa_ = false;
 
   uint32_t symtabOffset_ = 0;
   uint32_t symtabCount_ = 0;
@@ -1025,6 +1120,9 @@ class MachOLoader {
   uint32_t chainedFixupsDataOff_ = 0;
   uint32_t chainedFixupsDataSize_ = 0;
   bool haveChainedFixups_ = false;
+  uint32_t functionStartsOff_ = 0;
+  uint32_t functionStartsSize_ = 0;
+  bool haveFunctionStarts_ = false;
 
   /// Where to look up a chained bind's imported symbol name, resolved once
   /// per file rather than threaded through every walkChain call.

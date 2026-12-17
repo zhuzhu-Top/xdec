@@ -88,13 +88,28 @@ namespace {
   });
 }
 
-[[nodiscard]] std::string defaultObjcPluginPath() {
-  return xdec::defaultPluginPath("objc_libcxx");
-}
-
 }  // namespace
 
+int commandServeApkOrDex(std::string_view path, std::span<const std::string_view> options);
+
 int commandServe(std::string_view path, std::span<const std::string_view> options) {
+  // Route Android APK and DEX artifacts to the unified lazy-loading APK/DEX/JNI MCP server.
+  if (path.ends_with(".apk") || path.ends_with(".APK") ||
+      path.ends_with(".dex") || path.ends_with(".DEX")) {
+    return commandServeApkOrDex(path, options);
+  }
+  if (auto probe = xdec::binary::FileBuffer::fromFile(std::filesystem::path(path)); probe.hasValue()) {
+    const auto b = probe->bytes();
+    if (b.size() >= 4) {
+      const bool isDex = b[0] == std::byte{'d'} && b[1] == std::byte{'e'} &&
+                         b[2] == std::byte{'x'} && b[3] == std::byte{'\n'};
+      const bool isZip = b[0] == std::byte{'P'} && b[1] == std::byte{'K'} &&
+                         b[2] == std::byte{0x03} && b[3] == std::byte{0x04};
+      if (isDex || isZip) {
+        return commandServeApkOrDex(path, options);
+      }
+    }
+  }
   std::vector<std::string> typeSources;
   std::vector<std::string> pluginPaths;
   std::string syscallSource{xdec::types::SyscallTable::defaultName()};
@@ -135,30 +150,13 @@ int commandServe(std::string_view path, std::span<const std::string_view> option
   const auto* machoMeta =
       dynamic_cast<const xdec::binary::MachOMetadata*>(image.formatMetadata());
 
-  if (defaultPlugins && image.format() == xdec::binary::BinaryFormat::MachO) {
-    const bool already = std::any_of(pluginPaths.begin(), pluginPaths.end(), [](const std::string& p) {
-      return p.find("objc_libcxx") != std::string::npos;
-    });
-    if (!already) {
-      if (const std::string p = defaultObjcPluginPath(); !p.empty()) {
-        pluginPaths.push_back(p);
-      }
-    }
+  auto bundle = loadPipelineBundle(image, std::move(pluginPaths), defaultPlugins);
+  if (!bundle) {
+    return reportError(bundle.error());
   }
-
-  std::vector<xdec::plugin::Plugin> plugins;
-  xdec::pass::Registry registry;
-  xdec::passes::registerBuiltinPasses(registry);
-  std::vector<xdec::emit::AstTransformFn> pluginAstTransforms;
-  std::vector<xdec::emit::HlAstTransformFn> pluginHlTransforms;
-  for (const std::string& pluginPath : pluginPaths) {
-    auto plugin = xdec::plugin::Plugin::load(pluginPath, registry, &pluginAstTransforms,
-                                             &pluginHlTransforms);
-    if (!plugin) {
-      return reportError(plugin.error());
-    }
-    plugins.push_back(std::move(*plugin));
-  }
+  xdec::pass::Registry& registry = bundle->registry;
+  std::vector<xdec::emit::AstTransformFn>& pluginAstTransforms = bundle->astTransforms;
+  std::vector<xdec::emit::HlAstTransformFn>& pluginHlTransforms = bundle->hlTransforms;
 
   // Pre-build reusable code/string spans once over the mmap'd image.
   std::vector<xdec::analysis::CodeSpan> codeSpans;

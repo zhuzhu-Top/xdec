@@ -1,5 +1,6 @@
 #include "cfg/branch_pattern.h"
 
+#include <algorithm>
 #include <array>
 #include <optional>
 #include <span>
@@ -206,7 +207,7 @@ struct BoolLeafFinder {
 
 [[nodiscard]] std::optional<TwoWayCond> matchSelectLoadBranch(
     il::Function& function, const ByteReader& image, analysis::ImageEval& eval,
-    il::ExprId targetExpr) {
+    il::ExprId targetExpr, std::span<const il::BlockId> existingTargets) {
   const auto singleVal = [&eval, &function](il::ExprId id) -> std::optional<uint64_t> {
     uint64_t c = 0;
     if (function.asConstant(id, c)) {
@@ -330,6 +331,10 @@ struct BoolLeafFinder {
       }
     }
     for (unsigned hop = 0; hop < 8 && b.valid(); ++hop) {
+      if (!existingTargets.empty() &&
+          std::find(existingTargets.begin(), existingTargets.end(), b) != existingTargets.end()) {
+        return b;
+      }
       const il::Block& blk = function.block(b);
       if (blk.ops.size() == 1 && function.op(blk.ops[0]).code == il::OpCode::Branch) {
         const auto bt = function.targets(function.op(blk.ops[0]));
@@ -364,7 +369,8 @@ struct BoolLeafFinder {
   }
   // Fast path: when BoolVal algebra has already folded the jump-table address
   // itself into `load(select(cond, addrT, addrF))`.
-  if (const auto direct = matchSelectLoadBranch(function, image, eval, targetExpr)) {
+  if (const auto direct =
+          matchSelectLoadBranch(function, image, eval, targetExpr, resolvedTargets)) {
     const bool exactMatch =
         (direct->trueTarget == resolvedTargets[0] && direct->falseTarget == resolvedTargets[1]) ||
         (direct->trueTarget == resolvedTargets[1] && direct->falseTarget == resolvedTargets[0]);

@@ -406,3 +406,126 @@ TEST_CASE("cross-slot chained forwarding never leaves dangling references to del
                            : interp.readRegister(res->function->registers().find("r0")).lo;
   CHECK(got == 0x55ULL);
 }
+
+TEST_CASE("region-dse eliminates self-defining dead PrivateStack loop slots while preserving live slots",
+          "[passes][region-dse][devirt]") {
+  RegisterFile rf;
+  const RegId vsp = rf.add("vsp", 64, RegClass::General);
+  const RegId nReg = rf.add("n", 64, RegClass::General);
+  const RegId r0 = rf.add("r0", 64, RegClass::General);
+
+  AbiSpec abi;
+  abi.name = "self-def-64";
+  abi.intArgRegs = {vsp, nReg};
+  abi.intRetRegs = {r0};
+
+  MemoryRegionMap regions;
+  regions.add(MemoryRegion{.name = "vstack",
+                           .kind = RegionKind::PrivateStack,
+                           .fixedBase = std::nullopt,
+                           .baseReg = vsp,
+                           .size = 0x100,
+                           .callClobbered = false});
+
+  // b0: store [vsp+0x10] = 0 (dead self-defining bookkeeping counter);
+  //     store [vsp+0x18] = 0 (live accumulator); r0 = n; br b1
+  // b1: dead = load [vsp+0x10]; store [vsp+0x10] = dead + 7;
+  //     acc = load [vsp+0x18]; store [vsp+0x18] = acc + 3;
+  //     rem = r0 - 1; r0 = rem; brc (rem != 0), b1, b2
+  // b2: r0 = load [vsp+0x18]; ret
+  auto buildFixture = [&] {
+    FunctionBuilder b(Arch::Custom64, rf, 0x1000, "self_def_loop");
+    const BlockId b0 = b.createBlock(0x1000);
+    const BlockId b1 = b.createBlock(0x1010);
+    const BlockId b2 = b.createBlock(0x1020);
+
+    b.setInsertPoint(b0);
+    b.store(64, b.add(b.readReg(vsp), b.i64(0x10)), b.i64(0));
+    b.store(64, b.add(b.readReg(vsp), b.i64(0x18)), b.i64(0));
+    b.writeReg(r0, b.readReg(nReg));
+    b.branch(b1);
+
+    b.setInsertPoint(b1);
+    const ExprId deadVal = b.load(64, b.add(b.readReg(vsp), b.i64(0x10)));
+    b.store(64, b.add(b.readReg(vsp), b.i64(0x10)), b.add(deadVal, b.i64(7)));
+    const ExprId liveVal = b.load(64, b.add(b.readReg(vsp), b.i64(0x18)));
+    b.store(64, b.add(b.readReg(vsp), b.i64(0x18)), b.add(liveVal, b.i64(3)));
+    const ExprId rem = b.sub(b.readReg(r0), b.i64(1));
+    b.writeReg(r0, rem);
+    b.condBranch(b.cmp(ExprOp::CmpNe, rem, b.i64(0)), b1, b2);
+
+    b.setInsertPoint(b2);
+    const ExprId finalAcc = b.load(64, b.add(b.readReg(vsp), b.i64(0x18)));
+    b.writeReg(r0, finalAcc);
+    b.ret();
+    return b.finalize(Maturity::Cfg);
+  };
+
+  // 1) Exercise `region-dse` directly on SSA IL (before `region-mem2reg`
+  //    promotes the slots) to verify S3 self-defining dead slot elimination!
+  {
+    auto directBuilt = buildFixture();
+    REQUIRE(directBuilt.hasValue());
+    xdec::pass::Registry ssaReg;
+    xdec::passes::registerBuiltinPasses(ssaReg);
+    xdec::pass::Manager ssaMgr;
+    ssaMgr.setAbi(&abi);
+    xdec::pass::Pass* ssaConstruct = ssaReg.find("ssa-construct");
+    REQUIRE(ssaConstruct != nullptr);
+    const std::vector<xdec::pass::Pass*> ssaPipe{ssaConstruct};
+    REQUIRE(ssaMgr.run(**directBuilt, ssaPipe).hasValue());
+    xdec::pass::Context dseCtx(**directBuilt);
+    dseCtx.setRegions(&regions);
+    xdec::pass::Pass* dsePass = ssaReg.find("region-dse");
+    REQUIRE(dsePass != nullptr);
+    const auto dseRes = dsePass->run(dseCtx);
+    REQUIRE(dseRes.hasValue());
+    CHECK(*dseRes);
+    std::size_t deadSlotStores = 0;
+    std::size_t liveSlotStores = 0;
+    for (const BlockId bid : (*directBuilt)->blockHandles()) {
+      for (const auto oid : (*directBuilt)->block(bid).ops) {
+        const auto& op = (*directBuilt)->op(oid);
+        if (op.code != OpCode::Store) continue;
+        const auto& addr = (*directBuilt)->expr((*directBuilt)->operands(op)[0]);
+        uint64_t off = 0;
+        if (addr.op == ExprOp::Add && (*directBuilt)->asConstant(addr.operands[1], off)) {
+          if (off == 0x10) ++deadSlotStores;
+          if (off == 0x18) ++liveSlotStores;
+        }
+      }
+    }
+    CHECK(deadSlotStores == 0);
+    CHECK(liveSlotStores >= 1);
+  }
+
+  // 2) Full end-to-end `decompileFromIL` + bit-exact Interpreter verification.
+  auto built = buildFixture();
+  REQUIRE(built.hasValue());
+  xdec::pass::Registry registry;
+  xdec::passes::registerBuiltinPasses(registry);
+  DecompileFromILOptions opts;
+  opts.abi = abi;
+  opts.regions = &regions;
+  auto res = decompileFromIL(std::move(*built), registry, opts);
+  const std::string decErr = res ? std::string{} : res.error().format();
+  INFO(decErr);
+  REQUIRE(res.hasValue());
+
+  // The dead `+ 7` self-defining bookkeeping slot `[vsp+0x10]` must be gone,
+  // while the live `+ 3` accumulator must still compute `n * 3`.
+  CHECK(res->cSource.find("0x7") == std::string::npos);
+
+  ExecMemory mem;
+  std::vector<std::byte> blank(0x100, std::byte{0});
+  mem.seed(0x500000, blank);
+  Interpreter interp(*res->function, &mem);
+  interp.writeRegister(res->function->registers().find("vsp"), ConcreteValue{0x500000, 0});
+  interp.writeRegister(res->function->registers().find("n"), ConcreteValue{5, 0});
+  const auto out = interp.runFunction(res->function->entryBlock());
+  REQUIRE(out.stop == ExecStop::Return);
+  const uint64_t got = out.returnValue.has_value()
+                           ? out.returnValue->lo
+                           : interp.readRegister(res->function->registers().find("r0")).lo;
+  CHECK(got == 15ULL);
+}

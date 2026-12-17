@@ -109,11 +109,8 @@ TEST_CASE(
     INFO(text);
     CHECK(occurrences(text, "= 0xf;") == 0);
     CHECK(occurrences(text, "= 0xd;") == 0);
-    // One target stays a `goto` leaf; the other, being the entry block's
-    // natural layout successor, is reached by plain fallthrough instead of
-    // a redundant `goto` -- either way, both arms leave directly and the
-    // store this fold targets is gone.
-    CHECK(occurrences(text, "goto") >= 1);
+    // Pure return-only epilogue arms now inline directly as `return;`.
+    CHECK(occurrences(text, "return;") >= 2);
   }
 
 TEST_CASE(

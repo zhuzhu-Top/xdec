@@ -837,8 +837,13 @@ ExecOutcome Interpreter::runFunction(BlockId entry, CallHook callHook,
     const Block& block = function_->block(curBlock);
 
     // Evaluate all Phi nodes in parallel on incoming edge `prevBlock -> curBlock`.
+    // Only require `prevBlock` in `block.predecessors` when `block` actually has
+    // Phi nodes: lifted (non-SSA) functions may dynamically jump through an
+    // unresolved `IndirectBranch` to any lifted block via `blockAt(target)`.
     std::vector<std::pair<ValueId, std::optional<ConcreteValue>>> phiUpdates;
-    if (prevBlock.valid()) {
+    const bool hasPhis =
+        !block.ops.empty() && function_->op(block.ops.front()).code == OpCode::Phi;
+    if (prevBlock.valid() && hasPhis) {
       int predIndex = -1;
       for (std::size_t i = 0; i < block.predecessors.size(); ++i) {
         if (block.predecessors[i] == prevBlock) {

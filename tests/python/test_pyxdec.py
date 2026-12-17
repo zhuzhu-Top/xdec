@@ -323,3 +323,34 @@ def test_execute_with_writable_memory_and_overlay():
     assert struct.unpack("<I", res.read_bytes(0x20000, 4))[0] == (0xAABBCCDD ^ 0x11223344)
 
 
+def test_dex_submodule_and_arch_dalvik():
+    """Verifies xdec.Arch.Dalvik, xdec.dex.DexWorkspace, Image.make_layered_memory,
+    and dynamic IndirectBranch execution across Phi-free lifted blocks.
+    """
+    assert hasattr(xdec.Arch, "Dalvik")
+    assert hasattr(xdec, "dex")
+    assert hasattr(xdec.dex, "DexWorkspace")
+    assert hasattr(xdec.ast.ExprKind, "NewObj")
+    assert hasattr(xdec.ast.StmtKind, "TryCatch")
+    assert hasattr(xdec.Image, "make_layered_memory")
+    assert hasattr(xdec.Image, "symbolic_import_map")
+    assert hasattr(xdec.Image, "is_write_free_data")
+
+    rf = xdec.il.RegisterFile()
+    x0 = rf.add("x0", 64, xdec.il.RegClass.General)
+    x1 = rf.add("x1", 64, xdec.il.RegClass.General)
+    b = xdec.il.FunctionBuilder(xdec.Arch.Custom64, rf, 0x1000, "dyn_br")
+    entry = b.create_block(0x1000)
+    target = b.create_block(0x2000)
+    b.set_insert_point(entry)
+    b.indirect_branch(b.read_reg(x1), [])
+    b.set_insert_point(target)
+    b.write_reg(x0, b.i64(0x1234))
+    b.ret()
+    fn = b.finalize(xdec.il.Maturity.Cfg)
+    res = xdec.execute(fn, regs={"x1": 0x2000})
+    assert res.stop == "return"
+    assert res.regs["x0"] == 0x1234
+
+
+

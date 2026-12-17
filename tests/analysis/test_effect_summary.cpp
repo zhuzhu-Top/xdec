@@ -253,7 +253,6 @@ TEST_CASE("Dual-View structured AST + summarizeCaseEffects classifies a 10-case 
   REQUIRE(ran.hasValue());
 
   DecompileToCOptions opts;
-  opts.emit.structuredExprs = true;
   opts.captureAst = true;
   const RenderToCResult rendered = renderToC(fn, opts);
   REQUIRE(rendered.ast.has_value());

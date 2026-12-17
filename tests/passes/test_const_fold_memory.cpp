@@ -259,3 +259,46 @@ TEST_CASE("a computed address is not folded", "[passes][const-fold-memory]") {
 
   CHECK(loadCount(b.function) == 1);
 }
+
+TEST_CASE("AAPCS64 16-byte-aligned sp opaque rodata lookup folds provably to a constant",
+          "[passes][const-fold-memory]") {
+  Space space;
+  for (unsigned s = 0; s < 256; s += 16) {
+    space.bytes[Space::offsetOf(Space::kReadOnly + s)] =
+        std::byte{static_cast<uint8_t>(s ^ 0x08u)};
+  }
+  space.store64(Space::kReadOnly + 0x08, 0x1122334455667788ULL);
+
+  Builder b;
+  const BlockId entry = b.block(0x1000);
+  const ExprId sp = b.function.entryReg(b.function.registers().find("sp"));
+  const ExprId idx = b.function.binary(ExprOp::And, sp, b.i64(0xf8));
+  const ExprId vByte = b.function.valueRef(b.function.appendLoad(
+      entry, 0x1000, Type::integer(8),
+      b.function.binary(ExprOp::Add, idx, b.i64(Space::kReadOnly))));
+  const ExprId foldedOffset = b.function.binary(
+      ExprOp::And,
+      b.function.binary(ExprOp::Xor, b.function.cast(ExprOp::ZExt, Type::integer(64), vByte), sp),
+      b.i64(0xff));
+  const ExprId slotAddr =
+      b.function.binary(ExprOp::Add, foldedOffset, b.i64(Space::kReadOnly));
+  const ExprId loaded = b.load(entry, 0x1004, slotAddr);
+  b.function.appendStore(entry, 0x1008, Type::integer(64), b.i64(Space::kWritable), loaded);
+  b.function.appendReturn(entry, 0x100c);
+  b.atCfg();
+
+  runToSsa(b.function, space);
+
+  uint64_t storedVal = 0;
+  bool found = false;
+  for (const BlockId bid : b.function.blockHandles()) {
+    for (const il::OpId oid : b.function.block(bid).ops) {
+      const il::Op& op = b.function.op(oid);
+      if (op.code == OpCode::Store) {
+        found = b.function.asConstant(b.function.operands(op)[1], storedVal);
+      }
+    }
+  }
+  REQUIRE(found);
+  CHECK(storedVal == 0x1122334455667788ULL);
+}

@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <array>
 #include <cstdint>
+#include <limits>
 #include <span>
 #include <unordered_map>
 #include <unordered_set>
@@ -1022,22 +1023,77 @@ class Sccp {
 
   /// Substitutes proven `blockFacts_[B]` into non-Phi ops of `B` and proven
   /// `edgeIncoming_[pred -> B]` into each executable Phi arm of `B`.
+  /// Uses a single flat generation-stamped memo & fact table across the entire
+  /// function (zero per-block / per-Phi hash allocations) and sweeps Phis
+  /// slot-major so each incoming edge loads its FactMap once.
   bool rewriteBlockFacts() {
-    auto applyFactMap = [&](const FactMap& facts, il::ExprId root,
-                            std::unordered_map<uint32_t, il::ExprId>& memo) -> il::ExprId {
+    const std::size_t initExprCap = function_.exprCount();
+    std::vector<uint32_t> memoGen(initExprCap, 0);
+    std::vector<il::ExprId> memoVal(initExprCap);
+    std::vector<uint32_t> factGen(initExprCap, 0);
+    std::vector<uint64_t> factVal(initExprCap, 0);
+    uint32_t curGen = 0;
+    uint32_t curFactGen = 0;
+    const FactMap* loadedFacts = nullptr;
+
+    auto ensureCapacity = [&](uint32_t idx) {
+      if (idx < memoGen.size()) {
+        return;
+      }
+      const std::size_t needed =
+          std::max<std::size_t>(function_.exprCount(), static_cast<std::size_t>(idx) + 1);
+      memoGen.resize(needed, 0);
+      memoVal.resize(needed);
+      factGen.resize(needed, 0);
+      factVal.resize(needed, 0);
+    };
+
+    auto loadFacts = [&](const FactMap* facts) {
+      if (facts == loadedFacts) {
+        return;
+      }
+      if (loadedFacts != nullptr && facts->size() == loadedFacts->size() &&
+          *facts == *loadedFacts) {
+        loadedFacts = facts;
+        return;
+      }
+      loadedFacts = facts;
+      if (curGen == std::numeric_limits<uint32_t>::max()) {
+        std::fill(memoGen.begin(), memoGen.end(), 0u);
+        curGen = 1;
+      } else {
+        ++curGen;
+      }
+      if (curFactGen == std::numeric_limits<uint32_t>::max()) {
+        std::fill(factGen.begin(), factGen.end(), 0u);
+        curFactGen = 1;
+      } else {
+        ++curFactGen;
+      }
+      for (const auto& [k, v] : *facts) {
+        ensureCapacity(k);
+        factGen[k] = curFactGen;
+        factVal[k] = v;
+      }
+    };
+
+    auto applyLoadedFacts = [&](il::ExprId root) -> il::ExprId {
       auto rec = [&](auto&& self, il::ExprId id) -> il::ExprId {
         if (!id.valid()) {
           return id;
         }
-        if (const auto it = memo.find(id.index()); it != memo.end()) {
-          return it->second;
+        const uint32_t idx = id.index();
+        if (idx < memoGen.size() && memoGen[idx] == curGen) {
+          return memoVal[idx];
         }
-        if (const auto fit = facts.find(id.index()); fit != facts.end()) {
+        if (idx < factGen.size() && factGen[idx] == curFactGen) {
           const il::Expr& cur = function_.expr(id);
           if (cur.op != il::ExprOp::Const && cur.type.isScalarInteger() &&
               cur.type.bits() <= 64) {
-            const il::ExprId c = function_.constant(cur.type, fit->second);
-            memo.emplace(id.index(), c);
+            const il::ExprId c = function_.constant(cur.type, factVal[idx]);
+            ensureCapacity(idx);
+            memoGen[idx] = curGen;
+            memoVal[idx] = c;
             return c;
           }
         }
@@ -1045,17 +1101,19 @@ class Sccp {
         il::ExprId out = id;
         if (expr.operandCount > 0) {
           il::Expr rebuilt = expr;
-          bool changed = false;
+          bool exprChanged = false;
           for (unsigned i = 0; i < expr.operandCount; ++i) {
             const il::ExprId next = self(self, expr.operands[i]);
-            changed |= next != expr.operands[i];
+            exprChanged |= next != expr.operands[i];
             rebuilt.operands[i] = next;
           }
-          if (changed) {
+          if (exprChanged) {
             out = function_.intern(rebuilt);
           }
         }
-        memo.emplace(id.index(), out);
+        ensureCapacity(idx);
+        memoGen[idx] = curGen;
+        memoVal[idx] = out;
         return out;
       };
       return rec(rec, root);
@@ -1067,49 +1125,60 @@ class Sccp {
       if (!blockId.valid() || execBlocks_[blockId.index()] == 0) {
         continue;
       }
-      const auto& preds = function_.block(blockId).predecessors;
-      const FactMap* blkFacts = blockFactsFor(blockId);
-      std::unordered_map<uint32_t, il::ExprId> blkMemo;
+      const il::Block& block = function_.block(blockId);
+      const auto& preds = block.predecessors;
+      const auto& ops = block.ops;
 
-      for (const il::OpId opId : function_.block(blockId).ops) {
-        const il::Op& op = function_.op(opId);
-        const auto operands = function_.operands(op);
+      std::size_t phiCount = 0;
+      while (phiCount < ops.size() && function_.op(ops[phiCount]).code == il::OpCode::Phi) {
+        ++phiCount;
+      }
+
+      // Slot-major Phi rewrite: load each incoming edge's FactMap once for all Phis.
+      if (phiCount > 0) {
+        for (std::size_t slot = 0; slot < preds.size(); ++slot) {
+          if (!execEdges_.contains(edgeKey(preds[slot], blockId))) {
+            continue;
+          }
+          const FactMap* inc = edgeIncomingFor(preds[slot], blockId);
+          if (inc == nullptr || inc->empty()) {
+            continue;
+          }
+          loadFacts(inc);
+          for (std::size_t p = 0; p < phiCount; ++p) {
+            const il::OpId opId = ops[p];
+            const auto operands = function_.operands(function_.op(opId));
+            if (slot >= operands.size()) {
+              continue;
+            }
+            const il::ExprId orig = operands[slot];
+            const il::ExprId next = applyLoadedFacts(orig);
+            if (next != orig) {
+              rewritten.assign(operands.begin(), operands.end());
+              rewritten[slot] = next;
+              function_.setOperands(opId, rewritten);
+              changed = true;
+            }
+          }
+        }
+      }
+
+      const FactMap* blkFacts = blockFactsFor(blockId);
+      if (blkFacts == nullptr || blkFacts->empty()) {
+        continue;
+      }
+      loadFacts(blkFacts);
+      for (std::size_t oi = phiCount; oi < ops.size(); ++oi) {
+        const il::OpId opId = ops[oi];
+        const auto operands = function_.operands(function_.op(opId));
         if (operands.empty()) {
-          continue;
-        }
-        if (op.code == il::OpCode::Phi) {
-          bool touched = false;
-          for (std::size_t i = 0; i < operands.size() && i < preds.size(); ++i) {
-            if (!execEdges_.contains(edgeKey(preds[i], blockId))) {
-              continue;
-            }
-            const FactMap* inc = edgeIncomingFor(preds[i], blockId);
-            if (inc == nullptr) {
-              continue;
-            }
-            std::unordered_map<uint32_t, il::ExprId> armMemo;
-            const il::ExprId next = applyFactMap(*inc, operands[i], armMemo);
-            if (next != operands[i]) {
-              if (!touched) {
-                rewritten.assign(operands.begin(), operands.end());
-                touched = true;
-              }
-              rewritten[i] = next;
-            }
-          }
-          if (touched) {
-            function_.setOperands(opId, rewritten);
-            changed = true;
-          }
-          continue;
-        }
-        if (blkFacts == nullptr) {
           continue;
         }
         bool touched = false;
         for (std::size_t i = 0; i < operands.size(); ++i) {
-          const il::ExprId next = applyFactMap(*blkFacts, operands[i], blkMemo);
-          if (next != operands[i]) {
+          const il::ExprId orig = operands[i];
+          const il::ExprId next = applyLoadedFacts(orig);
+          if (next != orig) {
             if (!touched) {
               rewritten.assign(operands.begin(), operands.end());
               touched = true;

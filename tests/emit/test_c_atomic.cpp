@@ -143,9 +143,9 @@ TEST_CASE("a compare-and-swap prints as a logical load/compare/store",
   const std::string text = f.emit();
   INFO(text);
   CHECK(contains(text, "logical compare-and-swap"));
-  CHECK(contains(text, "= *(uint32_t*)(arg1);"));
+  CHECK(contains(text, "= *(uint32_t*)arg1;"));
   CHECK(contains(text, "if (arg2 =="));
-  CHECK(contains(text, "*(uint32_t*)(arg1) = arg3;"));
+  CHECK(contains(text, "*(uint32_t*)arg1 = arg3;"));
   CHECK(!contains(text, "aarch64.cas"));
 }
 

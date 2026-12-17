@@ -43,8 +43,7 @@ TargetProfile inferTargetProfile(const BinaryImage& image) {
     };
     // x28 is kernel-launch residue, not a dyld leak, so it names no
     // companion at all -- measured "0" on every device this project has
-    // tried (§7.4). A sidecar's own literal overrides this per binary if a
-    // future device or kernel version differs.
+    // tried (§7.4).
     profile.entryRegLiterals = {{"x28", 0}};
 
     bool security = false;

@@ -321,6 +321,79 @@ TEST_CASE("MachOMetadata resolves compact unwind bounds, __cfstring, and __objc_
   CHECK(*selSym == "selRef_doWork_");
 }
 
+TEST_CASE("Mach-O loader parses LC_UNIXTHREAD entry point and discovers BTI c roots",
+          "[binary][macho]") {
+  // Minimal 64-bit ARM64 Mach-O with LC_SEGMENT_64 (__TEXT/__text) and
+  // LC_UNIXTHREAD (ARM_THREAD_STATE64, pc = 0x8400), plus two BTI c functions.
+  std::vector<std::byte> bytes(0x1000, std::byte{0});
+  const auto put32 = [&](std::size_t off, uint32_t v) {
+    for (std::size_t i = 0; i < 4; ++i) {
+      bytes[off + i] = static_cast<std::byte>((v >> (i * 8)) & 0xffu);
+    }
+  };
+  const auto put64 = [&](std::size_t off, uint64_t v) {
+    for (std::size_t i = 0; i < 8; ++i) {
+      bytes[off + i] = static_cast<std::byte>((v >> (i * 8)) & 0xffu);
+    }
+  };
+  const auto putName = [&](std::size_t off, const char* s) {
+    for (std::size_t i = 0; s[i] != '\0'; ++i) bytes[off + i] = static_cast<std::byte>(s[i]);
+  };
+
+  constexpr uint32_t kSegCmdSize = 72 + 80;
+  constexpr uint32_t kUnixThreadSize = 16 + 68 * 4;  // 0x120
+  put32(0, 0xfeedfacfu);   // MH_MAGIC_64
+  put32(4, 0x0100000cu);   // CPU_TYPE_ARM64
+  put32(12, 2);            // MH_EXECUTE
+  put32(16, 2);            // ncmds
+  put32(20, kSegCmdSize + kUnixThreadSize);
+
+  std::size_t cur = 32;
+  put32(cur + 0, 0x19);    // LC_SEGMENT_64
+  put32(cur + 4, kSegCmdSize);
+  putName(cur + 8, "__TEXT");
+  put64(cur + 24, 0x8000);
+  put64(cur + 32, 0x1000);
+  put64(cur + 40, 0);
+  put64(cur + 48, 0x1000);
+  put32(cur + 60, 5);      // r-x
+  put32(cur + 64, 1);      // nsects
+  cur += 72;
+  putName(cur + 0, "__text");
+  putName(cur + 16, "__TEXT");
+  put64(cur + 32, 0x8400);
+  put64(cur + 40, 0x20);
+  put32(cur + 48, 0x400);
+  put32(cur + 64, 0x80000400u);
+  cur += 80;
+
+  put32(cur + 0, 0x5);     // LC_UNIXTHREAD
+  put32(cur + 4, kUnixThreadSize);
+  put32(cur + 8, 6);       // ARM_THREAD_STATE64
+  put32(cur + 12, 68);     // count in uint32_t words
+  put64(cur + 16 + 32 * 8, 0x8400);  // pc
+
+  // __text @ file 0x400 (VA 0x8400):
+  put32(0x400, 0xd503201fu);  // nop (entry without BTI c)
+  put32(0x404, 0xd65f03c0u);  // ret
+  put32(0x408, 0xd503245fu);  // bti c (0x8408)
+  put32(0x40c, 0xd65f03c0u);  // ret
+  put32(0x410, 0xd503249fu);  // bti j (0x8410 -- jump table target, NOT a root!)
+  put32(0x414, 0xd65f03c0u);  // ret
+  put32(0x418, 0xd503245fu);  // bti c (0x8418)
+  put32(0x41c, 0xd65f03c0u);  // ret
+
+  auto image = loadMachO(FileBuffer::fromBytes(bytes), "sep_test.macho");
+  REQUIRE(image);
+  CHECK((*image)->hasEntryPoint());
+  CHECK((*image)->entryPoint() == 0x8400);
+
+  const auto* meta = dynamic_cast<const MachOMetadata*>((*image)->formatMetadata());
+  REQUIRE(meta != nullptr);
+  const auto roots = meta->discoverEntryRoots(**image);
+  CHECK(roots == std::vector<uint64_t>{0x8400, 0x8408, 0x8418});
+}
+
 TEST_CASE("FileBuffer::fromFile maps a binary read-only with exact contents",
           "[binary][backing-store]") {
   const std::filesystem::path tmpPath =

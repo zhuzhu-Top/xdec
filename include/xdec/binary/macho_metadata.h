@@ -80,9 +80,15 @@ class MachOMetadata final : public FormatMetadata {
     MachORange objcCatlist;
   };
 
-  explicit MachOMetadata(Sections sections) : sections_(sections) {}
+  explicit MachOMetadata(Sections sections, std::vector<uint64_t> functionStarts = {})
+      : sections_(sections), functionStarts_(std::move(functionStarts)) {}
 
   [[nodiscard]] const Sections& sections() const noexcept { return sections_; }
+
+  /// Function start virtual addresses decoded from `LC_FUNCTION_STARTS` (sorted).
+  [[nodiscard]] const std::vector<uint64_t>& functionStarts() const noexcept {
+    return functionStarts_;
+  }
 
   /// Binary-searches `__TEXT,__unwind_info` for the function interval
   /// `[startVa, endVa)` covering `va` (or starting at `va`).
@@ -131,6 +137,7 @@ class MachOMetadata final : public FormatMetadata {
   void ensureObjcClassesIndexed(const BinaryImage& image) const;
 
   Sections sections_;
+  std::vector<uint64_t> functionStarts_;
   mutable std::once_flag objcOnce_;
   mutable std::once_flag objcClassesOnce_;
   mutable std::unordered_map<uint64_t, ObjcMethodInfo> objcMethods_;

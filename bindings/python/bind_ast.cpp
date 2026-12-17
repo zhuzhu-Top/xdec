@@ -51,9 +51,13 @@ void bindAst(py::module_& m) {
       .value("Cast", xdec::emit::HlExprKind::Cast)
       .value("Deref", xdec::emit::HlExprKind::Deref)
       .value("AddressOf", xdec::emit::HlExprKind::AddressOf)
+      .value("Index", xdec::emit::HlExprKind::Index)
+      .value("Member", xdec::emit::HlExprKind::Member)
       .value("Select", xdec::emit::HlExprKind::Select)
       .value("Call", xdec::emit::HlExprKind::Call)
-      .value("ObjcMsg", xdec::emit::HlExprKind::ObjcMsg);
+      .value("ObjcMsg", xdec::emit::HlExprKind::ObjcMsg)
+      .value("NewObj", xdec::emit::HlExprKind::NewObj)
+      .value("InstanceOf", xdec::emit::HlExprKind::InstanceOf);
 
   py::enum_<xdec::emit::HlStmtKind>(m_ast, "StmtKind")
       .value("Sequence", xdec::emit::HlStmtKind::Sequence)
@@ -72,6 +76,9 @@ void bindAst(py::module_& m) {
       .value("Goto", xdec::emit::HlStmtKind::Goto)
       .value("Break", xdec::emit::HlStmtKind::Break)
       .value("Continue", xdec::emit::HlStmtKind::Continue)
+      .value("Throw", xdec::emit::HlStmtKind::Throw)
+      .value("TryCatch", xdec::emit::HlStmtKind::TryCatch)
+      .value("Synchronized", xdec::emit::HlStmtKind::Synchronized)
       .value("Unimplemented", xdec::emit::HlStmtKind::Unimplemented)
       .value("Unreachable", xdec::emit::HlStmtKind::Unreachable);
 

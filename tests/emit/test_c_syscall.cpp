@@ -152,7 +152,7 @@ TEST_CASE("a non-constant number prints as the expression that produced it",
   const std::string text = f.emit(&table());
   INFO(text);
   CHECK(contains(text, "__xdec_syscall("));
-  CHECK(contains(text, "/* x8 */"));
+  CHECK(contains(text, "__xdec_syscall(arg8, arg1)"));
 }
 
 // No table is the pipeline running without the data file, and it must degrade
@@ -160,9 +160,12 @@ TEST_CASE("a non-constant number prints as the expression that produced it",
 // either way, and printing it is strictly more than the instruction said.
 TEST_CASE("without a table a syscall still prints as a syscall", "[emit][syscall]") {
   Fixture f;
-  f.syscall(f.function.constant(Type::integer(64), 64), {f.entryReg("x0")});
+  f.syscall(f.function.constant(Type::integer(64), 64),
+            {f.entryReg("x0"), f.function.undefined(Type::integer(64)),
+             f.function.undefined(Type::integer(64))});
   const std::string text = f.emit(nullptr);
   INFO(text);
-  CHECK(contains(text, "__xdec_syscall(0x40,"));
+  CHECK(contains(text, "__xdec_syscall(0x40, arg1)"));
+  CHECK(!contains(text, "/*undef*/"));
   CHECK(!contains(text, "__xdec_intrin_aarch64.svc"));
 }

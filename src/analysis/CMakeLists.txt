@@ -6,11 +6,13 @@ xdec_add_library(xdec_analysis
     atomic_exclusive.cpp
     call_abi.cpp
     call_target.cpp
+    callee_arity.cpp
     callsite_facts.cpp
     dispatch_region.cpp
     dispatch_values.cpp
     dispatcher_shape.cpp
     dominators.cpp
+    dynamic_alloca.cpp
     effect_summary.cpp
     entry_reg.cpp
     execution_coverage.cpp
@@ -23,6 +25,7 @@ xdec_add_library(xdec_analysis
     indexed_transform_loop.cpp
     jump_table.cpp
     known_bits.cpp
+    lazy_table.cpp
     live_register_frame.cpp
     load_inline.cpp
     loops.cpp
@@ -45,6 +48,7 @@ xdec_add_library(xdec_analysis
     value_uses.cpp
     variables.cpp
     vtable_call.cpp
+    write_free_data.cpp
     xrefs.cpp
   DEPS
     xdec_il

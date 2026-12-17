@@ -1,5 +1,6 @@
 xdec_add_library(xdec_spec
   SOURCES
+    abstract_eval.cpp
     ast.cpp
     check.cpp
     compile.cpp
@@ -8,6 +9,7 @@ xdec_add_library(xdec_spec
     lexer.cpp
     lift.cpp
     ../analysis/noreturn.cpp
+    ../analysis/outlined_fragment.cpp
     ../analysis/plt_stub.cpp
     parser.cpp
     program.cpp
@@ -19,3 +21,4 @@ xdec_add_library(xdec_spec
 
 # lexer.h is private to the front end.
 target_include_directories(xdec_spec PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}")
+target_compile_definitions(xdec_spec PRIVATE XDEC_SPEC_DIR="${CMAKE_SOURCE_DIR}/specs")

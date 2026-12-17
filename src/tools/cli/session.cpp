@@ -6,10 +6,12 @@
 #include <system_error>
 
 #include "common.h"
+#include "xdec/analysis/image_write_free.h"
 #include "xdec/analysis/plt_stub.h"
 #include "xdec/binary/macho_metadata.h"
 #include "xdec/obs/job.h"
 #include "xdec/obs/span.h"
+#include "xdec/passes/builtin.h"
 #include "xdec/spec/compile.h"
 #include "xdec/spec/parse.h"
 #include "xdec/support/composite_reader.h"
@@ -71,12 +73,24 @@ xdec::Result<xdec::types::TypeDatabase> loadTypes(std::span<const std::string> s
   return database;
 }
 
-[[nodiscard]] xdec::MemoryFacts memoryFactsOf(const BinaryImage& image) {
+[[nodiscard]] xdec::MemoryFacts memoryFactsOf(
+    const BinaryImage& image,
+    std::shared_ptr<const xdec::analysis::WriteFreeDataIndex> writeFreeData,
+    std::shared_ptr<const xdec::analysis::LazyTableIndex> lazyTables) {
   xdec::MemoryFacts facts;
-  facts.immutable = [&image](uint64_t va, uint64_t size) {
-    return image.isImmutable(va, size);
+  facts.immutable = [&image, wf = std::move(writeFreeData), lt = lazyTables](uint64_t va,
+                                                                             uint64_t size) {
+    if (image.isImmutable(va, size)) {
+      return true;
+    }
+    if (wf != nullptr && wf->isWriteFree(va, size)) {
+      return true;
+    }
+    return lt != nullptr && lt->isImmutable(va, size);
   };
-  facts.executable = [&image](uint64_t va) { return image.isExecutable(va); };
+  facts.executable = [&image, lt = lazyTables](uint64_t va) {
+    return image.isExecutable(va) || (lt != nullptr && lt->importNameAt(va).has_value());
+  };
   facts.loader = [&image](uint64_t va) {
     xdec::LoaderValue out;
     const xdec::binary::Relocation* relocation = image.relocationAt(va);
@@ -93,18 +107,40 @@ xdec::Result<xdec::types::TypeDatabase> loadTypes(std::span<const std::string> s
     }
     return out;
   };
+  if (lazyTables != nullptr && !lazyTables->empty()) {
+    facts.pureConstantReturn = [lt = std::move(lazyTables)](uint64_t calleeVa) {
+      return lt->pureConstantReturn(calleeVa);
+    };
+  }
   return facts;
 }
 
-[[nodiscard]] xdec::ByteReader imageReaderOf(const BinaryImage& image) {
-  return [&image](uint64_t va, std::span<std::byte> out) { return image.read(va, out); };
+[[nodiscard]] xdec::ByteReader imageReaderOf(
+    const BinaryImage& image,
+    std::shared_ptr<const xdec::analysis::LazyTableIndex> lazyTables) {
+  return [&image, lt = std::move(lazyTables)](uint64_t va, std::span<std::byte> out) {
+    if (lt != nullptr && lt->read(va, out)) {
+      return xdec::ok();
+    }
+    return image.read(va, out);
+  };
 }
 
-[[nodiscard]] xdec::emit::SymbolResolver symbolResolverOf(const BinaryImage& image) {
+[[nodiscard]] xdec::emit::SymbolResolver symbolResolverOf(
+    const BinaryImage& image,
+    std::shared_ptr<const xdec::analysis::LazyTableIndex> lazyTables) {
   const auto* machoMeta =
       dynamic_cast<const xdec::binary::MachOMetadata*>(image.formatMetadata());
-  return [&image, machoMeta](uint64_t va) {
+  return [&image, machoMeta, lt = std::move(lazyTables)](uint64_t va) {
     xdec::emit::SymbolRef out;
+    if (lt != nullptr) {
+      if (const auto imp = lt->importNameAt(va)) {
+        out.name = std::string{*imp};
+        out.offset = 0;
+        out.isFunction = true;
+        return out;
+      }
+    }
     // Containing, not exact: the offset is half the answer (see emit::SymbolRef),
     // and an exact hit is just the containing symbol with an offset of zero.
     const xdec::binary::Symbol* symbol = image.symbolContaining(va);
@@ -163,14 +199,22 @@ namespace {
 }
 }  // namespace
 
-[[nodiscard]] xdec::pass::NameAt nameResolverOf(const BinaryImage& image,
-                                                 const xdec::ByteReader& reader,
-                                                 const xdec::MemoryFacts& facts,
-                                                 const xdec::binary::TargetProfile& profile) {
+[[nodiscard]] xdec::pass::NameAt nameResolverOf(
+    const BinaryImage& image, const xdec::ByteReader& reader, const xdec::MemoryFacts& facts,
+    const xdec::binary::TargetProfile& profile,
+    std::shared_ptr<const xdec::analysis::LazyTableIndex> lazyTables) {
   const auto* machoMeta =
       dynamic_cast<const xdec::binary::MachOMetadata*>(image.formatMetadata());
-  return [&image, machoMeta, &reader, &facts, &profile](uint64_t va) {
+  return [&image, machoMeta, &reader, &facts, &profile, lt = std::move(lazyTables)](uint64_t va) {
     xdec::pass::SymbolName out;
+    if (lt != nullptr) {
+      if (const auto imp = lt->importNameAt(va)) {
+        const auto alias = profile.symbolAliases.find(std::string{*imp});
+        out.name = alias == profile.symbolAliases.end() ? std::string{*imp} : alias->second;
+        out.isFunction = true;
+        return out;
+      }
+    }
     const xdec::binary::Symbol* symbol = image.symbolContaining(va);
     if (symbol != nullptr && symbol->va == va) {
       out.name = symbol->name;
@@ -282,8 +326,12 @@ xdec::Result<SessionContext> SessionContext::open(std::string_view path,
   // driverOptions()) captures these by reference, and a fresh one recomputed
   // on every call would leave those closures pointing at a destroyed
   // temporary (see SessionContext::names()'s doc comment).
-  ctx.memory_ = memoryFactsOf(*ctx.image);
-  ctx.reader_ = imageReaderOf(*ctx.image);
+  ctx.writeFreeData_ = std::make_shared<xdec::analysis::WriteFreeDataIndex>(
+      xdec::analysis::analyzeImageWriteFreeData(*ctx.engine, *ctx.image));
+  ctx.lazyTables_ = std::make_shared<xdec::analysis::LazyTableIndex>(
+      xdec::analysis::analyzeImageLazyTables(*ctx.engine, *ctx.image, ctx.writeFreeData_.get()));
+  ctx.memory_ = memoryFactsOf(*ctx.image, ctx.writeFreeData_, ctx.lazyTables_);
+  ctx.reader_ = imageReaderOf(*ctx.image, ctx.lazyTables_);
   ctx.profile = xdec::binary::inferTargetProfile(*ctx.image);
   ctx.buildEntryRegFacts(std::filesystem::path{path});
 
@@ -419,6 +467,38 @@ xdec::decompile::DriverOptions SessionContext::driverOptions() const {
   options.names = names();
   options.entryRegs = entryRegs_.empty() ? nullptr : &entryRegs_;
   return options;
+}
+
+xdec::Result<PipelineBundle> loadPipelineBundle(
+    const BinaryImage& image, std::vector<std::string> pluginPaths,
+    bool includeDefaultPlugins, bool logLoaded) {
+  if (includeDefaultPlugins && image.format() == xdec::binary::BinaryFormat::MachO) {
+    const bool already = std::any_of(
+        pluginPaths.begin(), pluginPaths.end(),
+        [](const std::string& p) { return p.find("objc_libcxx") != std::string::npos; });
+    if (!already) {
+      if (const std::string p = xdec::defaultPluginPath("objc_libcxx"); !p.empty()) {
+        pluginPaths.push_back(p);
+      }
+    }
+  }
+
+  PipelineBundle bundle;
+  bundle.resolvedPluginPaths = std::move(pluginPaths);
+  xdec::passes::registerBuiltinPasses(bundle.registry);
+  for (const std::string& pluginPath : bundle.resolvedPluginPaths) {
+    auto plugin = xdec::plugin::Plugin::load(pluginPath, bundle.registry, &bundle.astTransforms,
+                                             &bundle.hlTransforms);
+    if (!plugin) {
+      return xdec::err(std::move(plugin).error());
+    }
+    if (logLoaded) {
+      note("plugin: {} ({} pass(es), {} ast transform(s))", pluginPath,
+           plugin->registeredPasses(), plugin->registeredAstTransforms());
+    }
+    bundle.plugins.push_back(std::move(*plugin));
+  }
+  return bundle;
 }
 
 }  // namespace xdec::cli

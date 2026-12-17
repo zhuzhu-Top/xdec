@@ -211,3 +211,42 @@ TEST_CASE("iOS Mach-O nop + ldr literal + br stub decodes to the lazy symbol slo
   REQUIRE(got.has_value());
   CHECK(*got == 0x1000a8078ULL);
 }
+
+TEST_CASE("in-function global loads and indirect BLR calls are not PLT stubs",
+          "[analysis][plt-stub]") {
+  Bytes image;
+  // Standard ELF 4-insn .plt stub IS recognized:
+  //   adrp x16, page; ldr x17, [x16, #off]; add x16, x16, #off; br x17
+  image.word(0x10000, adrp(16, 0x10000));
+  image.word(0x10004, ldr(17, 16, 0x40));
+  image.word(0x10008, addImm64(16, 16, 0x40));
+  image.word(0x1000c, 0xd61f0220u);  // br x17
+  const std::optional<uint64_t> elfPlt = pltGotSlot(image.reader(), 0x10000);
+  REQUIRE(elfPlt.has_value());
+  CHECK(*elfPlt == 0x20040ULL);
+
+  // Normal basic block loading a global and calling it via BLR (not BR) is NOT a stub:
+  //   adrp x8, page; add x8, x8, #0x510; ldr x8, [x8]; blr x8
+  image.word(0x11000, adrp(8, 0x10000));
+  image.word(0x11004, addImm64(8, 8, 0x510));
+  image.word(0x11008, ldr(8, 8, 0));
+  image.word(0x1100c, 0xd63f0100u);  // blr x8
+  CHECK_FALSE(pltGotSlot(image.reader(), 0x11000).has_value());
+
+  // Normal basic block loading a global followed by arithmetic is NOT a stub:
+  //   adrp x8, page; ldr x8, [x8, #0x10]; add x8, x8, #1
+  image.word(0x12000, adrp(8, 0x10000));
+  image.word(0x12004, ldr(8, 8, 0x10));
+  image.word(0x12008, addImm64(8, 8, 1));
+  image.word(0x1200c, 0xaa0803e0u);  // mov x0, x8
+  CHECK_FALSE(pltGotSlot(image.reader(), 0x12000).has_value());
+
+  // Intra-function indirect jump trampoline through `x8` (not AAPCS64 IP0/IP1
+  // `x16`/`x17`) is NOT a linker PLT stub:
+  //   adrp x8, page; add x8, x8, #0x928; ldr x8, [x8, #0x150]; br x8
+  image.word(0x13000, adrp(8, 0x10000));
+  image.word(0x13004, addImm64(8, 8, 0x928));
+  image.word(0x13008, ldr(8, 8, 0x150));
+  image.word(0x1300c, 0xd61f0100u);  // br x8
+  CHECK_FALSE(pltGotSlot(image.reader(), 0x13000).has_value());
+}

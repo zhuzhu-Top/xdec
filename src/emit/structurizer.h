@@ -55,6 +55,36 @@ class DenseBlockSet {
   std::vector<uint8_t> present_;
 };
 
+class ScopedHeader {
+ public:
+  ScopedHeader(DenseBlockSet& set, il::BlockId block) : set_(set), block_(block) {
+    (void)set_.insert(block_);
+  }
+  ~ScopedHeader() { set_.erase(block_); }
+  ScopedHeader(const ScopedHeader&) = delete;
+  ScopedHeader& operator=(const ScopedHeader&) = delete;
+
+ private:
+  DenseBlockSet& set_;
+  il::BlockId block_;
+};
+
+namespace detail {
+
+[[nodiscard]] StmtPtr cloneStmt(const Stmt* node);
+[[nodiscard]] std::size_t statementWeight(const Stmt* node);
+[[nodiscard]] bool containsSwitch(const Stmt* node);
+void elideFallthroughGotos(StmtPtr& node, il::BlockId next);
+void restructureSkipGotos(StmtPtr& node);
+void rewriteLoopExitToBreak(StmtPtr& node, il::BlockId exit);
+void collectReferences(const Stmt* node, std::set<il::BlockId>& out);
+void countReferences(const Stmt* node, std::map<il::BlockId, std::size_t>& counts);
+[[nodiscard]] bool containsLoopStmt(const Stmt* node);
+void collectReferencedBlocks(const Stmt* node, std::size_t groupIndex,
+                             std::map<il::BlockId, std::size_t>& out);
+
+}  // namespace detail
+
 class Structurizer {
  public:
   Structurizer(const il::Function& function, const analysis::Dominators& dominators,

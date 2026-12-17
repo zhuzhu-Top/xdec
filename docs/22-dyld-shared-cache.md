@@ -303,18 +303,11 @@ v1 = *(uint32_t*)(a1 + 8) ^ ((a1 ^ 0x182B2851) * 1633790317);
 
 `EntryReg(x0)` alone is honestly *top*: nothing static says what a caller
 passes, and no per-binary or per-platform fact can say it either — a
-different caller passes a different value on every call. An earlier
-revision of this project tried to work around that by hand-capturing one
-call site's concrete `x0`/`*(x0+8)` values into a sidecar file and freezing
-them as facts (`ArgumentPointeeFact`); see docs/24-apple-indirect-dispatch.md
-§4 for why that approach was abandoned and removed — it can validate that
-*one specific path* decodes correctly, but the same manual capture would be
-needed at every one of the thousands of `br`/call sites this obfuscator
-produces across `absd` and `AuthKit.framework`, which does not scale to
-decompiling the library as a whole. `sub_192464d44`'s own switch, and
-`sub_192464f5c`'s tail call into it, are consequently left unresolved by
-this project's general-purpose passes, exactly as any other argument-derived
-index would be.
+different caller passes a different value on every call. In single-function
+static analysis, `sub_192464d44`'s own switch and `sub_192464f5c`'s branch
+into it therefore depend on inter-procedural symbolic propagation (`--ipa`)
+from their callers (see `docs/24-apple-indirect-dispatch.md` §3.2) or
+bounded jump-table recovery rather than guessing concrete argument values.
 
 ## 7. Result: `sub_192464d44`
 

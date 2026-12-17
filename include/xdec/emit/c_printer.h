@@ -26,6 +26,7 @@
 #include <optional>
 #include <string>
 
+#include "xdec/analysis/dominators.h"
 #include "xdec/analysis/entry_reg.h"
 #include "xdec/analysis/stack_frame.h"
 #include "xdec/analysis/variables.h"
@@ -122,6 +123,11 @@ struct COptions {
   std::string name;
   /// Emit block addresses as comments before each block's statements.
   bool annotateBlocks = true;
+  /// Emit forward declarations for called functions (`uint64_t sub_XXXX();`)
+  /// and untyped globals (`extern uint8_t g_XXXX[];`) in the file preamble.
+  /// Off by default to match IDA / Hex-Rays readability; enable when
+  /// producing standalone compile-checked translation units.
+  bool emitForwardDecls = false;
   /// Write a returned or assigned conditional select as an `if` rather than a
   /// `?:`. The compiler's branchless form is one expression; a chain of them (a
   /// clamp, a three-way compare) is one expression per nesting level, and the
@@ -155,10 +161,6 @@ struct COptions {
   bool objcSyntax = true;
   /// Target output dialect (`EmitLanguage::C` or `EmitLanguage::Objc`).
   EmitLanguage language = EmitLanguage::C;
-  /// When true, `lowerToHlAst` builds full structured `HlExpr` trees
-  /// (Binary/Unary/Cast/Deref/AddressOf/Select/...) with `il::ExprId`/`il::OpId`
-  /// provenance instead of collapsing expressions to `HlExprKind::Raw`.
-  bool structuredExprs = false;
   /// High-level AST transforms applied after `lowerToHlAst` and before rendering.
   std::vector<HlAstTransformFn> hlTransforms;
   /// How to name addresses: callees, and the function itself. Absent means
@@ -214,6 +216,9 @@ struct COptions {
   /// Empty suppresses the include; the caller is then responsible for
   /// making those names available some other way.
   std::string helpersHeader = "xdec_helpers.h";
+  /// Precomputed dominator tree when the caller already has one (e.g. from
+  /// `AnalysisCache`). Optional; `CContext` computes it on demand when null.
+  const analysis::Dominators* dominators = nullptr;
 };
 
 struct PrintResult {

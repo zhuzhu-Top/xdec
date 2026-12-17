@@ -86,7 +86,7 @@ TEST_CASE("a global load with one fresh reader prints the dereference in place, 
   const std::string text = f.emit();
   INFO(text);
   CHECK(occurrences(text, "t0 =") == 0);
-  CHECK(occurrences(text, "(*(uint32_t*)(0x9000)) = (*(uint32_t*)(0x400900));") == 1);
+  CHECK(occurrences(text, "*(uint32_t*)0x9000 = *(uint32_t*)0x400900;") == 1);
 }
 
 TEST_CASE("an argument-plus-offset load with one fresh reader folds the same way",
@@ -103,7 +103,7 @@ TEST_CASE("an argument-plus-offset load with one fresh reader folds the same way
   // its use (folds), one with an intervening call (does not).
   const std::string text = f.emit();
   INFO(text);
-  CHECK(occurrences(text, "(*(uint32_t*)(0x9000))") == 1);
+  CHECK(occurrences(text, "*(uint32_t*)0x9000") == 1);
 }
 
 TEST_CASE("a call between the load and its use keeps the ordinary temporary",
@@ -118,5 +118,5 @@ TEST_CASE("a call between the load and its use keeps the ordinary temporary",
 
   const std::string text = f.emit();
   INFO(text);
-  CHECK(occurrences(text, "= (*(uint32_t*)(0x400900));") == 1);
+  CHECK(occurrences(text, "= *(uint32_t*)0x400900;") == 1);
 }

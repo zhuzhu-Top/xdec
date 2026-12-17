@@ -1,6 +1,7 @@
 xdec_add_executable(xdec
   SOURCES
     main.cpp
+    cli/cmd_dex.cpp
     cli/cmd_exec.cpp
     cli/cmd_explore.cpp
     cli/cmd_image.cpp
@@ -8,6 +9,7 @@ xdec_add_executable(xdec
     cli/cmd_misc.cpp
     cli/cmd_pipeline.cpp
     cli/cmd_serve.cpp
+    cli/cmd_serve_apk.cpp
     cli/cmd_spec.cpp
     cli/cmd_types.cpp
     cli/common.cpp
@@ -20,6 +22,7 @@ xdec_add_executable(xdec
     xdec_spec
     xdec_il
     xdec_binary
+    xdec_dex
     xdec_pass
     xdec_passes
       xdec_decompile

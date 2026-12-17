@@ -104,7 +104,8 @@ class Scan {
   std::vector<il::ExprId> entryLeaves_;      // every EntryReg leaf seen
   std::vector<il::OpId> memoryOps_;          // loads and stores
   std::vector<il::OpId> phis_;               // in block order
-  std::vector<std::pair<il::ExprId, il::ExprId>> signedUses_;  // (leaf-ish, user)
+  std::vector<std::pair<il::ExprId, il::ExprId>> signedUses_;  // (operand, user)
+  std::vector<il::ExprId> unsignedUses_;                       // operands of unsigned ops (veto signed)
   std::vector<WidthUse> leafUses_;           // indexed by argument RegId index
   std::vector<uint8_t> leafHasUse_;
   std::vector<WidthUse> valueUses_;          // indexed by ValueId index
@@ -155,9 +156,27 @@ class Scan {
       case il::ExprOp::RemS:
       case il::ExprOp::MulHiS:
       case il::ExprOp::SExt:
-        // Signed operations are evidence about their operand leaves.
         for (unsigned index = 0; index < expr.operandCount; ++index) {
           signedUses_.emplace_back(expr.operand(index), root);
+        }
+        break;
+      case il::ExprOp::ShrS:
+        if (expr.operandCount >= 1) {
+          signedUses_.emplace_back(expr.operand(0), root);
+        }
+        break;
+      case il::ExprOp::CmpLtU:
+      case il::ExprOp::CmpLeU:
+      case il::ExprOp::DivU:
+      case il::ExprOp::RemU:
+      case il::ExprOp::MulHiU:
+        for (unsigned index = 0; index < expr.operandCount; ++index) {
+          unsignedUses_.push_back(expr.operand(index));
+        }
+        break;
+      case il::ExprOp::ShrU:
+        if (expr.operandCount >= 1) {
+          unsignedUses_.push_back(expr.operand(0));
         }
         break;
       default:
@@ -900,10 +919,19 @@ VariableTable VariableTable::recover(const il::Function& function,
   // keeps its state value live in a register/phi between the spill and its
   // use in the table address, so the slot that carries it is store-only --
   // excluding store-only slots throws away exactly the case this exists for.)
+  // Incoming stack parameters sit at `entry_sp + 0` on link-register ABIs
+  // (AArch64, RISC-V, ARM, MIPS, etc.) and at `entry_sp + ptrBytes` on ABIs
+  // where `call` pushes the return address onto the stack (x86 / x86_64).
+  const bool returnAddressOnStack =
+      !activeAbi.linkRegister.valid() &&
+      (function.arch() == Arch::X86 || function.arch() == Arch::X86_64);
+  const int64_t stackParamBase =
+      returnAddressOnStack ? static_cast<int64_t>(activeAbi.pointerBits / 8) : 0;
+
   std::optional<int64_t> stateDelta;
   std::size_t stateDeltaCount = 0;
   for (const auto& [delta, constants] : slotConstants) {
-    if (constants.size() < kStateConstantThreshold) {
+    if (delta >= stackParamBase || constants.size() < kStateConstantThreshold) {
       continue;
     }
     if (constants.size() > stateDeltaCount) {
@@ -914,11 +942,13 @@ VariableTable VariableTable::recover(const il::Function& function,
   for (const auto& [delta, width] : slotWidths) {
     Variable var;
     var.kind = VarKind::Local;
+    var.isStackParam = delta >= stackParamBase;
     if (stateDelta.has_value() && delta == *stateDelta) {
       var.name = "state";
+    } else if (var.isStackParam) {
+      var.name = std::format("starg_{:x}", delta);
     } else {
-      var.name = delta <= 0 ? std::format("var_{:x}", -delta)
-                            : std::format("starg_{:x}", delta);
+      var.name = std::format("var_{:x}", -delta);
     }
     var.stackDelta = delta;
     var.type.width = std::max(width, 8u);
@@ -1062,23 +1092,56 @@ VariableTable VariableTable::recover(const il::Function& function,
     }
   }
 
-  // Signedness refinement: any signed operation over a variable's leaf
-  // promotes it. Only the leaf itself counts — a signed use of a derived
-  // value says nothing about the source.
-  for (const auto& [leafId, user] : scan.signedUses_) {
+  // Signedness refinement: promote a variable to signed (`int32_t` / `int64_t`)
+  // iff it is used in at least one signed operation (including through a
+  // width-matching `Trunc`, e.g. `CmpLtS(Trunc:i32(x0), ...)`) AND NEVER used
+  // in an unsigned comparison, unsigned division/remainder, or logical shift.
+  const auto unwrapSignedLeaf = [&](il::ExprId id, uint32_t& outOpWidth) -> il::ExprId {
+    const il::Expr& e = function.expr(id);
+    outOpWidth = e.type.isScalarInteger() ? e.type.bits() : 64;
+    if (e.op == il::ExprOp::Trunc && e.operandCount == 1) {
+      return e.operand(0);
+    }
+    return id;
+  };
+  std::unordered_set<uint32_t> unsignedArgRoots;
+  std::unordered_set<uint32_t> unsignedTempVals;
+  for (const il::ExprId uId : scan.unsignedUses_) {
+    uint32_t w = 0;
+    const il::Expr& leaf = function.expr(unwrapSignedLeaf(uId, w));
+    if (leaf.op == il::ExprOp::EntryReg) {
+      unsignedArgRoots.insert(static_cast<uint32_t>(leaf.immediate));
+    } else if (leaf.op == il::ExprOp::Value) {
+      unsignedTempVals.insert(static_cast<uint32_t>(leaf.immediate));
+    }
+  }
+  for (const auto& [operandId, user] : scan.signedUses_) {
     (void)user;
-    const il::Expr& leaf = function.expr(leafId);
+    uint32_t opWidth = 0;
+    const il::Expr& leaf = function.expr(unwrapSignedLeaf(operandId, opWidth));
     if (leaf.op == il::ExprOp::EntryReg) {
       const il::RegId root{static_cast<uint32_t>(leaf.immediate)};
+      if (unsignedArgRoots.contains(root.index())) {
+        continue;
+      }
       if (const auto found = table.argByRoot_.find(root.index());
           found != table.argByRoot_.end()) {
-        table.args_[found->second].type.isSigned = true;
+        Variable& arg = table.args_[found->second];
+        if (arg.type.pointerDepth == 0 && arg.type.width == opWidth) {
+          arg.type.isSigned = true;
+        }
       }
     } else if (leaf.op == il::ExprOp::Value) {
       const il::ValueId value{static_cast<uint32_t>(leaf.immediate)};
+      if (unsignedTempVals.contains(value.index())) {
+        continue;
+      }
       if (const auto found = table.tempByValue_.find(value.index());
           found != table.tempByValue_.end()) {
-        table.temps_[found->second].type.isSigned = true;
+        Variable& temp = table.temps_[found->second];
+        if (temp.type.pointerDepth == 0 && temp.type.width == opWidth) {
+          temp.type.isSigned = true;
+        }
       }
     }
   }

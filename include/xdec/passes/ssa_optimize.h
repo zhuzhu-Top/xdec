@@ -39,4 +39,10 @@ namespace xdec::passes {
 [[nodiscard]] std::unique_ptr<pass::Pass> makeSsaOptimizePass(
     std::string name = "ssa-optimize");
 
+/// Lightweight single-pass SSA optimizer (Phi simplification + algebra fold +
+/// trampoline elision + DCE; skips fixpoint SCCP, small-domain enumeration,
+/// and dominating-condition propagation) for clean non-obfuscated Fast Path.
+[[nodiscard]] std::unique_ptr<pass::Pass> makeSsaFastOptimizePass(
+    std::string name = "ssa-fast-optimize");
+
 }  // namespace xdec::passes

@@ -349,3 +349,52 @@ TEST_CASE("randomized Linear and Poly2 MBA fuzz oracle across i8/i16/i32/i64",
     }
   }
 }
+
+TEST_CASE("complementary-mask and shifted-mask linear MBAs simplify to a single XOR",
+          "[passes][algebra][mba]") {
+  MbaFixture f;
+  // 1. (~x & M) | (x & ~M) -> x ^ M (32-bit)
+  const ExprId x32 = f.reg("x0", 32);
+  constexpr uint32_t kM32 = 0x83c7ba96u;
+  const ExprId c1 = f.bor(f.band(f.bnot(x32), f.k(kM32, 32)), f.band(x32, f.k(~kM32, 32)));
+  const ExprId r1 = xdec::passes::simplifyAlgebra(f.fn, c1);
+  CHECK(r1 == f.bxor(x32, f.k(kM32, 32)));
+
+  // 2. (0xfffffffe - ((x | M) + (~x | ~M))) ^ K -> x ^ (~M ^ K) (32-bit)
+  constexpr uint32_t kM2 = 0x4e019049u;
+  constexpr uint32_t kK2 = 0x048596cbu;
+  const ExprId c2 = f.bxor(
+      f.sub(f.k(0xfffffffeu, 32), f.add(f.bor(x32, f.k(kM2, 32)), f.bor(f.bnot(x32), f.k(~kM2, 32)))),
+      f.k(kK2, 32));
+  const ExprId r2 = xdec::passes::simplifyAlgebra(f.fn, c2);
+  CHECK(r2 == f.bxor(x32, f.k((~kM2) ^ kK2, 32)));
+
+  // 3. (((x & (M & low63)) << 1) - x + ~M) ^ K -> x ^ (~M ^ K) (64-bit)
+  const ExprId x64 = f.reg("x0", 64);
+  constexpr uint64_t kInv64 = 0x0c6dc7c79f931af1ULL;
+  constexpr uint64_t kMask63 = (~kInv64) & 0x7fffffffffffffffULL;
+  constexpr uint64_t kK64 = 0x17f5b8d8f5076360ULL;
+  const ExprId c3 = f.bxor(
+      f.add(f.sub(f.shl(f.band(x64, f.k(kMask63, 64)), f.k(1, 64)), x64), f.k(kInv64, 64)),
+      f.k(kK64, 64));
+  const ExprId r3 = xdec::passes::simplifyAlgebra(f.fn, c3);
+  CHECK(r3 == f.bxor(x64, f.k(kInv64 ^ kK64, 64)));
+}
+
+TEST_CASE("general affine-leaf normalization solves arbitrary affine linear MBAs safely",
+          "[passes][algebra][mba]") {
+  MbaFixture f;
+  const ExprId base = f.reg("x0", 64);
+  constexpr uint64_t kD = 0xffffffffffffff58ULL;
+  constexpr uint64_t kC = 0x1828428c13470346ULL;
+  const ExprId leaf = f.add(base, f.k(kD, 64));
+
+  // (base + (D + C)) - ((base + D) | C)  ===  (base + D) & C
+  const ExprId affineOr = f.sub(f.add(base, f.k(kD + kC, 64)), f.bor(leaf, f.k(kC, 64)));
+  CHECK(xdec::passes::simplifyLinearMba(f.fn, affineOr) == f.band(leaf, f.k(kC, 64)));
+
+  // Negative cost-gate check: base + ((base + D) & C) must NOT be rewritten to
+  // a more expensive form `(L - D) + (L & C)`.
+  const ExprId nonMba = f.add(base, f.band(leaf, f.k(kC, 64)));
+  CHECK(xdec::passes::simplifyLinearMba(f.fn, nonMba) == nonMba);
+}

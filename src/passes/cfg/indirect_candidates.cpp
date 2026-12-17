@@ -146,10 +146,11 @@ std::vector<uint64_t> tableCandidates(pass::Context& context, const ByteReader& 
     return {};
   }
 
-  // A bound is on the index, so the entry count is one more than it.
-  const std::optional<uint64_t> proven = [&] {
+  // A bound is on the index, possibly shifted by a non-zero switch base
+  // (`(x - C) <=u K` -> `x in [C, C + K]`).
+  const std::optional<analysis::IndexRange> proven = [&] {
     XDEC_SPAN(span, "resolve", "index-bound");
-    return analysis::boundOnIndex(function, dominators, blockId, table->index);
+    return analysis::rangeOnIndex(function, dominators, blockId, table->index);
   }();
 
   // The precise paths: enumerate the entries the index can actually select,
@@ -175,11 +176,11 @@ std::vector<uint64_t> tableCandidates(pass::Context& context, const ByteReader& 
                               bool tolerateDeadCombinations) -> std::vector<uint64_t> {
     std::vector<uint64_t> out;
     for (const uint64_t index : indices) {
-      if (proven.has_value() && index > *proven) {
+      if (proven.has_value() && (index < proven->low || index > proven->high)) {
         XDEC_LOG_DEBUG(resolveLog(),
                        "table at {:#x}: {} includes {} but the guard bounds the index "
-                       "to {}; the two disagree, so it is not trusted",
-                       table->base, provenance, index, *proven);
+                       "to [{}..{}]; the two disagree, so it is not trusted",
+                       table->base, provenance, index, proven->low, proven->high);
         return {};
       }
       uint64_t va = readJumpTableTarget(image, *table, index);
@@ -385,8 +386,12 @@ std::vector<uint64_t> tableCandidates(pass::Context& context, const ByteReader& 
   }
 
   std::vector<uint64_t> guardedIndices;
-  guardedIndices.reserve(*proven + 1);
-  for (uint64_t index = 0; index <= *proven; ++index) {
+  const uint64_t span = proven->high - proven->low;
+  if (span > 16384) {
+    return {};
+  }
+  guardedIndices.reserve(span + 1);
+  for (uint64_t index = proven->low; index <= proven->high; ++index) {
     guardedIndices.push_back(index);
   }
   return entriesFor(guardedIndices, "the guard bounding its index",

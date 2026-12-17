@@ -9,6 +9,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <functional>
+#include <optional>
 #include <span>
 #include <string>
 
@@ -62,6 +63,11 @@ struct LoaderValue {
 /// relocation covers.
 using LoaderValueQuery = std::function<LoaderValue(uint64_t va)>;
 
+/// Optional pure constant-return oracle: returns `c` when a call to `calleeVa`
+/// is statically proven to have no observable side effects (after one-time lazy
+/// init) and always return constant `c` (e.g. a lazy dispatch-table getter).
+using PureConstantReturnQuery = std::function<std::optional<uint64_t>(uint64_t calleeVa)>;
+
 /// What a consumer may know about the address space beyond the bytes a
 /// ByteReader hands over.
 ///
@@ -74,6 +80,7 @@ struct MemoryFacts {
   ImmutableMemoryTest immutable;
   ExecutableMemoryTest executable;
   LoaderValueQuery loader;
+  PureConstantReturnQuery pureConstantReturn;
 
   [[nodiscard]] bool isImmutable(uint64_t va, uint64_t size) const {
     return immutable && immutable(va, size);
@@ -83,6 +90,9 @@ struct MemoryFacts {
   }
   [[nodiscard]] LoaderValue loaderValueAt(uint64_t va) const {
     return loader ? loader(va) : LoaderValue{};
+  }
+  [[nodiscard]] std::optional<uint64_t> pureConstantReturnOf(uint64_t calleeVa) const {
+    return pureConstantReturn ? pureConstantReturn(calleeVa) : std::nullopt;
   }
 };
 

@@ -85,7 +85,9 @@ class FlagConditionRewrite {
         return onlyAlways(code);
       }
       case il::FlagOp::AddCarry:
+        return rewriteAddCarry(code);
       case il::FlagOp::SubCarry:
+        return rewriteSubCarry(code);
       case il::FlagOp::Count:
         return onlyAlways(code);
     }
@@ -267,9 +269,89 @@ class FlagConditionRewrite {
     }
   }
 
+  // adcs a, b, c — AddWithCarry(a, b, c) where c is 1-bit carry-in.
+  [[nodiscard]] il::ExprId rewriteAddCarry(il::ConditionCode code) {
+    const il::ExprId a = flagDef_.operands[0];
+    const il::ExprId b = flagDef_.operands[1];
+    const il::ExprId c = flagDef_.operands[2];
+    const il::Type type = il::Type::integer(il::flagDefWidth(flagDef_.immediate));
+    const auto cExt = [&] { return function_.cast(il::ExprOp::ZExt, type, c); };
+    const auto s1 = [&] { return function_.binary(il::ExprOp::Add, a, b); };
+    const auto sum = [&] { return function_.binary(il::ExprOp::Add, s1(), cExt()); };
+    const auto zero = [&] { return function_.constant(type, 0); };
+    const auto carryOut = [&] {
+      const il::ExprId partial = s1();
+      const il::ExprId total = function_.binary(il::ExprOp::Add, partial, cExt());
+      return function_.binary(il::ExprOp::Or,
+                              function_.binary(il::ExprOp::CmpLtU, partial, a),
+                              function_.binary(il::ExprOp::CmpLtU, total, partial));
+    };
+    switch (code) {
+      case il::ConditionCode::Equal: return function_.binary(il::ExprOp::CmpEq, sum(), zero());
+      case il::ConditionCode::NotEqual:
+        return function_.binary(il::ExprOp::CmpNe, sum(), zero());
+      case il::ConditionCode::Negative:
+        return function_.binary(il::ExprOp::CmpLtS, sum(), zero());
+      case il::ConditionCode::NonNegative:
+        return function_.binary(il::ExprOp::CmpLeS, zero(), sum());
+      case il::ConditionCode::CarrySet: return carryOut();
+      case il::ConditionCode::CarryClear: return function_.unary(il::ExprOp::Not, carryOut());
+      case il::ConditionCode::Always: return function_.boolean(true);
+      case il::ConditionCode::Never: return function_.boolean(false);
+      default: return il::ExprId{};
+    }
+  }
+
+  // sbcs a, b, c — AddWithCarry(a, ~b, c) where c is 1-bit not-borrow.
+  [[nodiscard]] il::ExprId rewriteSubCarry(il::ConditionCode code) {
+    const il::ExprId a = flagDef_.operands[0];
+    const il::ExprId b = flagDef_.operands[1];
+    const il::ExprId c = flagDef_.operands[2];
+    const il::Type type = il::Type::integer(il::flagDefWidth(flagDef_.immediate));
+    const auto borrow = [&] {
+      return function_.cast(il::ExprOp::ZExt, type, function_.unary(il::ExprOp::Not, c));
+    };
+    const auto diff = [&] {
+      return function_.binary(il::ExprOp::Sub, function_.binary(il::ExprOp::Sub, a, b), borrow());
+    };
+    const auto zero = [&] { return function_.constant(type, 0); };
+    const auto notBorrowOut = [&] {
+      return function_.binary(il::ExprOp::Or, function_.binary(il::ExprOp::CmpLtU, b, a),
+                              function_.binary(il::ExprOp::And,
+                                               function_.binary(il::ExprOp::CmpEq, a, b), c));
+    };
+    switch (code) {
+      case il::ConditionCode::Equal: return function_.binary(il::ExprOp::CmpEq, diff(), zero());
+      case il::ConditionCode::NotEqual:
+        return function_.binary(il::ExprOp::CmpNe, diff(), zero());
+      case il::ConditionCode::Negative:
+        return function_.binary(il::ExprOp::CmpLtS, diff(), zero());
+      case il::ConditionCode::NonNegative:
+        return function_.binary(il::ExprOp::CmpLeS, zero(), diff());
+      case il::ConditionCode::CarrySet: return notBorrowOut();
+      case il::ConditionCode::CarryClear:
+        return function_.unary(il::ExprOp::Not, notBorrowOut());
+      case il::ConditionCode::Always: return function_.boolean(true);
+      case il::ConditionCode::Never: return function_.boolean(false);
+      default: return il::ExprId{};
+    }
+  }
+
   il::Function& function_;
   const il::Expr flagDef_;
 };
+
+[[nodiscard]] std::optional<il::ConditionCode> flagBitToCondition(
+    il::FlagBitIndex bit) noexcept {
+  switch (bit) {
+    case il::FlagBitIndex::Negative: return il::ConditionCode::Negative;
+    case il::FlagBitIndex::Zero: return il::ConditionCode::Equal;
+    case il::FlagBitIndex::Carry: return il::ConditionCode::CarrySet;
+    case il::FlagBitIndex::Overflow: return il::ConditionCode::Overflow;
+    case il::FlagBitIndex::Count: return std::nullopt;
+  }
+  return std::nullopt;
+}
 
 /// Distributes a FlagCond through a flags-typed phi that `foldFlagConditions`
 /// cannot see through directly: its pattern is `flagcond(flagdef ...)`, and a
@@ -408,12 +490,17 @@ il::ExprId distributeFlagCondRec(il::Function& function, il::ExprId id,
   }
   il::ExprId result = changed ? function.intern(rebuilt) : id;
 
-  if (expr.op == il::ExprOp::FlagCond) {
+  if (expr.op == il::ExprOp::FlagCond || expr.op == il::ExprOp::FlagBit) {
     const il::Expr& cond = function.expr(result);
+    std::optional<il::ConditionCode> code;
+    if (expr.op == il::ExprOp::FlagCond) {
+      code = static_cast<il::ConditionCode>(cond.immediate);
+    } else {
+      code = flagBitToCondition(static_cast<il::FlagBitIndex>(cond.immediate));
+    }
     const il::Expr& flags = function.expr(cond.operands[0]);
-    if (flags.op != il::ExprOp::FlagDef) {
-      if (const il::ExprId resolved = distributor.resolve(
-              cond.operands[0], static_cast<il::ConditionCode>(cond.immediate));
+    if (code.has_value() && flags.op != il::ExprOp::FlagDef) {
+      if (const il::ExprId resolved = distributor.resolve(cond.operands[0], *code);
           resolved.valid()) {
         result = resolved;
       }
@@ -492,36 +579,44 @@ il::ExprId foldFlagConditionsRec(il::Function& function, il::ExprId id,
   }
   il::ExprId result = changed ? function.intern(rebuilt) : id;
 
-  // The pattern: flagcond(flagdef ...) or flagcond(select(c, f1, f2)) from ccmp/ccmn.
-  if (expr.op == il::ExprOp::FlagCond) {
+  // The pattern: flagcond/flagbit(flagdef ...) or flagcond/flagbit(select(c, f1, f2)).
+  if (expr.op == il::ExprOp::FlagCond || expr.op == il::ExprOp::FlagBit) {
     const il::Expr& cond = function.expr(result);
-    const il::ConditionCode code = static_cast<il::ConditionCode>(cond.immediate);
-    const il::Expr flags = function.expr(cond.operands[0]);
-    if (flags.op == il::ExprOp::FlagDef) {
-      if (const il::ExprId rewritten = FlagConditionRewrite(function, flags).rewrite(code);
-          rewritten.valid()) {
-        result = rewritten;
-      }
-    } else if (flags.op == il::ExprOp::Select && flags.operandCount == 3) {
-      const il::ExprId tCond =
-          foldFlagConditionsRec(function, function.flagCondition(flags.operands[1], code), memo);
-      const il::ExprId fCond =
-          foldFlagConditionsRec(function, function.flagCondition(flags.operands[2], code), memo);
-      if (tCond == fCond) {
-        result = tCond;
-      } else {
-        uint64_t tVal = 0;
-        uint64_t fVal = 0;
-        if (function.asConstant(tCond, tVal) && function.asConstant(fCond, fVal)) {
-          if (tVal != 0 && fVal == 0) {
-            result = flags.operands[0];
-          } else if (tVal == 0 && fVal != 0) {
-            result = function.unary(il::ExprOp::Not, flags.operands[0]);
+    std::optional<il::ConditionCode> codeOpt;
+    if (expr.op == il::ExprOp::FlagCond) {
+      codeOpt = static_cast<il::ConditionCode>(cond.immediate);
+    } else {
+      codeOpt = flagBitToCondition(static_cast<il::FlagBitIndex>(cond.immediate));
+    }
+    if (codeOpt.has_value()) {
+      const il::ConditionCode code = *codeOpt;
+      const il::Expr flags = function.expr(cond.operands[0]);
+      if (flags.op == il::ExprOp::FlagDef) {
+        if (const il::ExprId rewritten = FlagConditionRewrite(function, flags).rewrite(code);
+            rewritten.valid()) {
+          result = rewritten;
+        }
+      } else if (flags.op == il::ExprOp::Select && flags.operandCount == 3) {
+        const il::ExprId tCond =
+            foldFlagConditionsRec(function, function.flagCondition(flags.operands[1], code), memo);
+        const il::ExprId fCond =
+            foldFlagConditionsRec(function, function.flagCondition(flags.operands[2], code), memo);
+        if (tCond == fCond) {
+          result = tCond;
+        } else {
+          uint64_t tVal = 0;
+          uint64_t fVal = 0;
+          if (function.asConstant(tCond, tVal) && function.asConstant(fCond, fVal)) {
+            if (tVal != 0 && fVal == 0) {
+              result = flags.operands[0];
+            } else if (tVal == 0 && fVal != 0) {
+              result = function.unary(il::ExprOp::Not, flags.operands[0]);
+            } else {
+              result = function.select(flags.operands[0], tCond, fCond);
+            }
           } else {
             result = function.select(flags.operands[0], tCond, fCond);
           }
-        } else {
-          result = function.select(flags.operands[0], tCond, fCond);
         }
       }
     }

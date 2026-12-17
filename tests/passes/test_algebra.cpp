@@ -1227,6 +1227,139 @@ TEST_CASE("cmn signed flag lowering, SExt range bounds, and reassociated BoolVal
       ExprOp::CmpLtU, f.function.binary(ExprOp::Sub, y32, cRot),
       f.function.binary(ExprOp::Sub, x32, cRot));
   CHECK(xdec::passes::simplifyAlgebra(f.function, rotSel) == rotExpected);
+
+  // 7. Split-and-rejoin Concat identity: Concat(Trunc32(x64 >> 32), Trunc32(x64)) -> x64
+  const ExprId hi32 = f.function.cast(
+      ExprOp::Trunc, u32, f.function.binary(ExprOp::ShrU, x64, f.function.constant(Type::integer(64), 32)));
+  const ExprId lo32 = f.function.cast(ExprOp::Trunc, u32, x64);
+  const ExprId rejoined = f.function.concat(Type::integer(64), hi32, lo32);
+  CHECK(xdec::passes::simplifyAlgebra(f.function, rejoined) == x64);
+
+  // 8. Reflexive comparisons: x != x -> false, x == x -> true, x < x -> false, x <= x -> true
+  const ExprId scaled = f.function.binary(ExprOp::Mul, x64, f.function.constant(Type::integer(64), 0xfffffffffffffcaau));
+  CHECK(xdec::passes::simplifyAlgebra(f.function, f.function.binary(ExprOp::CmpNe, scaled, scaled)) ==
+        f.function.boolean(false));
+  CHECK(xdec::passes::simplifyAlgebra(f.function, f.function.binary(ExprOp::CmpEq, scaled, scaled)) ==
+        f.function.boolean(true));
+  CHECK(xdec::passes::simplifyAlgebra(f.function, f.function.binary(ExprOp::CmpLtU, scaled, scaled)) ==
+        f.function.boolean(false));
+  CHECK(xdec::passes::simplifyAlgebra(f.function, f.function.binary(ExprOp::CmpLeS, scaled, scaled)) ==
+        f.function.boolean(true));
+
+  // 9. Constant-multiplier distributivity + additive cancellation in comparisons:
+  //    ((x64 - 0x10) * K) == (x64 * K - 0x10 * K) -> true
+  const uint64_t kMul = 0x13579bdfULL;
+  const ExprId kExpr = f.function.constant(Type::integer(64), kMul);
+  const ExprId distLhs = f.function.binary(
+      ExprOp::Mul, f.function.binary(ExprOp::Sub, x64, f.function.constant(Type::integer(64), 0x10)), kExpr);
+  const ExprId distRhs = f.function.binary(
+      ExprOp::Add, f.function.binary(ExprOp::Mul, x64, kExpr),
+      f.function.constant(Type::integer(64), 0ULL - 0x10ULL * kMul));
+  CHECK(xdec::passes::simplifyAlgebra(f.function, f.function.binary(ExprOp::CmpEq, distLhs, distRhs)) ==
+        f.function.boolean(true));
+
+  // 10. Generalized obfuscated increment: ((v << 1) | ((K << 1) mod 2^W)) - (v ^ K) -> v + K
+  for (const uint32_t kVal : {0x72u, 0x80000000u, 0xdeadbeefu}) {
+    const ExprId lhsOr = f.function.binary(
+        ExprOp::Or, f.function.binary(ExprOp::Shl, x32, f.function.constant(u32, 1)),
+        f.function.constant(u32, static_cast<uint32_t>(kVal << 1)));
+    const ExprId rhsXor = f.function.binary(ExprOp::Xor, x32, f.function.constant(u32, kVal));
+    const ExprId obfInc = f.function.binary(ExprOp::Sub, lhsOr, rhsXor);
+    CHECK(xdec::passes::simplifyAlgebra(f.function, obfInc) ==
+          f.function.binary(ExprOp::Add, x32, f.function.constant(u32, kVal)));
+  }
+
+  // 11. 128-bit NEON Boolean-lattice MBA identities:
+  //     (a | b) & ~(a & b) -> a ^ b
+  //     (a & ~b) | (~a & b) -> a ^ b
+  //     ~(~a & ~b) -> a | b
+  const Type u128 = Type::integer(128);
+  const ExprId v128a = f.function.concat(u128, x64, x64);
+  const ExprId v128b = f.function.concat(
+      u128, f.function.constant(Type::integer(64), 0x3636363636363636ULL),
+      f.function.constant(Type::integer(64), 0x3636363636363636ULL));
+  const ExprId xorExpected128 = f.function.binary(ExprOp::Xor, v128a, v128b);
+  const ExprId mbaXor1 = f.function.binary(
+      ExprOp::And, f.function.binary(ExprOp::Or, v128a, v128b),
+      f.function.unary(ExprOp::Not, f.function.binary(ExprOp::And, v128a, v128b)));
+  CHECK(xdec::passes::simplifyAlgebra(f.function, mbaXor1) == xorExpected128);
+  const ExprId mbaXor2 = f.function.binary(
+      ExprOp::Or,
+      f.function.binary(ExprOp::And, v128a, f.function.unary(ExprOp::Not, v128b)),
+      f.function.binary(ExprOp::And, f.function.unary(ExprOp::Not, v128a), v128b));
+  CHECK(xdec::passes::simplifyAlgebra(f.function, mbaXor2) == xorExpected128);
+  const ExprId deMorganOr = f.function.unary(
+      ExprOp::Not,
+      f.function.binary(ExprOp::And, f.function.unary(ExprOp::Not, v128a),
+                        f.function.unary(ExprOp::Not, v128b)));
+  CHECK(xdec::passes::simplifyAlgebra(f.function, deMorganOr) ==
+        f.function.binary(ExprOp::Or, v128a, v128b));
+}
+
+TEST_CASE("closed normalizers (AffineSum, BoolNorm, DemandedBits) fold arbitrary compositions",
+          "[passes][algebra][normalizers]") {
+  Fixture f;
+  const Type u64 = Type::integer(64);
+  const Type u32 = Type::integer(32);
+  const Type u8 = Type::integer(8);
+  const ExprId x = f.function.entryReg(f.function.registers().find("x0"));
+  const ExprId y = f.function.entryReg(f.function.registers().find("x1"));
+  const ExprId z = f.function.entryReg(f.function.registers().find("x2"));
+
+  // 1. AffineSum: Pushan Fig. 6 unconventional SP obfuscation `~(~sp + 0x18) -> sp - 0x18`
+  //    and `~(~sp - 0x18) -> sp + 0x18`, plus multi-step ring cancellation.
+  const ExprId notSpPlus = f.function.unary(
+      ExprOp::Not, f.function.binary(ExprOp::Add, f.function.unary(ExprOp::Not, x),
+                                     f.function.constant(u64, 0x18)));
+  CHECK(xdec::passes::simplifyAlgebra(f.function, notSpPlus) ==
+        f.function.binary(ExprOp::Add, x, f.function.constant(u64, static_cast<uint64_t>(-0x18))));
+
+  const ExprId notSpMinus = f.function.unary(
+      ExprOp::Not, f.function.binary(ExprOp::Sub, f.function.unary(ExprOp::Not, x),
+                                     f.function.constant(u64, 0x18)));
+  CHECK(xdec::passes::simplifyAlgebra(f.function, notSpMinus) ==
+        f.function.binary(ExprOp::Add, x, f.function.constant(u64, 0x18)));
+
+  // `~(3 * (x - 4) - 2 * x + ~x) + 1` == `13` (mod 2^64).
+  const ExprId nestedRing = f.function.binary(
+      ExprOp::Add,
+      f.function.unary(
+          ExprOp::Not,
+          f.function.binary(
+              ExprOp::Add,
+              f.function.binary(
+                  ExprOp::Sub,
+                  f.function.binary(ExprOp::Mul,
+                                    f.function.binary(ExprOp::Sub, x, f.function.constant(u64, 4)),
+                                    f.function.constant(u64, 3)),
+                  f.function.binary(ExprOp::Mul, x, f.function.constant(u64, 2))),
+              f.function.unary(ExprOp::Not, x))),
+      f.function.constant(u64, 1));
+  CHECK(xdec::passes::simplifyAlgebra(f.function, nestedRing) == f.function.constant(u64, 13));
+
+  // 2. BoolNorm: 3-variable collapse `(x ^ y) ^ (y ^ z)` -> `x ^ z`,
+  //    and `(x ^ 0x1f) & x` -> `x & ~0x1f`.
+  const ExprId xorCancel3 = f.function.binary(
+      ExprOp::Xor, f.function.binary(ExprOp::Xor, x, y), f.function.binary(ExprOp::Xor, y, z));
+  const ExprId simplified3 = xdec::passes::simplifyAlgebra(f.function, xorCancel3);
+  CHECK((simplified3 == f.function.binary(ExprOp::Xor, x, z) ||
+         simplified3 == f.function.binary(ExprOp::Xor, z, x)));
+
+  const ExprId bitClear = f.function.binary(
+      ExprOp::And, f.function.binary(ExprOp::Xor, x, f.function.constant(u64, 0x1f)), x);
+  CHECK(xdec::passes::simplifyAlgebra(f.function, bitClear) ==
+        f.function.binary(ExprOp::And, x, f.function.constant(u64, ~uint64_t{0x1f})));
+
+  // 3. DemandedBits: `trunc:i8((x | 0xff00) ^ (y << 8))` -> `trunc:i8(x)`.
+  const ExprId x32 = f.function.cast(ExprOp::Trunc, u32, x);
+  const ExprId y32 = f.function.cast(ExprOp::Trunc, u32, y);
+  const ExprId deadHigh = f.function.cast(
+      ExprOp::Trunc, u8,
+      f.function.binary(ExprOp::Xor,
+                        f.function.binary(ExprOp::Or, x32, f.function.constant(u32, 0xff00)),
+                        f.function.binary(ExprOp::Shl, y32, f.function.constant(u32, 8))));
+  CHECK(xdec::passes::simplifyAlgebra(f.function, deadHigh) ==
+        f.function.cast(ExprOp::Trunc, u8, x));
 }
 
 }  // namespace

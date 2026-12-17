@@ -95,10 +95,6 @@ namespace {
                      }) != hay.end();
 }
 
-[[nodiscard]] std::string defaultObjcPluginPath() {
-  return xdec::defaultPluginPath("objc_libcxx");
-}
-
 }  // namespace
 
 /// Times a CLI-only diagnostic (`--reuse-report`/`--emit-report`) as an
@@ -661,31 +657,13 @@ int commandDecompile(std::string_view path, std::span<const std::string_view> op
 
   // Plugins must outlive `registry` and `toCOptions.structure.astTransforms`
   // (see plugin/abi.h).
-  if (defaultPlugins && image.format() == xdec::binary::BinaryFormat::MachO) {
-    const bool already = std::any_of(pluginPaths.begin(), pluginPaths.end(), [](const std::string& p) {
-      return p.find("objc_libcxx") != std::string::npos;
-    });
-    if (!already) {
-      if (const std::string p = defaultObjcPluginPath(); !p.empty()) {
-        pluginPaths.push_back(p);
-      }
-    }
+  auto bundle = loadPipelineBundle(image, pluginPaths, defaultPlugins, /*logLoaded=*/true);
+  if (!bundle) {
+    return reportError(bundle.error());
   }
-  std::vector<xdec::plugin::Plugin> plugins;
-  xdec::pass::Registry registry;
-  xdec::passes::registerBuiltinPasses(registry);
-  std::vector<xdec::emit::AstTransformFn> pluginAstTransforms;
-  std::vector<xdec::emit::HlAstTransformFn> pluginHlTransforms;
-  for (const std::string& pluginPath : pluginPaths) {
-    auto plugin = xdec::plugin::Plugin::load(pluginPath, registry, &pluginAstTransforms,
-                                             &pluginHlTransforms);
-    if (!plugin) {
-      return reportError(plugin.error());
-    }
-    note("plugin: {} ({} pass(es), {} ast transform(s))", pluginPath,
-         plugin->registeredPasses(), plugin->registeredAstTransforms());
-    plugins.push_back(std::move(*plugin));
-  }
+  xdec::pass::Registry& registry = bundle->registry;
+  std::vector<xdec::emit::AstTransformFn>& pluginAstTransforms = bundle->astTransforms;
+  std::vector<xdec::emit::HlAstTransformFn>& pluginHlTransforms = bundle->hlTransforms;
 
   const auto configureForAddress = [&](uint64_t address,
                                        xdec::decompile::DecompileToCOptions& toCOptions,
@@ -1087,12 +1065,12 @@ int commandDecompile(std::string_view path, std::span<const std::string_view> op
     for (unsigned t = 1; t < workers; ++t) {
       xdec::pass::Registry workerRegistry;
       xdec::passes::registerBuiltinPasses(workerRegistry);
-      for (const std::string& pluginPath : pluginPaths) {
+      for (const std::string& pluginPath : bundle->resolvedPluginPaths) {
         auto plugin = xdec::plugin::Plugin::load(pluginPath, workerRegistry);
         if (!plugin) {
           return reportError(plugin.error());
         }
-        plugins.push_back(std::move(*plugin));
+        bundle->plugins.push_back(std::move(*plugin));
       }
       workerRegistries.push_back(std::move(workerRegistry));
     }

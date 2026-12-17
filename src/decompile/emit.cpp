@@ -41,11 +41,11 @@ RenderToCResult renderToC(const il::Function& function, const DecompileToCOption
   // One span per stage of the analyse-and-emit tail: on a large flattened
   // function this is where the wall clock goes. The same measurement lands in
   // the trace, the debug log and `report.stageTimings`.
-  const auto timed = [&report](std::string_view stage, auto&& fn) {
+  const auto timed = [&report](std::string_view stage, auto&& fn) -> decltype(auto) {
     obs::checkpoint(stage);
     obs::reportProgress("emit", std::format("emit {}", stage));
     obs::Span span{"emit", std::string{stage}};
-    auto out = std::forward<decltype(fn)>(fn)();
+    decltype(auto) out = std::forward<decltype(fn)>(fn)();
     const auto elapsed = std::chrono::duration_cast<std::chrono::milliseconds>(span.elapsed());
     span.end();
     XDEC_LOG_DEBUG(emitLog(), "{:>16} {:>6}ms", stage, elapsed.count());
@@ -53,15 +53,9 @@ RenderToCResult renderToC(const il::Function& function, const DecompileToCOption
     return out;
   };
 
-  // Lazy by construction, but every stage below asks for each analysis
-  // exactly once in this single sequential call, so today this is a
-  // behaviour-neutral stand-in for the direct ::compute() calls it replaces
-  // -- the payoff is a caller that asks this same function's analyses more
-  // than once (see analysis/analysis_cache.h's own doc comment), which
-  // renderToC() itself is not.
   const analysis::AnalysisCache cache(function);
-  const analysis::StackFrame frame =
-      timed("stack-frame", [&] { return cache.stackFrame(); });
+  const analysis::StackFrame& frame =
+      timed("stack-frame", [&]() -> const analysis::StackFrame& { return cache.stackFrame(); });
   analysis::VariableTable variables =
       timed("vars", [&] { return analysis::VariableTable::recover(function, frame, options.abi); });
 
@@ -88,16 +82,13 @@ RenderToCResult renderToC(const il::Function& function, const DecompileToCOption
     }
   }
 
-  // Each of these `timed()` calls into the cache still copies its result
-  // into a named local exactly as the direct ::compute() calls this replaced
-  // did (auto-by-value strips the reference cache.dominators() et al.
-  // return): renderToC() reads every one of these exactly once, so there is
-  // no second reader here for the cache to save a recomputation for (see
-  // AnalysisCache's own doc comment for who that second reader actually is).
-  const analysis::Dominators dominators = timed("dominators", [&] { return cache.dominators(); });
-  const analysis::PostDominators postDominators =
-      timed("post-dominators", [&] { return cache.postDominators(); });
-  const std::vector<analysis::NaturalLoop> loops = timed("loops", [&] { return cache.loops(); });
+  const analysis::Dominators& dominators =
+      timed("dominators", [&]() -> const analysis::Dominators& { return cache.dominators(); });
+  const analysis::PostDominators& postDominators = timed(
+      "post-dominators",
+      [&]() -> const analysis::PostDominators& { return cache.postDominators(); });
+  const std::vector<analysis::NaturalLoop>& loops = timed(
+      "loops", [&]() -> const std::vector<analysis::NaturalLoop>& { return cache.loops(); });
   emit::StructuredFunction structured = timed("structure", [&] {
     return emit::structureFunction(function, dominators, postDominators, loops, options.structure);
   });
@@ -109,7 +100,8 @@ RenderToCResult renderToC(const il::Function& function, const DecompileToCOption
   cOptions.typedVariables = &typedVariables;
   cOptions.names = namesForTypes;
   cOptions.memory = options.driver.memory;
-  const bool wantAst = options.captureAst || options.emit.structuredExprs;
+  cOptions.dominators = &dominators;
+  const bool wantAst = options.captureAst;
   std::optional<emit::HlFunction> ast;
   std::string text = timed("print", [&] {
     if (wantAst) {

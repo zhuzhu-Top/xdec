@@ -198,6 +198,26 @@ TEST_CASE("tryFoldSmallDomainConstant collapses opaque constants over bounded-bi
         f.binary(ExprOp::Sub, x64, f.binary(ExprOp::Mul, badQ, f.constant(u64, 10)));
     CHECK(computeKnownBits(f, badRem).zero == 0ULL);
   }
+
+  SECTION("Mul KnownBits tracks trailing zeros, odd*odd, and opposite-parity products") {
+    const ExprId y32 = f.cast(ExprOp::Trunc, u32, f.entryReg(f.registers().find("x1")));
+    const ExprId mulAligned = f.binary(
+        ExprOp::Mul, f.binary(ExprOp::Shl, x32, f.constant(u32, 2)),
+        f.binary(ExprOp::Shl, y32, f.constant(u32, 3)));
+    CHECK((computeKnownBits(f, mulAligned).zero & 0x1fu) == 0x1fu);
+
+    const ExprId mulOdd = f.binary(
+        ExprOp::Mul, f.binary(ExprOp::Or, x32, f.constant(u32, 1)),
+        f.binary(ExprOp::Or, y32, f.constant(u32, 1)));
+    CHECK((computeKnownBits(f, mulOdd).one & 1u) == 1u);
+
+    const ExprId mulConsec = f.binary(ExprOp::Mul, x32, f.binary(ExprOp::Add, x32, f.constant(u32, 3)));
+    const ExprId mulXorOdd = f.binary(ExprOp::Mul, x32, f.binary(ExprOp::Xor, x32, f.constant(u32, 5)));
+    const ExprId mulNot = f.binary(ExprOp::Mul, x32, f.unary(ExprOp::Not, x32));
+    CHECK((computeKnownBits(f, mulConsec).zero & 1u) == 1u);
+    CHECK((computeKnownBits(f, mulXorOdd).zero & 1u) == 1u);
+    CHECK((computeKnownBits(f, mulNot).zero & 1u) == 1u);
+  }
 }
 
 }  // namespace

@@ -18,6 +18,7 @@ using xdec::Arch;
 using xdec::analysis::boundOnIndex;
 using xdec::analysis::Dominators;
 using xdec::analysis::preciseIndexSet;
+using xdec::analysis::rangeOnIndex;
 using xdec::il::BlockId;
 using xdec::il::ExprId;
 using xdec::il::ExprOp;
@@ -408,4 +409,45 @@ TEST_CASE("a csinc-style select with the base on the true edge also names both v
   const auto values = preciseIndexSet(f.function, index);
   REQUIRE(values.has_value());
   CHECK(*values == std::vector<uint64_t>{10, 11});
+}
+
+TEST_CASE("rangeOnIndex proves shifted switch interval [C, C + K] and rejects wrapping bounds",
+          "[analysis][index-bound]") {
+  // 7 <u (x - 3) on false edge => x in [3, 10].
+  {
+    Fixture f;
+    const ExprId x = f.reg("x0");
+    const ExprId shifted = f.function.binary(ExprOp::Sub, x, f.i64(3));
+    const ExprId cond = f.function.binary(ExprOp::CmpLtU, f.i64(7), shifted);
+    const BlockId dispatch = f.function.createBlock(0x2000);
+    const BlockId fallback = f.function.createBlock(0x3000);
+    f.function.appendCondBranch(f.entry, 0x1004, cond, fallback, dispatch);
+    f.function.appendReturn(dispatch, 0x2000);
+    f.function.appendReturn(fallback, 0x3000);
+    f.function.rebuildEdges();
+
+    const Dominators dom = Dominators::compute(f.function);
+    const auto range = rangeOnIndex(f.function, dom, dispatch, x);
+    REQUIRE(range.has_value());
+    CHECK(range->low == 3);
+    CHECK(range->high == 10);
+  }
+
+  // Wrapping case: (x - (UINT64_MAX - 2)) <=u 5 wraps around 2^64, so it is
+  // NOT a single contiguous interval and must be declined cleanly.
+  {
+    Fixture f;
+    const ExprId x = f.reg("x0");
+    const ExprId shifted = f.function.binary(ExprOp::Sub, x, f.i64(UINT64_MAX - 2));
+    const ExprId cond = f.function.binary(ExprOp::CmpLeU, shifted, f.i64(5));
+    const BlockId dispatch = f.function.createBlock(0x2000);
+    const BlockId fallback = f.function.createBlock(0x3000);
+    f.function.appendCondBranch(f.entry, 0x1004, cond, dispatch, fallback);
+    f.function.appendReturn(dispatch, 0x2000);
+    f.function.appendReturn(fallback, 0x3000);
+    f.function.rebuildEdges();
+
+    const Dominators dom = Dominators::compute(f.function);
+    CHECK_FALSE(rangeOnIndex(f.function, dom, dispatch, x).has_value());
+  }
 }

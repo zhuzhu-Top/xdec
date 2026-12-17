@@ -236,6 +236,43 @@ namespace {
       }
       return out;
     }
+    case il::ExprOp::Mul: {
+      const KnownBits a = rec(expr.operands[0]);
+      const KnownBits b = rec(expr.operands[1]);
+      const unsigned tzA = std::min<unsigned>(w, static_cast<unsigned>(std::countr_one(a.zero)));
+      const unsigned tzB = std::min<unsigned>(w, static_cast<unsigned>(std::countr_one(b.zero)));
+      const unsigned tz = std::min<unsigned>(w, tzA + tzB);
+      uint64_t z = tz == 0 ? 0ULL : (tz >= w ? mask : lowMask(tz));
+      uint64_t o = ((a.one & 1ULL) != 0 && (b.one & 1ULL) != 0) ? 1ULL : 0ULL;
+      // Opposite-parity factors always produce an even product (bit 0 == 0):
+      // `v * (v ± odd)`, `v * (v ^ odd)`, and `v * ~v`.
+      auto hasOppositeParity = [&](il::ExprId lhsId, il::ExprId rhsId) noexcept -> bool {
+        const il::Expr& rhsE = function.expr(rhsId);
+        if (rhsE.op == il::ExprOp::Not && rhsE.operandCount == 1 && rhsE.operands[0] == lhsId) {
+          return true;
+        }
+        if ((rhsE.op == il::ExprOp::Add || rhsE.op == il::ExprOp::Sub ||
+             rhsE.op == il::ExprOp::Xor) &&
+            rhsE.operandCount == 2) {
+          uint64_t c = 0;
+          if (rhsE.operands[0] == lhsId && function.asConstant(rhsE.operands[1], c) &&
+              (c & 1ULL) != 0) {
+            return true;
+          }
+          if (rhsE.op != il::ExprOp::Sub && rhsE.operands[1] == lhsId &&
+              function.asConstant(rhsE.operands[0], c) && (c & 1ULL) != 0) {
+            return true;
+          }
+        }
+        return false;
+      };
+      if (hasOppositeParity(expr.operands[0], expr.operands[1]) ||
+          hasOppositeParity(expr.operands[1], expr.operands[0])) {
+        z |= 1ULL;
+        o &= ~1ULL;
+      }
+      return KnownBits{z & mask, o & mask, w};
+    }
     case il::ExprOp::ZExt: {
       const KnownBits src = rec(expr.operands[0]);
       const unsigned sw = function.expr(expr.operands[0]).type.bits();

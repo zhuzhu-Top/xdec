@@ -14,6 +14,7 @@ PYBIND11_MODULE(xdec, m) {
       .value("X86_64", xdec::Arch::X86_64)
       .value("RiscV32", xdec::Arch::RiscV32)
       .value("RiscV64", xdec::Arch::RiscV64)
+      .value("Dalvik", xdec::Arch::Dalvik)
       .value("Custom32", xdec::Arch::Custom32)
       .value("Custom64", xdec::Arch::Custom64);
 
@@ -24,5 +25,6 @@ PYBIND11_MODULE(xdec, m) {
   xdec::pybind::bindAnalysis(m);
   xdec::pybind::bindDevirt(m);
   xdec::pybind::bindImage(m);
+  xdec::pybind::bindDex(m);
   xdec::pybind::bindExec(m);
 }

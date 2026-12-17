@@ -33,12 +33,21 @@ inline constexpr uint64_t kHeaderSize64 = 32;
 
 inline constexpr uint32_t kLcSegment64 = 0x19;
 inline constexpr uint32_t kLcSymtab = 0x2;
+inline constexpr uint32_t kLcUnixThread = 0x5;
 inline constexpr uint32_t kLcLoadDylib = 0xc;
 inline constexpr uint32_t kLcLoadDylinker = 0xe;
 inline constexpr uint32_t kLcDyldInfo = 0x22;
+inline constexpr uint32_t kLcFunctionStarts = 0x26;
 inline constexpr uint32_t kLcDyldInfoOnly = 0x80000022u;  // LC_DYLD_INFO | LC_REQ_DYLD
 inline constexpr uint32_t kLcMain = 0x80000028u;          // LC_MAIN | LC_REQ_DYLD
 inline constexpr uint32_t kLcDyldChainedFixups = 0x80000034u;
+
+// LC_UNIXTHREAD state flavors and PC register byte offsets inside the state
+// payload (starting immediately after the 8-byte {flavor, count} header).
+inline constexpr uint32_t kArmThreadState64 = 6;
+inline constexpr uint64_t kArmThreadState64PcOffset = 32 * 8;  // x0..x28, fp, lr, sp, pc
+inline constexpr uint32_t kX86ThreadState64 = 4;
+inline constexpr uint64_t kX86ThreadState64RipOffset = 16 * 8;  // rax..r15, rip
 
 // segment_command_64 fields, relative to the load command's own base.
 inline constexpr uint64_t kSegmentNameOffset = 8;    // char[16]

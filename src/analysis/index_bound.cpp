@@ -47,22 +47,71 @@ namespace {
          left.immediate == right.immediate;
 }
 
-/// An unsigned comparison of `index` against a constant, as the condition
-/// states it. The IL canonicalises comparisons to the two "less" forms, so which
-/// side the index is on is the whole of the difference between an upper bound
-/// and a lower one.
+/// An unsigned comparison of `index` (or a constant-shifted `index - bias`)
+/// against a constant, as the condition states it. The IL canonicalises
+/// comparisons to the two "less" forms, so which side the index is on is the
+/// whole of the difference between an upper bound and a lower one.
 struct Comparison {
   /// True for `cmp.leu`, false for `cmp.ltu`.
   bool orEqual = false;
-  /// True when the condition reads `index < constant`, false for `constant <
-  /// index`.
+  /// True when the condition reads `(index - bias) < constant`, false for
+  /// `constant < (index - bias)`.
   bool indexOnLeft = false;
   uint64_t constant = 0;
+  /// Constant subtracted from `index` before the unsigned compare (0 for a
+  /// direct guard on `index`).
+  uint64_t shiftBias = 0;
+  /// Bit width of the comparison operands (used to verify `shiftBias + bound`
+  /// does not wrap around `2^compareBits`).
+  unsigned compareBits = 64;
 };
+
+/// Matches either bare `index` (`bias = 0`), `sub(index, C)` (`bias = C`), or
+/// `add(index, K)` (`bias = (-K) mod 2^W`, since algebra frequently normalises
+/// `x - C` to `x + (-C)`).
+[[nodiscard]] bool matchShiftedIndex(const il::Function& function, il::ExprId candidate,
+                                     il::ExprId index, uint64_t& outBias,
+                                     unsigned& outBits) {
+  candidate = stripWidening(function, candidate);
+  if (sameValue(function, candidate, index)) {
+    outBias = 0;
+    outBits = function.expr(candidate).type.bits();
+    return true;
+  }
+  const il::Expr& expr = function.expr(candidate);
+  if (expr.operandCount != 2 || !expr.type.isScalarInteger()) {
+    return false;
+  }
+  const unsigned bits = expr.type.bits();
+  const uint64_t mask = bits >= 64 ? ~uint64_t{0} : (uint64_t{1} << bits) - 1;
+  uint64_t c = 0;
+  if (expr.op == il::ExprOp::Sub && sameValue(function, expr.operands[0], index) &&
+      function.asConstant(expr.operands[1], c)) {
+    outBias = c & mask;
+    outBits = bits;
+    return true;
+  }
+  if (expr.op == il::ExprOp::Add) {
+    if (sameValue(function, expr.operands[0], index) &&
+        function.asConstant(expr.operands[1], c)) {
+      outBias = (uint64_t{0} - c) & mask;
+      outBits = bits;
+      return true;
+    }
+    if (sameValue(function, expr.operands[1], index) &&
+        function.asConstant(expr.operands[0], c)) {
+      outBias = (uint64_t{0} - c) & mask;
+      outBits = bits;
+      return true;
+    }
+  }
+  return false;
+}
 
 [[nodiscard]] std::optional<Comparison> readComparison(const il::Function& function,
                                                        il::ExprId condition,
-                                                       il::ExprId index) {
+                                                       il::ExprId index,
+                                                       bool allowShift = false) {
   const il::Expr& expr = function.expr(condition);
   if (expr.op != il::ExprOp::CmpLtU && expr.op != il::ExprOp::CmpLeU) {
     // Signed comparisons are deliberately not read. A signed guard admits
@@ -75,15 +124,29 @@ struct Comparison {
   }
   Comparison out;
   out.orEqual = expr.op == il::ExprOp::CmpLeU;
-  if (sameValue(function, expr.operands[0], index) &&
-      function.asConstant(expr.operands[1], out.constant)) {
-    out.indexOnLeft = true;
-    return out;
+  if (function.asConstant(expr.operands[1], out.constant)) {
+    if (sameValue(function, expr.operands[0], index)) {
+      out.indexOnLeft = true;
+      out.compareBits = function.expr(expr.operands[0]).type.bits();
+      return out;
+    }
+    if (allowShift &&
+        matchShiftedIndex(function, expr.operands[0], index, out.shiftBias, out.compareBits)) {
+      out.indexOnLeft = true;
+      return out;
+    }
   }
-  if (sameValue(function, expr.operands[1], index) &&
-      function.asConstant(expr.operands[0], out.constant)) {
-    out.indexOnLeft = false;
-    return out;
+  if (function.asConstant(expr.operands[0], out.constant)) {
+    if (sameValue(function, expr.operands[1], index)) {
+      out.indexOnLeft = false;
+      out.compareBits = function.expr(expr.operands[1]).type.bits();
+      return out;
+    }
+    if (allowShift &&
+        matchShiftedIndex(function, expr.operands[1], index, out.shiftBias, out.compareBits)) {
+      out.indexOnLeft = false;
+      return out;
+    }
   }
   return std::nullopt;
 }
@@ -1039,6 +1102,62 @@ std::optional<uint64_t> boundOnIndex(const il::Function& function,
     if (const std::optional<uint64_t> bound = upperBound(*comparison, *onTrueEdge)) {
       best = best.has_value() ? std::min(*best, *bound) : *bound;
     }
+  }
+  return best;
+}
+
+std::optional<IndexRange> rangeOnIndex(const il::Function& function,
+                                       const Dominators& dominators, il::BlockId dispatch,
+                                       il::ExprId index) {
+  std::optional<IndexRange> best;
+  const auto intersect = [&](uint64_t lo, uint64_t hi) {
+    if (lo > hi) {
+      return;
+    }
+    if (!best.has_value()) {
+      best = IndexRange{lo, hi};
+    } else {
+      best->low = std::max(best->low, lo);
+      best->high = std::min(best->high, hi);
+    }
+  };
+
+  if (const std::optional<uint64_t> local = localBound(function, index, 0)) {
+    intersect(0, *local);
+  }
+
+  for (il::BlockId block = dispatch; block.valid(); block = dominators.idom(block)) {
+    const std::optional<bool> onTrueEdge =
+        guardedEdge(function, dominators, block, dispatch);
+    if (!onTrueEdge.has_value()) {
+      continue;
+    }
+    const il::Op& terminator = function.op(function.block(block).ops.back());
+    const auto operands = function.operands(terminator);
+    if (operands.empty()) {
+      continue;
+    }
+    const std::optional<Comparison> comparison =
+        readComparison(function, operands[0], index, /*allowShift=*/true);
+    if (!comparison.has_value()) {
+      continue;
+    }
+    const std::optional<uint64_t> span = upperBound(*comparison, *onTrueEdge);
+    if (!span.has_value()) {
+      continue;
+    }
+    const unsigned bits = comparison->compareBits == 0 ? 64 : comparison->compareBits;
+    const uint64_t maxVal = bits >= 64 ? ~uint64_t{0} : (uint64_t{1} << bits) - 1;
+    // `(index - bias) <=u span` in width `bits` denotes the single contiguous
+    // interval `[bias, bias + span]` iff `bias + span` does not wrap `maxVal`.
+    if (comparison->shiftBias > maxVal || *span > maxVal - comparison->shiftBias) {
+      continue;
+    }
+    intersect(comparison->shiftBias, comparison->shiftBias + *span);
+  }
+
+  if (best.has_value() && best->low > best->high) {
+    return std::nullopt;
   }
   return best;
 }

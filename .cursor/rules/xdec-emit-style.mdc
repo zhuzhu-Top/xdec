@@ -1,0 +1,34 @@
+---
+description: xdec decompiled C output style preferences (hex literals, IDA pointer offsets, signedness, clean AST)
+alwaysApply: true
+---
+
+# xdec Decompiled C Output Preferences
+
+All decompiled C emission goes through the unified `HlExpr`/`HlStmt` AST (`ast_lower` -> `hl_simplify` -> `backend_c`). Prefer standard C / Hex-Rays readability with zero xdec-proprietary sugar.
+
+## Formatting Rules
+- **Hexadecimal integer literals**: Format all integer constants in hex (`0x0`, `0x1`, `0x9`, `0x50`).
+- **IDA-style pointer offsets**: Emit `*(uint32_t*)(arg1 + 0x50)`, not `*(uint32_t*)((uint8_t*)arg1 + 0x50)`.
+- **No redundant pointer-null casts**: Emit `arg2 != 0x0`, not `(uint64_t)arg2 != 0x0`.
+- **No redundant deref/address parens**: Emit `*(uint64_t*)&var_110 = 0x0;`, not `*(uint64_t*)(&var_110) = 0x0;`.
+- **Pure-signedness inference**: If a variable/parameter is used exclusively in signed ops (`CmpLtS`, `CmpLeS`, `DivS`, `RemS`, `MulHiS`, `SExt`, `ShrS` lhs) and never in unsigned ops, declare it `int32_t`/`int64_t` directly to eliminate `(int32_t)` casts.
+- **Exact 1-bit semantics**: Never emit `(bool)(x >> k)` for bit extraction; emit `(x & (1ULL << k)) != 0x0` / `(x & 0x1) != 0x0`.
+- **Clean control flow & temps**: Flatten guard-clause `else` after unconditional exits, fold `tN = expr; return tN;`, strip `(uint64_t)` around boolean comparisons in `return`, and propagate provably immutable param copies / single-use adjacent temp copies.
+
+## Examples
+```c
+// ❌ BAD
+if ((uint64_t)arg2 != 0) {
+  *(uint64_t*)(&var_110) = 0;
+  t2 = *(uint32_t*)((uint8_t*)arg2 + 80);
+  return (uint64_t)((uint32_t)t1 != 0);
+}
+
+// ✅ GOOD
+if (arg2 != 0x0) {
+  *(uint64_t*)&var_110 = 0x0;
+  t2 = *(uint32_t*)(arg2 + 0x50);
+  return (uint32_t)t1 != 0x0;
+}
+```

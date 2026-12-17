@@ -43,12 +43,29 @@
 
 namespace xdec::analysis {
 
+/// An inclusive unsigned interval `[low, high]` proved for a jump-table index
+/// by dominating range guards (including shifted guards such as
+/// `(index - C) <=u K`, which prove `index in [C, C + K]` whenever `C + K`
+/// does not wrap in the comparison's bit width).
+struct IndexRange {
+  uint64_t low = 0;
+  uint64_t high = 0;
+};
+
 /// The largest value `index` can hold at the end of `dispatch`, when a guard
 /// dominating that block proves one. Inclusive: a returned 0x90 means the table
 /// has 0x91 entries.
 [[nodiscard]] std::optional<uint64_t> boundOnIndex(const il::Function& function,
                                                    const Dominators& dominators,
                                                    il::BlockId dispatch, il::ExprId index);
+
+/// The inclusive unsigned interval `[low, high]` that `index` is proved to lie
+/// inside at the end of `dispatch`. Generalises `boundOnIndex` to shifted
+/// switch guards `(index - C) <=u K` (arising whenever algebra folds
+/// `table + (x - C) * stride` into `(table - C * stride) + x * stride`).
+[[nodiscard]] std::optional<IndexRange> rangeOnIndex(const il::Function& function,
+                                                     const Dominators& dominators,
+                                                     il::BlockId dispatch, il::ExprId index);
 
 /// Every value `index` can take, where its own structure pins them down to a
 /// handful even though what it is computed *from* is unknown.

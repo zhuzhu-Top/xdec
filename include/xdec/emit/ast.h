@@ -26,6 +26,7 @@ namespace xdec::emit {
 enum class EmitLanguage : uint8_t {
   C,
   Objc,
+  Java,
 };
 
 struct HlExpr;
@@ -45,9 +46,13 @@ enum class HlExprKind : uint8_t {
   Cast,         // `(type)operand`
   Deref,        // `*address` or `*(type*)(address)` (`extra` holds type)
   AddressOf,    // `&inner`
+  Index,        // `lhs[rhs]`
+  Member,       // `lhs.field` or `lhs->field` (`extra` holds `"."` or `"->"`)
   Select,       // `cond ? lhs : rhs`
   Call,         // Structured function/indirect call
   ObjcMsg,      // Objective-C message send `[receiver sel:args...]`
+  NewObj,       // Java `new Type(args...)` or `new Type[len]` (`extra == "array"`)
+  InstanceOf,   // Java `lhs instanceof text`
 };
 
 struct HlExpr {
@@ -161,6 +166,24 @@ struct HlExpr {
     return e;
   }
 
+  [[nodiscard]] static HlExprPtr makeIndex(HlExprPtr base, HlExprPtr index) {
+    auto e = std::make_unique<HlExpr>();
+    e->kind = HlExprKind::Index;
+    e->lhs = std::move(base);
+    e->rhs = std::move(index);
+    return e;
+  }
+
+  [[nodiscard]] static HlExprPtr makeMember(HlExprPtr base, std::string field,
+                                            bool arrow = false) {
+    auto e = std::make_unique<HlExpr>();
+    e->kind = HlExprKind::Member;
+    e->lhs = std::move(base);
+    e->text = std::move(field);
+    e->extra = arrow ? "->" : ".";
+    return e;
+  }
+
   [[nodiscard]] static HlExprPtr makeSelect(HlExprPtr condition, HlExprPtr thenVal,
                                             HlExprPtr elseVal) {
     auto e = std::make_unique<HlExpr>();
@@ -177,6 +200,25 @@ struct HlExpr {
     e->kind = HlExprKind::Call;
     e->lhs = std::move(calleeExpr);
     e->args = std::move(arguments);
+    return e;
+  }
+
+  [[nodiscard]] static HlExprPtr makeNewObj(std::string typeName,
+                                            std::vector<HlExprPtr> arguments,
+                                            bool isArray = false) {
+    auto e = std::make_unique<HlExpr>();
+    e->kind = HlExprKind::NewObj;
+    e->text = std::move(typeName);
+    e->extra = isArray ? "array" : "";
+    e->args = std::move(arguments);
+    return e;
+  }
+
+  [[nodiscard]] static HlExprPtr makeInstanceOf(HlExprPtr operand, std::string typeName) {
+    auto e = std::make_unique<HlExpr>();
+    e->kind = HlExprKind::InstanceOf;
+    e->lhs = std::move(operand);
+    e->text = std::move(typeName);
     return e;
   }
 };
@@ -198,8 +240,17 @@ enum class HlStmtKind : uint8_t {
   Goto,           // `goto label;` (`text`)
   Break,          // `break;`
   Continue,       // `continue;`
+  Throw,          // Java `throw lhs;`
+  TryCatch,       // Java `try { thenArm } catch (...) { ... } finally { elseArm }`
+  Synchronized,   // Java `synchronized (cond) { thenArm }`
   Unimplemented,  // `__xdec_unimplemented("...");` (`text`)
   Unreachable,    // `__builtin_unreachable();`
+};
+
+struct HlCatchClause {
+  std::string exceptionType;  // empty => catch-all / Throwable
+  std::string varName;
+  HlStmtPtr body;
 };
 
 struct HlSwitchCase {
@@ -228,9 +279,10 @@ struct HlStmt {
   std::vector<std::string> names;  // MultiAssign targets
 
   std::vector<HlStmtPtr> items;    // Sequence / Scope
-  HlStmtPtr thenArm;               // If / While / DoWhile body
-  HlStmtPtr elseArm;               // If else / Switch epilogue
+  HlStmtPtr thenArm;               // If / While / DoWhile / TryCatch / Synchronized body
+  HlStmtPtr elseArm;               // If else / Switch epilogue / TryCatch finally
   std::vector<HlSwitchCase> cases;
+  std::vector<HlCatchClause> catches;
 
   [[nodiscard]] static HlStmtPtr makeSequence() {
     auto s = std::make_unique<HlStmt>();

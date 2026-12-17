@@ -11,6 +11,7 @@
 
 #include "address_render.h"
 #include "dead_ops.h"
+#include "hl_simplify.h"
 #include "phi_lowering.h"
 #include "xdec/analysis/import_callee.h"
 #include "xdec/analysis/indexed_transform_loop.h"
@@ -74,11 +75,15 @@ namespace {
       t.indexStride >= 0 ? "+" : "", t.indexStride, t.elementScale);
 }
 
-[[nodiscard]] std::string lowMask(uint32_t width, const std::string& type) {
+[[nodiscard]] HlExprPtr lowMaskHl(uint32_t width, const std::string& type) {
   if (width >= 64) {
-    return std::format("(((({})0x1) << 0x{:x}) - 0x1)", type, width);
+    return HlExpr::makeBinary(
+        "-",
+        HlExpr::makeBinary("<<", HlExpr::makeCast(type, HlExpr::makeConst(1)),
+                           HlExpr::makeConst(width)),
+        HlExpr::makeConst(1));
   }
-  return std::format("0x{:x}", (uint64_t{1} << width) - 1);
+  return HlExpr::makeConst((uint64_t{1} << width) - 1);
 }
 
 [[nodiscard]] uint32_t paramPointeeWidth(const CContext& ctx, const types::TypeEntry* callee,
@@ -176,6 +181,8 @@ class AstLowerer {
     HlFunction fn;
     fn.body = HlStmt::makeSequence();
     lowerStmt(ctx_.structured.root, fn.body->items);
+    pruneUnusedLabels(*fn.body);
+    simplifyHlAst(fn);
     return fn;
   }
 
@@ -184,106 +191,56 @@ class AstLowerer {
     struct Arm {
       il::ExprId condId;
       il::ExprId takenId;
-      std::string cond;
-      std::string taken;
     };
     std::vector<Arm> arms;
     il::ExprId fallbackId;
-    std::string fallback;
   };
 
   using StmtList = std::vector<HlStmtPtr>;
 
   void flushPending(StmtList& out) {
-    if (ctx_.options.structuredExprs) {
-      for (PendingCseDecl& decl : expressions_.takePendingHlDecls()) {
-        if (decl.ast) {
-          out.push_back(HlStmt::makeAssign(HlExpr::makeVar(std::move(decl.name)),
-                                           std::move(decl.ast)));
-        } else if (!decl.text.empty()) {
-          if (decl.text.back() == ';') {
-            decl.text.pop_back();
-          }
-          const std::size_t eq = decl.text.find(" = ");
-          if (eq != std::string::npos) {
-            out.push_back(HlStmt::makeAssign(HlExpr::makeVar(decl.text.substr(0, eq)),
-                                             HlExpr::makeRaw(decl.text.substr(eq + 3))));
-          }
-        }
-      }
-      return;
-    }
-    for (std::string& decl : expressions_.takePendingDecls()) {
-      if (!decl.empty() && decl.back() == ';') {
-        decl.pop_back();
-      }
-      const std::size_t eq = decl.find(" = ");
-      if (eq != std::string::npos) {
-        out.push_back(HlStmt::makeAssign(
-            HlExpr::makeVar(decl.substr(0, eq)),
-            HlExpr::makeRaw(decl.substr(eq + 3))));
-      } else {
-        out.push_back(HlStmt::makeExprStmt(HlExpr::makeRaw(std::move(decl))));
+    for (PendingCseDecl& decl : expressions_.takePendingHlDecls()) {
+      if (decl.ast) {
+        out.push_back(HlStmt::makeAssign(HlExpr::makeVar(std::move(decl.name)),
+                                         std::move(decl.ast)));
       }
     }
   }
 
-  [[nodiscard]] bool structured() const noexcept { return ctx_.options.structuredExprs; }
-
   [[nodiscard]] HlExprPtr exprHl(il::ExprId id, StmtList& out) {
-    if (structured()) {
-      HlExprPtr e = expressions_.toHlExpr(id);
-      flushPending(out);
-      return e;
-    }
-    return HlExpr::makeRaw(exprText(id, out));
+    HlExprPtr e = expressions_.toHlExpr(id);
+    flushPending(out);
+    return e;
   }
 
   [[nodiscard]] HlExprPtr exprIntHl(il::ExprId id, StmtList& out) {
-    if (structured()) {
-      HlExprPtr e = expressions_.integerToHlExpr(id);
-      flushPending(out);
-      return e;
-    }
-    return HlExpr::makeRaw(exprInt(id, out));
+    HlExprPtr e = expressions_.integerToHlExpr(id);
+    flushPending(out);
+    return e;
   }
 
   [[nodiscard]] HlExprPtr exprPointerHl(il::ExprId id, uint32_t width, StmtList& out) {
-    if (structured()) {
-      HlExprPtr e = expressions_.pointerToHlExpr(id, width);
-      flushPending(out);
-      return e;
-    }
-    return HlExpr::makeRaw(exprPointer(id, width, out));
+    HlExprPtr e = expressions_.pointerToHlExpr(id, width);
+    flushPending(out);
+    return e;
   }
 
   [[nodiscard]] HlExprPtr assignedHl(il::ExprId id, StmtList& out) {
-    if (structured()) {
-      HlExprPtr e = expressions_.rootToHlExpr(id);
-      flushPending(out);
-      return e;
-    }
-    return HlExpr::makeRaw(assignedText(id, out));
+    HlExprPtr e = expressions_.rootToHlExpr(id);
+    flushPending(out);
+    return e;
   }
 
   [[nodiscard]] HlExprPtr assignedIntHl(il::ExprId id, StmtList& out) {
-    if (structured()) {
-      HlExprPtr e = expressions_.rootIntegerToHlExpr(id);
-      flushPending(out);
-      return e;
-    }
-    return HlExpr::makeRaw(assignedInt(id, out));
+    HlExprPtr e = expressions_.rootIntegerToHlExpr(id);
+    flushPending(out);
+    return e;
   }
 
   [[nodiscard]] HlExprPtr condHl(il::ExprId id, bool invert, StmtList& out) {
-    if (structured()) {
-      HlExprPtr e = expressions_.conditionToHlExpr(id, invert);
-      flushPending(out);
-      return e;
-    }
-    const std::string c = expressions_.condition(id, invert);
+    HlExprPtr e = expressions_.conditionToHlExpr(id, invert);
     flushPending(out);
-    return HlExpr::makeRaw(c);
+    return e;
   }
 
   static void collectStructIlBlocks(const Stmt* s, std::vector<il::BlockId>& out) {
@@ -313,36 +270,6 @@ class AstLowerer {
     }
     collectStructIlBlocks(s->defaultBody.get(), out);
     collectStructIlBlocks(s->epilogue.get(), out);
-  }
-
-  [[nodiscard]] std::string exprText(il::ExprId id, StmtList& out) {
-    std::string result = expressions_.text(id);
-    flushPending(out);
-    return result;
-  }
-
-  [[nodiscard]] std::string exprInt(il::ExprId id, StmtList& out) {
-    std::string result = expressions_.integerOperand(id);
-    flushPending(out);
-    return result;
-  }
-
-  [[nodiscard]] std::string exprPointer(il::ExprId id, uint32_t width, StmtList& out) {
-    std::string result = expressions_.pointerOperand(id, width);
-    flushPending(out);
-    return result;
-  }
-
-  [[nodiscard]] std::string assignedText(il::ExprId id, StmtList& out) {
-    std::string result = expressions_.rootText(id);
-    flushPending(out);
-    return result;
-  }
-
-  [[nodiscard]] std::string assignedInt(il::ExprId id, StmtList& out) {
-    std::string result = expressions_.rootInteger(id);
-    flushPending(out);
-    return result;
   }
 
   [[nodiscard]] std::string labelName(il::BlockId block) const {
@@ -438,6 +365,14 @@ class AstLowerer {
         lowerSwitch(*stmt, out);
         break;
       case StmtKind::Goto:
+        if (const il::BlockId retBlock = pureReturnEpilogue(stmt->block); retBlock.valid()) {
+          consumePending(stmt->block, out);
+          if (retBlock != stmt->block) {
+            lowerEdge(stmt->block, retBlock, out);
+          }
+          emitPureReturn(retBlock, out);
+          break;
+        }
         consumePending(stmt->block, out);
         out.push_back(HlStmt::makeGoto(labelName(stmt->block)));
         break;
@@ -540,29 +475,7 @@ class AstLowerer {
     last_ = header;
   }
 
-  [[nodiscard]] std::string doWhileCondition(il::ExprId cond, bool invertCond, StmtList& out) {
-    const il::Expr& e = ctx_.function.expr(cond);
-    bool negate = invertCond;
-    il::ExprId operand{};
-    uint64_t constant = 0;
-    if (e.op == il::ExprOp::CmpNe || e.op == il::ExprOp::CmpEq) {
-      if (ctx_.function.asConstant(e.operand(1), constant) && constant == 0) {
-        operand = e.operand(0);
-      } else if (ctx_.function.asConstant(e.operand(0), constant) && constant == 0) {
-        operand = e.operand(1);
-      }
-      if (operand.valid() && e.op == il::ExprOp::CmpEq) {
-        negate = !negate;
-      }
-    }
-    const std::string text = operand.valid() ? exprInt(operand, out) : assignedText(cond, out);
-    return negate ? std::format("!({})", text) : text;
-  }
-
   [[nodiscard]] HlExprPtr doWhileConditionHl(il::ExprId cond, bool invertCond, StmtList& out) {
-    if (!structured()) {
-      return HlExpr::makeRaw(doWhileCondition(cond, invertCond, out));
-    }
     const il::Expr& e = ctx_.function.expr(cond);
     bool negate = invertCond;
     il::ExprId operand{};
@@ -591,29 +504,16 @@ class AstLowerer {
     lowerStmt(stmt.body, bodyItems);
     const il::BlockId latch = last_;
     expressions_.beginScope({stmt.cond});
-    if (structured()) {
-      if (header.valid() && !collectEdgeCopies(ctx_, latch, header).empty()) {
-        StmtList backEdgeItems;
-        lowerEdge(latch, header, backEdgeItems);
-        bodyItems.push_back(HlStmt::makeIf(doWhileConditionHl(stmt.cond, stmt.invertCond, bodyItems),
-                                           makeSeq(std::move(backEdgeItems))));
-      }
-      auto dw = HlStmt::makeDoWhile(makeSeq(std::move(bodyItems)),
-                                    doWhileConditionHl(stmt.cond, stmt.invertCond, bodyItems));
-      dw->ilBlock = header;
-      out.push_back(std::move(dw));
-    } else {
-      const std::string condition = doWhileCondition(stmt.cond, stmt.invertCond, bodyItems);
-      if (header.valid() && !collectEdgeCopies(ctx_, latch, header).empty()) {
-        StmtList backEdgeItems;
-        lowerEdge(latch, header, backEdgeItems);
-        bodyItems.push_back(HlStmt::makeIf(HlExpr::makeRaw(condition),
-                                           makeSeq(std::move(backEdgeItems))));
-      }
-      auto dw = HlStmt::makeDoWhile(makeSeq(std::move(bodyItems)), HlExpr::makeRaw(condition));
-      dw->ilBlock = header;
-      out.push_back(std::move(dw));
+    if (header.valid() && !collectEdgeCopies(ctx_, latch, header).empty()) {
+      StmtList backEdgeItems;
+      lowerEdge(latch, header, backEdgeItems);
+      bodyItems.push_back(HlStmt::makeIf(doWhileConditionHl(stmt.cond, stmt.invertCond, bodyItems),
+                                         makeSeq(std::move(backEdgeItems))));
     }
+    auto dw = HlStmt::makeDoWhile(makeSeq(std::move(bodyItems)),
+                                  doWhileConditionHl(stmt.cond, stmt.invertCond, bodyItems));
+    dw->ilBlock = header;
+    out.push_back(std::move(dw));
     pending_ = latch;
     last_ = latch;
   }
@@ -661,12 +561,14 @@ class AstLowerer {
       if (openScope) {
         expressions_.beginScope({stmt.cond});
       }
-      const std::string target = assignedText(stmt.cond, out);
       HlStmtPtr rootIf;
       HlStmt* tailIf = nullptr;
       for (std::size_t index = 0; index < stmt.cases.size(); ++index) {
         const il::BlockId arm = stmt.cases[index];
         const il::BlockId from = index < stmt.casePreds.size() ? stmt.casePreds[index] : stmt.block;
+        HlExprPtr cmpCond = HlExpr::makeBinary(
+            "==", assignedHl(stmt.cond, out),
+            HlExpr::makeConst(ctx_.function.block(arm).va));
         StmtList armItems;
         if (from.valid()) {
           lowerEdge(from, arm, armItems);
@@ -677,9 +579,7 @@ class AstLowerer {
         } else {
           armItems.push_back(HlStmt::makeGoto(labelName(arm)));
         }
-        HlStmtPtr armIf = HlStmt::makeIf(
-            HlExpr::makeRaw(std::format("{} == 0x{:x}", target, ctx_.function.block(arm).va)),
-            makeSeq(std::move(armItems)));
+        HlStmtPtr armIf = HlStmt::makeIf(std::move(cmpCond), makeSeq(std::move(armItems)));
         if (!rootIf) {
           rootIf = std::move(armIf);
           tailIf = rootIf.get();
@@ -776,9 +676,12 @@ class AstLowerer {
     consumePending(stmt.block, out);
     const il::Block& block = ctx_.function.block(stmt.block);
     XDEC_SPAN(blockSpan, "emit", "block", "va", obs::hex(block.va), "ops", block.ops.size());
-    if (ctx_.structured.isLabeled(stmt.block)) {
+    const bool labeled = ctx_.structured.isLabeled(stmt.block);
+    if (labeled) {
       out.push_back(HlStmt::makeLabel(labelName(stmt.block)));
     }
+    const std::optional<std::size_t> commentIndex =
+        ctx_.options.annotateBlocks ? std::optional<std::size_t>{out.size()} : std::nullopt;
     if (ctx_.options.annotateBlocks) {
       auto c = HlStmt::makeComment(std::format("b{} @0x{:x}", stmt.block.index(), block.va),
                                    /*slashSlash=*/true);
@@ -786,6 +689,7 @@ class AstLowerer {
       c->va = block.va;
       out.push_back(std::move(c));
     }
+    const std::size_t bodyStart = out.size();
 
     std::vector<il::ExprId> roots;
     for (const il::OpId opId : block.ops) {
@@ -794,12 +698,34 @@ class AstLowerer {
       }
       il::addExprRoots(ctx_.function, ctx_.function.op(opId), roots);
     }
+    for (const analysis::DynamicStackAlloc& alloc : ctx_.dynamicAllocs.all()) {
+      if (alloc.placeBlock == stmt.block) {
+        roots.push_back(alloc.sizeExpr);
+      }
+    }
     expressions_.beginScope(roots);
     if (!extraRoots.empty()) {
       expressions_.extendScope(extraRoots);
     }
+    const auto emitDynamicAllocs = [&](il::OpId afterOp) {
+      for (const analysis::DynamicStackAlloc& alloc : ctx_.dynamicAllocs.all()) {
+        if (alloc.placeBlock != stmt.block || alloc.placeAfterOp != afterOp) {
+          continue;
+        }
+        std::vector<HlExprPtr> args;
+        args.push_back(exprHl(alloc.sizeExpr, out));
+        auto call = HlExpr::makeCall(HlExpr::makeVar("__builtin_alloca"), std::move(args));
+        call->isDirectCall = true;
+        auto assign = HlStmt::makeAssign(HlExpr::makeVar(alloc.name), std::move(call));
+        assign->ilBlock = stmt.block;
+        assign->va = block.va;
+        out.push_back(std::move(assign));
+      }
+    };
+    emitDynamicAllocs(il::OpId{});
     for (const il::OpId opId : block.ops) {
       if (ctx_.deadOps.contains(opId.index())) {
+        emitDynamicAllocs(opId);
         continue;
       }
       const std::size_t before = out.size();
@@ -818,11 +744,18 @@ class AstLowerer {
           }
         }
       }
+      emitDynamicAllocs(opId);
     }
     last_ = stmt.block;
     if (const il::Op* terminator = terminatorOf(ctx_.function, stmt.block);
         terminator != nullptr && terminator->code == il::OpCode::Branch) {
       lowerEdge(stmt.block, ctx_.function.targets(*terminator)[0], out);
+    }
+    // Suppress stacked `// bNNN @0x...` comments for pass-through blocks that
+    // emitted no statements (keep entry block and labeled blocks for anchors).
+    if (commentIndex.has_value() && out.size() == bodyStart &&
+        stmt.block != ctx_.function.entryBlock() && !labeled) {
+      out.erase(out.begin() + static_cast<std::ptrdiff_t>(*commentIndex));
     }
   }
 
@@ -849,8 +782,7 @@ class AstLowerer {
     auto callExpr = HlExpr::makeCall(HlExpr::makeVar(callee), {});
     callExpr->isDirectCall = true;
     auto lhs = HlExpr::makeUnary("*", std::move(callExpr));
-    out.push_back(
-        HlStmt::makeAssign(std::move(lhs), HlExpr::makeRaw(assignedText(operands[1], out))));
+    out.push_back(HlStmt::makeAssign(std::move(lhs), assignedHl(operands[1], out)));
     return true;
   }
 
@@ -860,7 +792,7 @@ class AstLowerer {
       return false;
     }
     std::vector<HlExprPtr> args;
-    args.push_back(HlExpr::makeRaw(found->second.address));
+    args.push_back(ctx_.addressOfLocalHl(found->second.addressExpr));
     args.push_back(HlExpr::makeStringLit(found->second.text));
     auto callExpr = HlExpr::makeCall(HlExpr::makeVar("strcpy"), std::move(args));
     callExpr->isDirectCall = true;
@@ -886,20 +818,13 @@ class AstLowerer {
         if (ctx_.exclusiveLoads.contains(opId.index())) {
           const uint32_t width = op.type.bits();
           ctx_.helpers.insert(std::format("ldaxr{}", width));
-          if (structured()) {
-            std::vector<HlExprPtr> args;
-            args.push_back(exprPointerHl(operands[0], width, out));
-            auto call = HlExpr::makeCall(
-                HlExpr::makeVar(std::format("__ldaxr{}", width)), std::move(args));
-            call->isDirectCall = true;
-            call->ilOp = opId;
-            out.push_back(HlStmt::makeAssign(std::move(lhs), std::move(call)));
-          } else {
-            out.push_back(HlStmt::makeAssign(
-                std::move(lhs),
-                HlExpr::makeRaw(std::format("__ldaxr{}({})", width,
-                                            exprPointer(operands[0], width, out)))));
-          }
+          std::vector<HlExprPtr> args;
+          args.push_back(exprPointerHl(operands[0], width, out));
+          auto call = HlExpr::makeCall(
+              HlExpr::makeVar(std::format("__ldaxr{}", width)), std::move(args));
+          call->isDirectCall = true;
+          call->ilOp = opId;
+          out.push_back(HlStmt::makeAssign(std::move(lhs), std::move(call)));
         } else {
           HlExprPtr rvalue = memoryLvalueHl(operands[0], op.type.bits(), out, op.result);
           rvalue->ilOp = opId;
@@ -911,8 +836,6 @@ class AstLowerer {
         if (lowerFoldedImportStore(op, out) || lowerFoldedStringStore(opId, out)) {
           break;
         }
-        const std::string lvalue = memoryLvalue(operands[0], op.type.bits(), out);
-        std::string castPrefix;
         std::string castType;
         const analysis::AddressInfo storeAddress = ctx_.frame.classify(operands[0]);
         const analysis::Variable* storeLocal =
@@ -922,36 +845,29 @@ class AstLowerer {
         if (storeLocal != nullptr && storeLocal->type.pointerDepth > 0 &&
             storeLocal->type.width == op.type.bits()) {
           castType = storeLocal->type.format();
-          castPrefix = std::format("({})", castType);
         }
         const auto assignArmExpr = [&](HlExprPtr arm) {
-          HlExprPtr target = structured()
-                                 ? memoryLvalueHl(operands[0], op.type.bits(), out)
-                                 : HlExpr::makeRaw(lvalue);
+          HlExprPtr target = memoryLvalueHl(operands[0], op.type.bits(), out);
           HlExprPtr rhs = castType.empty()
                               ? std::move(arm)
                               : HlExpr::makeCast(castType, std::move(arm));
           return HlStmt::makeAssign(std::move(target), std::move(rhs));
         };
-        const auto assignArm = [&](const std::string& arm) {
-          return HlStmt::makeAssign(
-              HlExpr::makeRaw(lvalue),
-              castPrefix.empty() ? HlExpr::makeRaw(arm) : HlExpr::makeRaw(castPrefix + arm));
-        };
         bool folded = false;
-        if (castPrefix.empty() && storeLocal != nullptr && lvalue == storeLocal->name) {
-          if (const auto initializer = expressions_.materializeAs(operands[1], lvalue)) {
-            out.push_back(assignArm(*initializer));
-            folded = true;
+        if (castType.empty() && storeLocal != nullptr) {
+          HlExprPtr probeTarget = memoryLvalueHl(operands[0], op.type.bits(), out);
+          if (probeTarget && probeTarget->kind == HlExprKind::Var &&
+              probeTarget->text == storeLocal->name) {
+            if (HlExprPtr initializer =
+                    expressions_.materializeAsHl(operands[1], storeLocal->name)) {
+              out.push_back(HlStmt::makeAssign(std::move(probeTarget), std::move(initializer)));
+              folded = true;
+            }
           }
         }
         if (!folded) {
-          if (structured()) {
-            if (!lowerSelectAssignHl(operands[1], out, assignArmExpr)) {
-              out.push_back(assignArmExpr(assignedHl(operands[1], out)));
-            }
-          } else if (!lowerSelectAssign(operands[1], out, assignArm)) {
-            out.push_back(assignArm(assignedText(operands[1], out)));
+          if (!lowerSelectAssignHl(operands[1], out, assignArmExpr)) {
+            out.push_back(assignArmExpr(assignedHl(operands[1], out)));
           }
         }
         break;
@@ -960,16 +876,16 @@ class AstLowerer {
         const std::string* temp = ctx_.tempFor(op.result);
         out.push_back(HlStmt::makeAssign(
             HlExpr::makeVar(temp == nullptr ? "/*lost*/" : *temp),
-            HlExpr::makeRaw(registerRead(op.reg()))));
+            registerReadHl(op.reg())));
         break;
       }
       case il::OpCode::WriteReg: {
         const il::RegId reg = op.reg();
-        const auto assignArm = [this, reg](const std::string& arm) -> HlStmtPtr {
-          return lowerRegisterWrite(reg, arm);
+        const auto assignArm = [this, reg](HlExprPtr arm) -> HlStmtPtr {
+          return lowerRegisterWriteHl(reg, std::move(arm));
         };
-        if (!lowerSelectAssign(operands[0], out, assignArm)) {
-          out.push_back(assignArm(assignedText(operands[0], out)));
+        if (!lowerSelectAssignHl(operands[0], out, assignArm)) {
+          out.push_back(assignArm(assignedHl(operands[0], out)));
         }
         break;
       }
@@ -1022,7 +938,7 @@ class AstLowerer {
     }
   }
 
-  [[nodiscard]] std::optional<SelectChain> flattenSelect(il::ExprId value, StmtList& out) {
+  [[nodiscard]] std::optional<SelectChain> flattenSelect(il::ExprId value, StmtList& /*out*/) {
     if (!ctx_.options.preferIfOverTernary) {
       return std::nullopt;
     }
@@ -1047,17 +963,9 @@ class AstLowerer {
     SelectChain chain;
     chain.arms.reserve(guards.size());
     for (const auto& [cond, taken] : guards) {
-      if (structured()) {
-        chain.arms.push_back({cond, taken, {}, {}});
-      } else {
-        const std::string condText = assignedText(cond, out);
-        chain.arms.push_back({cond, taken, condText, assignedText(taken, out)});
-      }
+      chain.arms.push_back({cond, taken});
     }
     chain.fallbackId = rest;
-    if (!structured()) {
-      chain.fallback = assignedText(rest, out);
-    }
     return chain;
   }
 
@@ -1067,43 +975,14 @@ class AstLowerer {
       return false;
     }
     for (const auto& arm : chain->arms) {
+      // Evaluate condition BEFORE arm body so any CSE temporary shared between
+      // condition and body is materialized before the `if`, never inside it.
+      HlExprPtr condExpr = assignedHl(arm.condId, out);
       StmtList body;
-      body.push_back(HlStmt::makeReturn(
-          structured() ? assignedHl(arm.takenId, body) : HlExpr::makeRaw(arm.taken)));
-      out.push_back(HlStmt::makeIf(
-          structured() ? assignedHl(arm.condId, out) : HlExpr::makeRaw(arm.cond),
-          makeSeq(std::move(body))));
+      body.push_back(HlStmt::makeReturn(assignedHl(arm.takenId, body)));
+      out.push_back(HlStmt::makeIf(std::move(condExpr), makeSeq(std::move(body))));
     }
-    out.push_back(HlStmt::makeReturn(
-        structured() ? assignedHl(chain->fallbackId, out) : HlExpr::makeRaw(chain->fallback)));
-    return true;
-  }
-
-  [[nodiscard]] bool lowerSelectAssign(
-      il::ExprId value, StmtList& out,
-      const std::function<HlStmtPtr(const std::string&)>& buildAssign) {
-    const std::optional<SelectChain> chain = flattenSelect(value, out);
-    if (!chain.has_value()) {
-      return false;
-    }
-    HlStmtPtr rootIf;
-    HlStmt* tailIf = nullptr;
-    for (const auto& arm : chain->arms) {
-      StmtList armBody;
-      armBody.push_back(buildAssign(arm.taken));
-      HlStmtPtr armIf = HlStmt::makeIf(HlExpr::makeRaw(arm.cond), makeSeq(std::move(armBody)));
-      if (!rootIf) {
-        rootIf = std::move(armIf);
-        tailIf = rootIf.get();
-      } else {
-        tailIf->elseArm = std::move(armIf);
-        tailIf = tailIf->elseArm.get();
-      }
-    }
-    StmtList elseBody;
-    elseBody.push_back(buildAssign(chain->fallback));
-    tailIf->elseArm = makeSeq(std::move(elseBody));
-    out.push_back(std::move(rootIf));
+    out.push_back(HlStmt::makeReturn(assignedHl(chain->fallbackId, out)));
     return true;
   }
 
@@ -1117,10 +996,13 @@ class AstLowerer {
     HlStmtPtr rootIf;
     HlStmt* tailIf = nullptr;
     for (const auto& arm : chain->arms) {
+      // Evaluate condition BEFORE arm body so any CSE temporary shared between
+      // condition and body is materialized before the `if`, never inside it.
+      HlExprPtr condExpr = assignedHl(arm.condId, out);
       StmtList armBody;
       armBody.push_back(buildAssign(assignedHl(arm.takenId, armBody)));
       HlStmtPtr armIf =
-          HlStmt::makeIf(assignedHl(arm.condId, out), makeSeq(std::move(armBody)));
+          HlStmt::makeIf(std::move(condExpr), makeSeq(std::move(armBody)));
       if (!rootIf) {
         rootIf = std::move(armIf);
         tailIf = rootIf.get();
@@ -1138,8 +1020,8 @@ class AstLowerer {
 
   [[nodiscard]] HlExprPtr lowerCallArgument(const types::TypeEntry* callee, std::size_t paramIndex,
                                             il::ExprId operand, StmtList& out) {
-    if (std::string address = ctx_.addressOfLocal(operand); !address.empty()) {
-      return HlExpr::makeRaw(std::move(address));
+    if (HlExprPtr address = ctx_.addressOfLocalHl(operand)) {
+      return address;
     }
     if (const uint32_t width = paramPointeeWidth(ctx_, callee, paramIndex); width != 0) {
       const analysis::AddressInfo info = ctx_.frame.classify(operand);
@@ -1148,9 +1030,9 @@ class AstLowerer {
           return HlExpr::makeStringLit(literal->text);
         }
       }
-      if (const auto rendered =
+      if (auto rendered =
               AddressRenderer(ctx_).render(operand, AddressRole::PointerValue, width)) {
-        return HlExpr::makeRaw(rendered->text);
+        return std::move(rendered->expr);
       }
     } else if (ctx_.options.addresses) {
       const analysis::AddressInfo info = ctx_.frame.classify(operand);
@@ -1302,10 +1184,18 @@ class AstLowerer {
     std::vector<HlExprPtr> args;
     args.reserve(operands.size());
     for (const il::ExprId operand : operands) {
-      args.push_back(HlExpr::makeRaw(exprText(operand, out)));
+      args.push_back(exprHl(operand, out));
+    }
+    std::string rawName{ctx_.function.nameOf(op.payload)};
+    for (char& ch : rawName) {
+      const unsigned char uc = static_cast<unsigned char>(ch);
+      if (!((uc >= 'a' && uc <= 'z') || (uc >= 'A' && uc <= 'Z') ||
+            (uc >= '0' && uc <= '9') || ch == '_')) {
+        ch = '_';
+      }
     }
     auto callExpr = HlExpr::makeCall(
-        HlExpr::makeVar(std::format("__xdec_intrin_{}", ctx_.function.nameOf(op.payload))),
+        HlExpr::makeVar(std::format("__xdec_intrin_{}", rawName)),
         std::move(args));
     callExpr->isDirectCall = true;
     if (const std::string* temp = ctx_.tempFor(op.result)) {
@@ -1320,48 +1210,74 @@ class AstLowerer {
     if (operands.size() <= passes::kSyscallNumberOperand) {
       return false;
     }
+    uint64_t imm16 = 0;
+    const bool nonZeroImm =
+        ctx_.function.asConstantThroughCasts(operands[passes::kSyscallImmOperand], imm16) &&
+        imm16 != 0;
     uint64_t number = 0;
     const bool known =
+        !nonZeroImm &&
         ctx_.function.asConstantThroughCasts(operands[passes::kSyscallNumberOperand], number);
     const types::SyscallTable* table = ctx_.options.syscalls;
     const types::SyscallInfo* info =
         known && table != nullptr ? table->find(static_cast<uint32_t>(number)) : nullptr;
 
     const std::size_t available = operands.size() - passes::kSyscallFirstArgOperand;
-    const std::size_t count =
+    std::size_t count =
         info == nullptr ? available : std::min<std::size_t>(available, info->argCount);
-    std::vector<std::string> rawArgs;
+    if (info == nullptr) {
+      // Unnamed variadic syscall: drop trailing Undef slots left behind by an
+      // earlier call clobbering unused argument registers.
+      while (count > 0 &&
+             ctx_.function.expr(operands[passes::kSyscallFirstArgOperand + count - 1]).op ==
+                 il::ExprOp::Undef) {
+        --count;
+      }
+    }
+    std::vector<HlExprPtr> rawArgs;
     std::vector<bool> addressed;
     rawArgs.reserve(count);
     addressed.reserve(count);
     for (std::size_t index = 0; index < count; ++index) {
       const il::ExprId operand = operands[passes::kSyscallFirstArgOperand + index];
-      std::string address = ctx_.addressOfLocal(operand);
-      addressed.push_back(!address.empty());
-      rawArgs.push_back(address.empty() ? exprText(operand, out) : std::move(address));
+      if (HlExprPtr address = ctx_.addressOfLocalHl(operand)) {
+        addressed.push_back(true);
+        rawArgs.push_back(std::move(address));
+      } else {
+        addressed.push_back(false);
+        rawArgs.push_back(exprHl(operand, out));
+      }
     }
-    const std::string numberText =
-        known ? std::string{} : exprText(operands[passes::kSyscallNumberOperand], out);
 
     std::string callee;
     std::vector<HlExprPtr> args;
     if (info != nullptr) {
       callee = std::format("sys_{}", info->name);
       for (std::size_t index = 0; index < rawArgs.size(); ++index) {
-        const std::string arg =
-            !addressed[index] && info->hasSignature() && index < info->argTypes.size()
-                ? std::format("({}){}", info->argTypes[index], rawArgs[index])
-                : rawArgs[index];
-        args.push_back(HlExpr::makeRaw(arg));
+        if (!addressed[index] && info->hasSignature() && index < info->argTypes.size()) {
+          args.push_back(HlExpr::makeCast(info->argTypes[index], std::move(rawArgs[index])));
+        } else {
+          args.push_back(std::move(rawArgs[index]));
+        }
       }
       ctx_.useSyscall(*info);
     } else {
       callee = "__xdec_syscall";
       ctx_.helpers.insert("syscall");
-      args.push_back(HlExpr::makeRaw(known ? std::format("0x{:x}", number)
-                                           : numberText + " /* x8 */"));
-      for (const std::string& arg : rawArgs) {
-        args.push_back(HlExpr::makeRaw(arg));
+      if (nonZeroImm) {
+        args.push_back(HlExpr::makeRaw(std::format("0x{:x} /* svc #0x{:x} */", imm16, imm16)));
+      } else if (known) {
+        args.push_back(HlExpr::makeConst(number));
+      } else if (ctx_.function.expr(operands[passes::kSyscallNumberOperand]).op ==
+                 il::ExprOp::Undef) {
+        // `svc #0x0` with an undefined `x8` (e.g. non-Linux Mach/SEP trap 0):
+        // report the instruction's immediate 0x0 rather than `/*undef*/0x0`.
+        args.push_back(HlExpr::makeRaw("0x0 /* svc #0x0 */"));
+      } else {
+        args.push_back(exprHl(operands[passes::kSyscallNumberOperand], out));
+      }
+      for (HlExprPtr& arg : rawArgs) {
+        args.push_back(std::move(arg));
       }
     }
     auto callExpr = HlExpr::makeCall(HlExpr::makeVar(std::move(callee)), std::move(args));
@@ -1384,11 +1300,9 @@ class AstLowerer {
     const auto storeOperands = ctx_.function.operands(store);
     const uint32_t width = store.type.bits();
     ctx_.helpers.insert(std::format("stlxr{}", width));
-    const std::string value = assignedText(storeOperands[1], out);
-    const std::string address = exprPointer(storeOperands[0], width, out);
     std::vector<HlExprPtr> args;
-    args.push_back(HlExpr::makeRaw(value));
-    args.push_back(HlExpr::makeRaw(address));
+    args.push_back(assignedHl(storeOperands[1], out));
+    args.push_back(exprPointerHl(storeOperands[0], width, out));
     auto callExpr =
         HlExpr::makeCall(HlExpr::makeVar(std::format("__stlxr{}", width)), std::move(args));
     callExpr->isDirectCall = true;
@@ -1406,18 +1320,20 @@ class AstLowerer {
       return false;
     }
     const uint32_t width = op.type.bits();
-    const std::string address = exprPointer(operands[0], width, out);
-    const std::string expected = assignedText(operands[1], out);
-    const std::string desired = assignedText(operands[2], out);
+    HlExprPtr addrRead = exprPointerHl(operands[0], width, out);
+    HlExprPtr addrWrite = exprPointerHl(operands[0], width, out);
+    HlExprPtr expected = assignedHl(operands[1], out);
+    HlExprPtr desired = assignedHl(operands[2], out);
     const std::string* temp = ctx_.tempFor(op.result);
     const std::string oldValue = temp == nullptr ? "/*lost*/" : *temp;
     out.push_back(HlStmt::makeComment("logical compare-and-swap; not one atomic step in C"));
     out.push_back(HlStmt::makeAssign(HlExpr::makeVar(oldValue),
-                                     HlExpr::makeRaw("*" + address)));
+                                     HlExpr::makeDeref(intType(width), std::move(addrRead))));
     StmtList ifBody;
-    ifBody.push_back(HlStmt::makeAssign(HlExpr::makeRaw("*" + address), HlExpr::makeRaw(desired)));
+    ifBody.push_back(HlStmt::makeAssign(HlExpr::makeDeref(intType(width), std::move(addrWrite)),
+                                        std::move(desired)));
     out.push_back(HlStmt::makeIf(
-        HlExpr::makeRaw(std::format("{} == {}", expected, oldValue)),
+        HlExpr::makeBinary("==", std::move(expected), HlExpr::makeVar(oldValue)),
         makeSeq(std::move(ifBody))));
     return true;
   }
@@ -1448,92 +1364,67 @@ class AstLowerer {
     return false;
   }
 
-  [[nodiscard]] std::string memoryLvalue(il::ExprId address, uint32_t width, StmtList& out,
-                                         il::ValueId result = {}) {
-    if (std::string field = ctx_.fieldAccess(address, width, result); !field.empty()) {
-      return field;
-    }
-    if (const auto rendered =
-            AddressRenderer(ctx_).render(address, AddressRole::MemoryLvalue, width)) {
-      return rendered->text;
-    }
-    return std::format("(*{})", exprPointer(address, width, out));
-  }
-
   [[nodiscard]] HlExprPtr memoryLvalueHl(il::ExprId address, uint32_t width, StmtList& out,
                                          il::ValueId result = {}) {
-    if (!structured()) {
-      return HlExpr::makeRaw(memoryLvalue(address, width, out, result));
+    if (HlExprPtr field = ctx_.fieldAccessHl(address, width, result)) {
+      field->ilExpr = address;
+      return field;
     }
-    if (std::string field = ctx_.fieldAccess(address, width, result); !field.empty()) {
-      auto node = HlExpr::makeRaw(std::move(field));
-      node->ilExpr = address;
-      return node;
-    }
-    if (const auto rendered =
-            AddressRenderer(ctx_).render(address, AddressRole::MemoryLvalue, width)) {
-      const analysis::AddressInfo info = ctx_.frame.classify(address);
-      if (info.kind == analysis::AddressKind::StackSlot) {
-        if (const analysis::Variable* local = ctx_.variables.localAt(info.delta)) {
-          if (rendered->text == local->name) {
-            auto node = HlExpr::makeVar(local->name);
-            node->ilExpr = address;
-            return node;
-          }
-        }
+    const analysis::AddressInfo info = ctx_.frame.classify(address);
+    if (info.kind != analysis::AddressKind::Other) {
+      if (auto rendered =
+              AddressRenderer(ctx_).render(address, AddressRole::MemoryLvalue, width)) {
+        rendered->expr->ilExpr = address;
+        return std::move(rendered->expr);
       }
-      if (info.kind == analysis::AddressKind::Global) {
-        if (const std::string* global = ctx_.globalName(info.address)) {
-          auto node = HlExpr::makeDeref(intType(width), HlExpr::makeVar(*global));
-          node->ilExpr = address;
-          return node;
-        }
-      }
-      auto node = HlExpr::makeRaw(rendered->text);
-      node->ilExpr = address;
-      return node;
     }
     auto deref = HlExpr::makeDeref(intType(width), exprPointerHl(address, width, out));
     deref->ilExpr = address;
     return deref;
   }
 
-  [[nodiscard]] std::string registerRead(il::RegId reg) {
+  [[nodiscard]] HlExprPtr registerReadHl(il::RegId reg) {
     const il::RegId root = ctx_.function.registers().rootOf(reg);
     const RegVar& variable = ctx_.registerVariable(root);
     const il::RegisterInfo& info = ctx_.function.registers()[reg];
     if (!info.isSubRegister()) {
-      return variable.name;
+      return HlExpr::makeVar(variable.name);
     }
-    const std::string window =
+    HlExprPtr window =
         info.offsetInParent == 0
-            ? variable.name
-            : std::format("({} >> 0x{:x})", variable.name, info.offsetInParent);
-    return std::format("(({})({}))", intType(info.bits), window);
+            ? HlExpr::makeVar(variable.name)
+            : HlExpr::makeBinary(">>", HlExpr::makeVar(variable.name),
+                                 HlExpr::makeConst(info.offsetInParent));
+    return HlExpr::makeCast(intType(info.bits), std::move(window));
   }
 
-  [[nodiscard]] HlStmtPtr lowerRegisterWrite(il::RegId reg, const std::string& value) {
+  [[nodiscard]] HlStmtPtr lowerRegisterWriteHl(il::RegId reg, HlExprPtr value) {
     const il::RegId root = ctx_.function.registers().rootOf(reg);
     const RegVar& variable = ctx_.registerVariable(root);
     const il::RegisterInfo& info = ctx_.function.registers()[reg];
     const std::string rootType = intType(variable.width);
     if (!info.isSubRegister() || info.zeroExtendsParent) {
       return HlStmt::makeAssign(HlExpr::makeVar(variable.name),
-                                HlExpr::makeRaw(std::format("({})({})", rootType, value)));
+                                HlExpr::makeCast(rootType, std::move(value)));
     }
-    const std::string mask = lowMask(info.bits, rootType);
-    const std::string shifted =
+    HlExprPtr mask = lowMaskHl(info.bits, rootType);
+    HlExprPtr maskCopy = lowMaskHl(info.bits, rootType);
+    HlExprPtr maskedVal = HlExpr::makeBinary(
+        "&", HlExpr::makeCast(rootType, std::move(value)), std::move(mask));
+    HlExprPtr shifted =
         info.offsetInParent == 0
-            ? std::format("(({})({}) & {})", rootType, value, mask)
-            : std::format("((({})({}) & {}) << 0x{:x})", rootType, value, mask,
-                          info.offsetInParent);
-    const std::string cleared =
+            ? std::move(maskedVal)
+            : HlExpr::makeBinary("<<", std::move(maskedVal),
+                                 HlExpr::makeConst(info.offsetInParent));
+    HlExprPtr clearMask =
         info.offsetInParent == 0
-            ? std::format("({} & ~({}){})", variable.name, rootType, mask)
-            : std::format("({} & ~((({}){}) << 0x{:x}))", variable.name, rootType, mask,
-                          info.offsetInParent);
+            ? HlExpr::makeCast(rootType, std::move(maskCopy))
+            : HlExpr::makeBinary("<<", HlExpr::makeCast(rootType, std::move(maskCopy)),
+                                 HlExpr::makeConst(info.offsetInParent));
+    HlExprPtr cleared = HlExpr::makeBinary("&", HlExpr::makeVar(variable.name),
+                                           HlExpr::makeUnary("~", std::move(clearMask)));
     return HlStmt::makeAssign(HlExpr::makeVar(variable.name),
-                              HlExpr::makeRaw(std::format("{} | {}", cleared, shifted)));
+                              HlExpr::makeBinary("|", std::move(cleared), std::move(shifted)));
   }
 
   void lowerEdge(il::BlockId from, il::BlockId to, StmtList& out) {
@@ -1590,20 +1481,11 @@ class AstLowerer {
         continue;
       }
       const EdgeCopy& copy = plan.copies[index];
-      if (structured()) {
-        const auto assignArmHl = [&copy](HlExprPtr arm) {
-          return HlStmt::makeAssign(HlExpr::makeVar(copy.name), std::move(arm));
-        };
-        if (!lowerSelectAssignHl(copy.source, *targetOut, assignArmHl)) {
-          targetOut->push_back(assignArmHl(assignedHl(copy.source, *targetOut)));
-        }
-      } else {
-        const auto assignArm = [&copy](const std::string& arm) {
-          return HlStmt::makeAssign(HlExpr::makeVar(copy.name), HlExpr::makeRaw(arm));
-        };
-        if (!lowerSelectAssign(copy.source, *targetOut, assignArm)) {
-          targetOut->push_back(assignArm(assignedText(copy.source, *targetOut)));
-        }
+      const auto assignArmHl = [&copy](HlExprPtr arm) {
+        return HlStmt::makeAssign(HlExpr::makeVar(copy.name), std::move(arm));
+      };
+      if (!lowerSelectAssignHl(copy.source, *targetOut, assignArmHl)) {
+        targetOut->push_back(assignArmHl(assignedHl(copy.source, *targetOut)));
       }
       ++index;
     }
@@ -1621,6 +1503,149 @@ class AstLowerer {
     const il::BlockId from = pending_;
     pending_ = il::BlockId{};
     lowerEdge(from, to, out);
+  }
+
+  [[nodiscard]] bool isPurePhiOnlyBlock(il::BlockId block) const {
+    for (const il::OpId oid : ctx_.function.block(block).ops) {
+      const il::Op& op = ctx_.function.op(oid);
+      if (op.code != il::OpCode::Phi && !op.isTerminator()) {
+        return false;
+      }
+    }
+    return true;
+  }
+
+  /// If `target` is a pure return-only epilogue (only Phi ops + `Return`, or
+  /// an empty Phi-only block branching straight to such a `Return` block),
+  /// returns that terminal `Return` block so `Goto` can emit `return` inline.
+  [[nodiscard]] il::BlockId pureReturnEpilogue(il::BlockId target) const {
+    if (!target.valid() || !isPurePhiOnlyBlock(target)) {
+      return {};
+    }
+    const il::OpId termId = ctx_.function.block(target).terminator();
+    if (!termId.valid()) {
+      return {};
+    }
+    const il::Op& term = ctx_.function.op(termId);
+    if (term.code == il::OpCode::Return) {
+      return target;
+    }
+    if (term.code == il::OpCode::Branch) {
+      const auto tgts = ctx_.function.targets(term);
+      if (tgts.size() == 1 && tgts[0] != target && isPurePhiOnlyBlock(tgts[0])) {
+        const il::OpId t2 = ctx_.function.block(tgts[0]).terminator();
+        if (t2.valid() && ctx_.function.op(t2).code == il::OpCode::Return) {
+          return tgts[0];
+        }
+      }
+    }
+    return {};
+  }
+
+  void emitPureReturn(il::BlockId retBlock, StmtList& out) {
+    const il::OpId termId = ctx_.function.block(retBlock).terminator();
+    const il::Op& term = ctx_.function.op(termId);
+    const auto operands = ctx_.function.operands(term);
+    if (operands.empty() || ctx_.function.expr(operands[0]).op == il::ExprOp::Undef) {
+      out.push_back(HlStmt::makeReturn());
+      return;
+    }
+    expressions_.beginScope({operands[0]});
+    HlExprPtr retExpr = assignedHl(operands[0], out);
+    // Collapse `tN = expr; return tN;` into `return expr;` when `tN` was just
+    // assigned by the incoming Phi edge immediately before this return.
+    if (retExpr && retExpr->kind == HlExprKind::Var && !out.empty() &&
+        out.back()->kind == HlStmtKind::Assign && out.back()->lhs &&
+        out.back()->lhs->kind == HlExprKind::Var &&
+        out.back()->lhs->text == retExpr->text && out.back()->rhs &&
+        out.back()->text.empty()) {
+      HlExprPtr direct = std::move(out.back()->rhs);
+      out.pop_back();
+      out.push_back(HlStmt::makeReturn(std::move(direct)));
+      return;
+    }
+    out.push_back(HlStmt::makeReturn(std::move(retExpr)));
+  }
+
+  static void collectGotoLabels(const HlStmt& stmt, std::unordered_set<std::string>& out) {
+    if (stmt.kind == HlStmtKind::Goto) {
+      out.insert(stmt.text);
+    }
+    for (const HlStmtPtr& item : stmt.items) {
+      if (item) collectGotoLabels(*item, out);
+    }
+    if (stmt.thenArm) collectGotoLabels(*stmt.thenArm, out);
+    if (stmt.elseArm) collectGotoLabels(*stmt.elseArm, out);
+    for (const HlSwitchCase& c : stmt.cases) {
+      if (c.body) collectGotoLabels(*c.body, out);
+    }
+  }
+
+  static bool isUnconditionalExit(const HlStmt& stmt) noexcept {
+    return stmt.kind == HlStmtKind::Return || stmt.kind == HlStmtKind::Goto ||
+           stmt.kind == HlStmtKind::Break || stmt.kind == HlStmtKind::Continue ||
+           stmt.kind == HlStmtKind::Unreachable;
+  }
+
+  static bool containsUsedLabel(const HlStmt& stmt,
+                                const std::unordered_set<std::string>& used) {
+    if (stmt.kind == HlStmtKind::Label) {
+      return used.contains(stmt.text);
+    }
+    for (const HlStmtPtr& item : stmt.items) {
+      if (item && containsUsedLabel(*item, used)) return true;
+    }
+    if (stmt.thenArm && containsUsedLabel(*stmt.thenArm, used)) return true;
+    if (stmt.elseArm && containsUsedLabel(*stmt.elseArm, used)) return true;
+    for (const HlSwitchCase& c : stmt.cases) {
+      if (c.body && containsUsedLabel(*c.body, used)) return true;
+    }
+    for (const HlCatchClause& cc : stmt.catches) {
+      if (cc.body && containsUsedLabel(*cc.body, used)) return true;
+    }
+    return false;
+  }
+
+  static void stripUnusedLabels(HlStmt& stmt, const std::unordered_set<std::string>& used) {
+    if (!stmt.items.empty()) {
+      StmtList kept;
+      kept.reserve(stmt.items.size());
+      bool deadAfterExit = false;
+      for (HlStmtPtr& item : stmt.items) {
+        if (!item) continue;
+        if (item->kind == HlStmtKind::Label) {
+          if (!used.contains(item->text)) {
+            continue;
+          }
+          deadAfterExit = false;
+        } else if (deadAfterExit) {
+          // A compound statement (e.g. a `do { L_head: ... } while (...)` loop
+          // whose entry label lives inside its body) is STILL reachable if any
+          // descendant label is referenced by a live `goto`!
+          if (!containsUsedLabel(*item, used)) {
+            continue;
+          }
+          deadAfterExit = false;
+        }
+        stripUnusedLabels(*item, used);
+        if (isUnconditionalExit(*item)) {
+          deadAfterExit = true;
+        }
+        kept.push_back(std::move(item));
+      }
+      stmt.items = std::move(kept);
+    }
+    if (stmt.thenArm) stripUnusedLabels(*stmt.thenArm, used);
+    if (stmt.elseArm) stripUnusedLabels(*stmt.elseArm, used);
+    for (HlSwitchCase& c : stmt.cases) {
+      if (c.body) stripUnusedLabels(*c.body, used);
+    }
+  }
+
+  static void pruneUnusedLabels(HlStmt& root) {
+    std::unordered_set<std::string> used;
+    collectGotoLabels(root, used);
+    stripUnusedLabels(root, used);
   }
 
   CContext& ctx_;

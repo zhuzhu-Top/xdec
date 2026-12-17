@@ -165,15 +165,23 @@ bool simplifyPhis(il::Function& function) {
       if (!collapsed) {
         continue;
       }
-      if (!distinct.valid()) {
+    if (!distinct.valid()) {
       distinct = function.undefined(phi.type);
+    }
+
+    // A phi whose unique non-self operand still mentions the phi's own result
+    // inside a compound expression (e.g. `v = phi(v + 1, v)` after another phi
+    // collapses into it) is a recurrence, not a trivial copy. Collapsing it
+    // would be semantically unsound and would introduce a cycle in `substMap`.
+    collectLeaves(distinct);
+    if (std::ranges::find(collectedLeaves, phi.result) != collectedLeaves.end()) {
+      continue;
     }
 
     phi.removed = true;
     substMap[phi.result.index()] = distinct;
     collapseOrder.push_back(idx);
 
-    collectLeaves(distinct);
     const auto& users = phiUsers[phi.result.index()];
     for (const std::size_t uIdx : users) {
       if (phis[uIdx].removed) {

@@ -18,10 +18,9 @@ struct TwoWayCond {
 
 /// Directly matches `Load(Select(cond, addrT, addrF))` (and PC-relative offset
 /// variants) where both address arms read known code targets in `function`.
-[[nodiscard]] std::optional<TwoWayCond> matchSelectLoadBranch(il::Function& function,
-                                                              const ByteReader& image,
-                                                              analysis::ImageEval& eval,
-                                                              il::ExprId targetExpr);
+[[nodiscard]] std::optional<TwoWayCond> matchSelectLoadBranch(
+    il::Function& function, const ByteReader& image, analysis::ImageEval& eval,
+    il::ExprId targetExpr, std::span<const il::BlockId> existingTargets = {});
 
 /// Matches a 2-way boolean-governed indirect branch (via jump-table or direct
 /// select/load) and returns the canonical `CondBranch` condition & target pair.
