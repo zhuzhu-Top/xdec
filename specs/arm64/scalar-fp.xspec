@@ -148,6 +148,30 @@ insn ucvtf_scalar {
   }
 }
 
+insn scvtf_simd_scalar {
+  encoding "010" "11110" "0" ftype:1 "10000" "11101" "10" Rn:5 Rd:5
+  asm "scvtf {Rd:vreg(32 << ftype)}, {Rn:vreg(32 << ftype)}"
+  semantics {
+    if ftype == 0 {
+      write_fp(Rd, 0, inttofp_s(vec[Rn].s, 32));
+    } else {
+      write_fp(Rd, 1, inttofp_s(vec[Rn].d, 64));
+    }
+  }
+}
+
+insn ucvtf_simd_scalar {
+  encoding "011" "11110" "0" ftype:1 "10000" "11101" "10" Rn:5 Rd:5
+  asm "ucvtf {Rd:vreg(32 << ftype)}, {Rn:vreg(32 << ftype)}"
+  semantics {
+    if ftype == 0 {
+      write_fp(Rd, 0, inttofp_u(vec[Rn].s, 32));
+    } else {
+      write_fp(Rd, 1, inttofp_u(vec[Rn].d, 64));
+    }
+  }
+}
+
 insn fcvtzs_scalar {
   encoding sf:1 "0011110" "0" ftype:1 "1" "11000" "000000" Rn:5 Rd:5
   asm "fcvtzs {Rd:reg(sf)}, {Rn:vreg(32 << ftype)}"

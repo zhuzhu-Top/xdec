@@ -735,7 +735,7 @@ Result<DriverResult> decompileImpl(const spec::SpecEngine& engine, const ByteRea
         applyResolutions(*lifted->function, resolved);
         auto runSettleSsa = [&](bool includeDeep) -> Result<void> {
           XDEC_TRY(const std::vector<pass::Pass*> plan,
-                   registry.resolve(il::Maturity::Cfg, il::Maturity::Ssa));
+                   registry.resolve(lifted->function->maturity(), il::Maturity::Ssa));
           std::vector<pass::Pass*> filtered;
           filtered.reserve(plan.size());
           for (pass::Pass* p : plan) {

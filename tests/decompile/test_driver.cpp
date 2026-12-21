@@ -343,4 +343,41 @@ TEST_CASE("a job past its hard deadline stops the driver with a timeout",
   CHECK(result.error().code() == xdec::DiagCode::Timeout);
 }
 
+TEST_CASE("inlining a leaf helper during settle re-runs SSA passes from Ssa maturity",
+          "[decompile][driver]") {
+  FlatMemory memory;
+  memory.putInsn(0x1000, 0xB0000000);  // adrp x0, #0x2000 (from 0x1000's page)
+  memory.putInsn(0x1004, 0x9400003F);  // bl 0x1100
+  memory.putInsn(0x1008, 0xD61F0000);  // br x0
+  memory.putInsn(0x1010, 0xD65F03C0);  // ret
+  memory.putInsn(0x1100, 0xF9400000);  // ldr x0, [x0]
+  memory.putInsn(0x1104, 0xD65F03C0);  // ret
+  memory.putQword(0x2000, 0x1010);
+
+  xdec::pass::Registry registry;
+  xdec::passes::registerBuiltinPasses(registry);
+
+  xdec::decompile::DriverOptions options;
+  options.maxRounds = 1;
+  options.extendWhileProving = false;
+  options.memory.executable = [](uint64_t va) { return va >= 0x1000 && va < 0x1200; };
+  options.memory.immutable = [](uint64_t va, uint64_t size) {
+    return va >= 0x2000 && size <= 8 && va + size <= 0x2008;
+  };
+
+  auto result = xdec::decompile::decompile(engine(), memory.reader(), 0x1000, registry,
+                                           options);
+  const std::string error = result ? std::string{} : result.error().format();
+  INFO(error);
+  REQUIRE(result);
+
+  const il::Function& function = *result->function;
+  CHECK(function.maturity() == il::Maturity::Resolved);
+  const il::BlockId target = function.blockAt(0x1010);
+  REQUIRE(target.valid());
+  const il::Op& branch = function.op(function.block(function.blockAt(0x1000)).ops.back());
+  REQUIRE(function.targets(branch).size() == 1);
+  CHECK(function.targets(branch)[0] == target);
+}
+
 }  // namespace

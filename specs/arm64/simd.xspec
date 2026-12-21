@@ -296,6 +296,116 @@ fn even_bytes64(v: bits(64)) -> bits(32) {
                 concat(extract(v, 16, 8), extract(v, 0, 8)));
 }
 
+fn odd_bytes64(v: bits(64)) -> bits(32) {
+  return concat(concat(extract(v, 56, 8), extract(v, 40, 8)),
+                concat(extract(v, 24, 8), extract(v, 8, 8)));
+}
+
+fn even_lanes64(lane_bits: int, v: bits(64)) -> bits(32) {
+  if lane_bits == 8 {
+    return even_bytes64(v);
+  } else if lane_bits == 16 {
+    return concat(extract(v, 32, 16), extract(v, 0, 16));
+  } else {
+    return extract(v, 0, 32);
+  }
+}
+
+fn odd_lanes64(lane_bits: int, v: bits(64)) -> bits(32) {
+  if lane_bits == 8 {
+    return odd_bytes64(v);
+  } else if lane_bits == 16 {
+    return concat(extract(v, 48, 16), extract(v, 16, 16));
+  } else {
+    return extract(v, 32, 32);
+  }
+}
+
+fn zip8_64(a: bits(32), b: bits(32)) -> bits(64) {
+  return concat(
+      concat(concat(extract(b, 24, 8), extract(a, 24, 8)),
+             concat(extract(b, 16, 8), extract(a, 16, 8))),
+      concat(concat(extract(b, 8, 8), extract(a, 8, 8)),
+             concat(extract(b, 0, 8), extract(a, 0, 8))));
+}
+
+fn zip16_64(a: bits(32), b: bits(32)) -> bits(64) {
+  return concat(concat(extract(b, 16, 16), extract(a, 16, 16)),
+                concat(extract(b, 0, 16), extract(a, 0, 16)));
+}
+
+fn zip64(lane_bits: int, a: bits(32), b: bits(32)) -> bits(64) {
+  if lane_bits == 8 {
+    return zip8_64(a, b);
+  } else if lane_bits == 16 {
+    return zip16_64(a, b);
+  } else {
+    return concat(b, a);
+  }
+}
+
+fn zip128(lane_bits: int, a: bits(64), b: bits(64)) -> bits(128) {
+  if lane_bits == 64 {
+    return concat(b, a);
+  } else {
+    return concat(zip64(lane_bits, extract(a, 32, 32), extract(b, 32, 32)),
+                  zip64(lane_bits, extract(a, 0, 32), extract(b, 0, 32)));
+  }
+}
+
+fn addhn8_64(a: bits(128), b: bits(128)) -> bits(64) {
+  return concat(
+      concat(concat(extract(extract(a, 112, 16) + extract(b, 112, 16), 8, 8),
+                    extract(extract(a, 96, 16) + extract(b, 96, 16), 8, 8)),
+             concat(extract(extract(a, 80, 16) + extract(b, 80, 16), 8, 8),
+                    extract(extract(a, 64, 16) + extract(b, 64, 16), 8, 8))),
+      concat(concat(extract(extract(a, 48, 16) + extract(b, 48, 16), 8, 8),
+                    extract(extract(a, 32, 16) + extract(b, 32, 16), 8, 8)),
+             concat(extract(extract(a, 16, 16) + extract(b, 16, 16), 8, 8),
+                    extract(extract(a, 0, 16) + extract(b, 0, 16), 8, 8))));
+}
+
+fn addhn16_64(a: bits(128), b: bits(128)) -> bits(64) {
+  return concat(
+      concat(extract(extract(a, 96, 32) + extract(b, 96, 32), 16, 16),
+             extract(extract(a, 64, 32) + extract(b, 64, 32), 16, 16)),
+      concat(extract(extract(a, 32, 32) + extract(b, 32, 32), 16, 16),
+             extract(extract(a, 0, 32) + extract(b, 0, 32), 16, 16)));
+}
+
+fn addhn32_64(a: bits(128), b: bits(128)) -> bits(64) {
+  return concat(extract(extract(a, 64, 64) + extract(b, 64, 64), 32, 32),
+                extract(extract(a, 0, 64) + extract(b, 0, 64), 32, 32));
+}
+
+fn addhn_lanes(lane_bits: int, a: bits(128), b: bits(128)) -> bits(64) {
+  if lane_bits == 8 {
+    return addhn8_64(a, b);
+  } else if lane_bits == 16 {
+    return addhn16_64(a, b);
+  } else {
+    return addhn32_64(a, b);
+  }
+}
+
+fn sli_lanes64(lane_bits: int, dst: bits(64), src: bits(64), amount: int) -> bits(64) {
+  if amount == 0 {
+    return src;
+  } else {
+    let keep_dst = imm(replicate_int(ones_int(amount), lane_bits, 64), 64);
+    return (dst & keep_dst) | ((src << imm(amount, 64)) & ~keep_dst);
+  }
+}
+
+fn sri_lanes64(lane_bits: int, dst: bits(64), src: bits(64), amount: int) -> bits(64) {
+  if amount == lane_bits {
+    return dst;
+  } else {
+    let src_mask = imm(replicate_int(ones_int(lane_bits - amount), lane_bits, 64), 64);
+    return (dst & ~src_mask) | ((src >> imm(amount, 64)) & src_mask);
+  }
+}
+
 fn even_bytes128(v: bits(128)) -> bits(64) {
   return concat(even_bytes64(extract(v, 64, 64)),
                 even_bytes64(extract(v, 0, 64)));
@@ -459,6 +569,18 @@ fn cmlt8(v: bits(8)) -> bits(8) {
   return select(v < imm(0, 8), imm(0xff, 8), imm(0, 8));
 }
 
+fn cmlt16(v: bits(16)) -> bits(16) {
+  return select(v < imm(0, 16), imm(0xffff, 16), imm(0, 16));
+}
+
+fn cmlt32(v: bits(32)) -> bits(32) {
+  return select(v < imm(0, 32), imm(0xffffffff, 32), imm(0, 32));
+}
+
+fn cmlt64(v: bits(64)) -> bits(64) {
+  return select(v < imm(0, 64), imm(0xffffffffffffffff, 64), imm(0, 64));
+}
+
 fn cmlt_8b(v: bits(64)) -> bits(64) {
   return concat(
       concat(concat(cmlt8(extract(v, 56, 8)), cmlt8(extract(v, 48, 8))),
@@ -467,14 +589,70 @@ fn cmlt_8b(v: bits(64)) -> bits(64) {
              concat(cmlt8(extract(v, 8, 8)), cmlt8(extract(v, 0, 8)))));
 }
 
+fn cmlt_4h(v: bits(64)) -> bits(64) {
+  return concat(concat(cmlt16(extract(v, 48, 16)), cmlt16(extract(v, 32, 16))),
+                concat(cmlt16(extract(v, 16, 16)), cmlt16(extract(v, 0, 16))));
+}
+
+fn cmlt_2s(v: bits(64)) -> bits(64) {
+  return concat(cmlt32(extract(v, 32, 32)), cmlt32(extract(v, 0, 32)));
+}
+
+fn cmlt0_half(lane_bits: int, v: bits(64)) -> bits(64) {
+  if lane_bits == 8 {
+    return cmlt_8b(v);
+  } else if lane_bits == 16 {
+    return cmlt_4h(v);
+  } else if lane_bits == 32 {
+    return cmlt_2s(v);
+  } else {
+    return cmlt64(v);
+  }
+}
+
+fn cmeq0_8(v: bits(8)) -> bits(8) {
+  return select(v == imm(0, 8), imm(0xff, 8), imm(0, 8));
+}
+
+fn cmeq0_16(v: bits(16)) -> bits(16) {
+  return select(v == imm(0, 16), imm(0xffff, 16), imm(0, 16));
+}
+
 fn cmeq0_32(v: bits(32)) -> bits(32) {
   return select(v == imm(0, 32), imm(0xffffffff, 32), imm(0, 32));
 }
 
-fn cmeq0_4s(v: bits(128)) -> bits(128) {
+fn cmeq0_64(v: bits(64)) -> bits(64) {
+  return select(v == imm(0, 64), imm(0xffffffffffffffff, 64), imm(0, 64));
+}
+
+fn cmeq0_8b(v: bits(64)) -> bits(64) {
   return concat(
-      concat(cmeq0_32(extract(v, 96, 32)), cmeq0_32(extract(v, 64, 32))),
-      concat(cmeq0_32(extract(v, 32, 32)), cmeq0_32(extract(v, 0, 32))));
+      concat(concat(cmeq0_8(extract(v, 56, 8)), cmeq0_8(extract(v, 48, 8))),
+             concat(cmeq0_8(extract(v, 40, 8)), cmeq0_8(extract(v, 32, 8)))),
+      concat(concat(cmeq0_8(extract(v, 24, 8)), cmeq0_8(extract(v, 16, 8))),
+             concat(cmeq0_8(extract(v, 8, 8)), cmeq0_8(extract(v, 0, 8)))));
+}
+
+fn cmeq0_4h(v: bits(64)) -> bits(64) {
+  return concat(concat(cmeq0_16(extract(v, 48, 16)), cmeq0_16(extract(v, 32, 16))),
+                concat(cmeq0_16(extract(v, 16, 16)), cmeq0_16(extract(v, 0, 16))));
+}
+
+fn cmeq0_2s(v: bits(64)) -> bits(64) {
+  return concat(cmeq0_32(extract(v, 32, 32)), cmeq0_32(extract(v, 0, 32)));
+}
+
+fn cmeq0_half(lane_bits: int, v: bits(64)) -> bits(64) {
+  if lane_bits == 8 {
+    return cmeq0_8b(v);
+  } else if lane_bits == 16 {
+    return cmeq0_4h(v);
+  } else if lane_bits == 32 {
+    return cmeq0_2s(v);
+  } else {
+    return cmeq0_64(v);
+  }
 }
 
 /// USHL takes its shift amount from the low signed byte of the control lane:
@@ -482,6 +660,24 @@ fn cmeq0_4s(v: bits(128)) -> bits(128) {
 /// the lane once the magnitude reaches the lane width. The magnitude is
 /// clamped before it reaches a shift operator so that an out-of-range amount
 /// never has to be well defined there.
+fn ushl8(v: bits(8), control: bits(8)) -> bits(8) {
+  let amount = sext(control, 16);
+  let negative = amount < imm(0, 16);
+  let magnitude = select(negative, imm(0, 16) - amount, amount);
+  let inrange = magnitude <u imm(8, 16);
+  let safe = trunc(select(inrange, magnitude, imm(0, 16)), 8);
+  return select(inrange, select(negative, v >> safe, v << safe), imm(0, 8));
+}
+
+fn ushl16(v: bits(16), control: bits(16)) -> bits(16) {
+  let amount = sext(extract(control, 0, 8), 16);
+  let negative = amount < imm(0, 16);
+  let magnitude = select(negative, imm(0, 16) - amount, amount);
+  let inrange = magnitude <u imm(16, 16);
+  let safe = select(inrange, magnitude, imm(0, 16));
+  return select(inrange, select(negative, v >> safe, v << safe), imm(0, 16));
+}
+
 fn ushl32(v: bits(32), control: bits(32)) -> bits(32) {
   let amount = sext(extract(control, 0, 8), 32);
   let negative = amount < imm(0, 32);
@@ -491,12 +687,56 @@ fn ushl32(v: bits(32), control: bits(32)) -> bits(32) {
   return select(inrange, select(negative, v >> safe, v << safe), imm(0, 32));
 }
 
-fn ushl_4s(a: bits(128), b: bits(128)) -> bits(128) {
+fn ushl64(v: bits(64), control: bits(64)) -> bits(64) {
+  let amount = sext(extract(control, 0, 8), 64);
+  let negative = amount < imm(0, 64);
+  let magnitude = select(negative, imm(0, 64) - amount, amount);
+  let inrange = magnitude <u imm(64, 64);
+  let safe = select(inrange, magnitude, imm(0, 64));
+  return select(inrange, select(negative, v >> safe, v << safe), imm(0, 64));
+}
+
+fn ushl_8b(a: bits(64), b: bits(64)) -> bits(64) {
   return concat(
-      concat(ushl32(extract(a, 96, 32), extract(b, 96, 32)),
-             ushl32(extract(a, 64, 32), extract(b, 64, 32))),
-      concat(ushl32(extract(a, 32, 32), extract(b, 32, 32)),
-             ushl32(extract(a, 0, 32), extract(b, 0, 32))));
+      concat(concat(ushl8(extract(a, 56, 8), extract(b, 56, 8)),
+                    ushl8(extract(a, 48, 8), extract(b, 48, 8))),
+             concat(ushl8(extract(a, 40, 8), extract(b, 40, 8)),
+                    ushl8(extract(a, 32, 8), extract(b, 32, 8)))),
+      concat(concat(ushl8(extract(a, 24, 8), extract(b, 24, 8)),
+                    ushl8(extract(a, 16, 8), extract(b, 16, 8))),
+             concat(ushl8(extract(a, 8, 8), extract(b, 8, 8)),
+                    ushl8(extract(a, 0, 8), extract(b, 0, 8)))));
+}
+
+fn ushl_4h(a: bits(64), b: bits(64)) -> bits(64) {
+  return concat(
+      concat(ushl16(extract(a, 48, 16), extract(b, 48, 16)),
+             ushl16(extract(a, 32, 16), extract(b, 32, 16))),
+      concat(ushl16(extract(a, 16, 16), extract(b, 16, 16)),
+             ushl16(extract(a, 0, 16), extract(b, 0, 16))));
+}
+
+fn ushl_2s(a: bits(64), b: bits(64)) -> bits(64) {
+  return concat(ushl32(extract(a, 32, 32), extract(b, 32, 32)),
+                ushl32(extract(a, 0, 32), extract(b, 0, 32)));
+}
+
+fn ushl_half(lane_bits: int, a: bits(64), b: bits(64)) -> bits(64) {
+  if lane_bits == 8 {
+    return ushl_8b(a, b);
+  } else if lane_bits == 16 {
+    return ushl_4h(a, b);
+  } else if lane_bits == 32 {
+    return ushl_2s(a, b);
+  } else {
+    return ushl64(a, b);
+  }
+}
+
+fn fcvtl_2d(v: bits(64)) -> bits(128) {
+  return concat(
+      bitcast_int(fpconvert(bitcast_float(extract(v, 32, 32), 32), 64), 64),
+      bitcast_int(fpconvert(bitcast_float(extract(v, 0, 32), 32), 64), 64));
 }
 
 fn dup8_64(v: bits(8)) -> bits(64) {
@@ -1042,6 +1282,46 @@ insn neon_umull2_lanes {
   }
 }
 
+insn neon_umlal_lanes {
+  encoding "00" "101110" size:2 "1" Rm:5 "100000" Rn:5 Rd:5
+  require size != 3;
+  asm "umlal {Rd:vreg(128)}, {Rn:vreg(64)}, {Rm:vreg(64)}"
+  semantics {
+    let product = umull_lanes(8 << size, vec[Rn].d, vec[Rm].d);
+    vec[Rd] = add_lanes(1, 16 << size, vec[Rd], product);
+  }
+}
+
+insn neon_umlal2_lanes {
+  encoding "01" "101110" size:2 "1" Rm:5 "100000" Rn:5 Rd:5
+  require size != 3;
+  asm "umlal2 {Rd:vreg(128)}, {Rn:vreg(128)}, {Rm:vreg(128)}"
+  semantics {
+    let product = umull_lanes(8 << size, extract(vec[Rn], 64, 64),
+                              extract(vec[Rm], 64, 64));
+    vec[Rd] = add_lanes(1, 16 << size, vec[Rd], product);
+  }
+}
+
+insn neon_addhn_lanes {
+  encoding "00" "001110" size:2 "1" Rm:5 "010000" Rn:5 Rd:5
+  require size != 3;
+  asm "addhn {Rd:vreg(64)}, {Rn:vreg(128)}, {Rm:vreg(128)}"
+  semantics {
+    write_vec(Rd, 0, addhn_lanes(8 << size, vec[Rn], vec[Rm]));
+  }
+}
+
+insn neon_addhn2_lanes {
+  encoding "01" "001110" size:2 "1" Rm:5 "010000" Rn:5 Rd:5
+  require size != 3;
+  asm "addhn2 {Rd:vreg(128)}, {Rn:vreg(128)}, {Rm:vreg(128)}"
+  semantics {
+    vec[Rd] = concat(addhn_lanes(8 << size, vec[Rn], vec[Rm]),
+                     extract(vec[Rd], 0, 64));
+  }
+}
+
 insn neon_sub_lanes {
   encoding "0" Q:1 "101110" size:2 "1" Rm:5 "100001" Rn:5 Rd:5
   require Q == 1 || size != 3;
@@ -1093,47 +1373,157 @@ insn neon_cmhs_scalar_d {
   }
 }
 
-insn neon_cmlt_b {
-  encoding "0" Q:1 "001110" "00" "100000" "101010" Rn:5 Rd:5
+insn neon_cmlt_zero {
+  encoding "0" Q:1 "001110" size:2 "10000" "01010" "10" Rn:5 Rd:5
+  require Q == 1 || size != 3;
   asm "cmlt {Rd:vreg(64 << Q)}, {Rn:vreg(64 << Q)}, #0"
   semantics {
+    let lane_bits = 8 << size;
+    let low = cmlt0_half(lane_bits, vec[Rn].d);
     if Q == 1 {
-      vec[Rd] = concat(cmlt_8b(extract(vec[Rn], 64, 64)),
-                       cmlt_8b(extract(vec[Rn], 0, 64)));
+      vec[Rd] = concat(cmlt0_half(lane_bits, extract(vec[Rn], 64, 64)), low);
     } else {
-      vec[Rd].d = cmlt_8b(vec[Rn].d);
+      vec[Rd].d = low;
+    }
+  }
+}
+
+insn neon_cmge_zero {
+  encoding "0" Q:1 "101110" size:2 "10000" "01000" "10" Rn:5 Rd:5
+  require Q == 1 || size != 3;
+  asm "cmge {Rd:vreg(64 << Q)}, {Rn:vreg(64 << Q)}, #0"
+  semantics {
+    let lane_bits = 8 << size;
+    let low = ~cmlt0_half(lane_bits, vec[Rn].d);
+    if Q == 1 {
+      vec[Rd] = concat(~cmlt0_half(lane_bits, extract(vec[Rn], 64, 64)), low);
+    } else {
+      vec[Rd].d = low;
+    }
+  }
+}
+
+insn neon_cmeq_zero {
+  encoding "0" Q:1 "001110" size:2 "10000" "01001" "10" Rn:5 Rd:5
+  require Q == 1 || size != 3;
+  asm "cmeq {Rd:vreg(64 << Q)}, {Rn:vreg(64 << Q)}, #0"
+  semantics {
+    let lane_bits = 8 << size;
+    let low = cmeq0_half(lane_bits, vec[Rn].d);
+    if Q == 1 {
+      vec[Rd] = concat(cmeq0_half(lane_bits, extract(vec[Rn], 64, 64)), low);
+    } else {
+      vec[Rd].d = low;
+    }
+  }
+}
+
+insn neon_cmle_zero {
+  encoding "0" Q:1 "101110" size:2 "10000" "01001" "10" Rn:5 Rd:5
+  require Q == 1 || size != 3;
+  asm "cmle {Rd:vreg(64 << Q)}, {Rn:vreg(64 << Q)}, #0"
+  semantics {
+    let lane_bits = 8 << size;
+    let low = cmlt0_half(lane_bits, vec[Rn].d) | cmeq0_half(lane_bits, vec[Rn].d);
+    if Q == 1 {
+      let hi = extract(vec[Rn], 64, 64);
+      vec[Rd] = concat(cmlt0_half(lane_bits, hi) | cmeq0_half(lane_bits, hi), low);
+    } else {
+      vec[Rd].d = low;
+    }
+  }
+}
+
+insn neon_cmgt_zero {
+  encoding "0" Q:1 "001110" size:2 "10000" "01000" "10" Rn:5 Rd:5
+  require Q == 1 || size != 3;
+  asm "cmgt {Rd:vreg(64 << Q)}, {Rn:vreg(64 << Q)}, #0"
+  semantics {
+    let lane_bits = 8 << size;
+    let low = ~(cmlt0_half(lane_bits, vec[Rn].d) | cmeq0_half(lane_bits, vec[Rn].d));
+    if Q == 1 {
+      let hi = extract(vec[Rn], 64, 64);
+      vec[Rd] = concat(~(cmlt0_half(lane_bits, hi) | cmeq0_half(lane_bits, hi)), low);
+    } else {
+      vec[Rd].d = low;
     }
   }
 }
 
 insn neon_uzp1 {
-  encoding "01" "001110" size:2 "0" Rm:5 "000110" Rn:5 Rd:5
-  require size != 3;
-  asm "uzp1 {Rd:vreg(128)}, {Rn:vreg(128)}, {Rm:vreg(128)}"
+  encoding "0" Q:1 "001110" size:2 "0" Rm:5 "000110" Rn:5 Rd:5
+  require Q == 1 || size != 3;
+  asm "uzp1 {Rd:vreg(64 << Q)}, {Rn:vreg(64 << Q)}, {Rm:vreg(64 << Q)}"
   semantics {
-    if size == 0 {
-      vec[Rd] = concat(even_bytes128(vec[Rm]), even_bytes128(vec[Rn]));
-    } else if size == 1 {
-      vec[Rd] = concat(even_halfwords128(vec[Rm]),
-                       even_halfwords128(vec[Rn]));
+    if Q == 1 {
+      if size == 0 {
+        vec[Rd] = concat(even_bytes128(vec[Rm]), even_bytes128(vec[Rn]));
+      } else if size == 1 {
+        vec[Rd] = concat(even_halfwords128(vec[Rm]), even_halfwords128(vec[Rn]));
+      } else if size == 2 {
+        vec[Rd] = concat(even_words128(vec[Rm]), even_words128(vec[Rn]));
+      } else {
+        vec[Rd] = concat(extract(vec[Rm], 0, 64), extract(vec[Rn], 0, 64));
+      }
     } else {
-      vec[Rd] = concat(even_words128(vec[Rm]), even_words128(vec[Rn]));
+      let lane_bits = 8 << size;
+      write_vec(Rd, 0, concat(even_lanes64(lane_bits, vec[Rm].d),
+                              even_lanes64(lane_bits, vec[Rn].d)));
     }
   }
 }
 
 insn neon_uzp2 {
-  encoding "01" "001110" size:2 "0" Rm:5 "010110" Rn:5 Rd:5
-  require size != 3;
-  asm "uzp2 {Rd:vreg(128)}, {Rn:vreg(128)}, {Rm:vreg(128)}"
+  encoding "0" Q:1 "001110" size:2 "0" Rm:5 "010110" Rn:5 Rd:5
+  require Q == 1 || size != 3;
+  asm "uzp2 {Rd:vreg(64 << Q)}, {Rn:vreg(64 << Q)}, {Rm:vreg(64 << Q)}"
   semantics {
-    if size == 0 {
-      vec[Rd] = concat(odd_bytes128(vec[Rm]), odd_bytes128(vec[Rn]));
-    } else if size == 1 {
-      vec[Rd] = concat(odd_halfwords128(vec[Rm]),
-                       odd_halfwords128(vec[Rn]));
+    if Q == 1 {
+      if size == 0 {
+        vec[Rd] = concat(odd_bytes128(vec[Rm]), odd_bytes128(vec[Rn]));
+      } else if size == 1 {
+        vec[Rd] = concat(odd_halfwords128(vec[Rm]), odd_halfwords128(vec[Rn]));
+      } else if size == 2 {
+        vec[Rd] = concat(odd_words128(vec[Rm]), odd_words128(vec[Rn]));
+      } else {
+        vec[Rd] = concat(extract(vec[Rm], 64, 64), extract(vec[Rn], 64, 64));
+      }
     } else {
-      vec[Rd] = concat(odd_words128(vec[Rm]), odd_words128(vec[Rn]));
+      let lane_bits = 8 << size;
+      write_vec(Rd, 0, concat(odd_lanes64(lane_bits, vec[Rm].d),
+                              odd_lanes64(lane_bits, vec[Rn].d)));
+    }
+  }
+}
+
+insn neon_zip1 {
+  encoding "0" Q:1 "001110" size:2 "0" Rm:5 "001110" Rn:5 Rd:5
+  require Q == 1 || size != 3;
+  asm "zip1 {Rd:vreg(64 << Q)}, {Rn:vreg(64 << Q)}, {Rm:vreg(64 << Q)}"
+  semantics {
+    let lane_bits = 8 << size;
+    if Q == 1 {
+      vec[Rd] = zip128(lane_bits, extract(vec[Rn], 0, 64),
+                       extract(vec[Rm], 0, 64));
+    } else {
+      write_vec(Rd, 0, zip64(lane_bits, extract(vec[Rn].d, 0, 32),
+                             extract(vec[Rm].d, 0, 32)));
+    }
+  }
+}
+
+insn neon_zip2 {
+  encoding "0" Q:1 "001110" size:2 "0" Rm:5 "011110" Rn:5 Rd:5
+  require Q == 1 || size != 3;
+  asm "zip2 {Rd:vreg(64 << Q)}, {Rn:vreg(64 << Q)}, {Rm:vreg(64 << Q)}"
+  semantics {
+    let lane_bits = 8 << size;
+    if Q == 1 {
+      vec[Rd] = zip128(lane_bits, extract(vec[Rn], 64, 64),
+                       extract(vec[Rm], 64, 64));
+    } else {
+      write_vec(Rd, 0, zip64(lane_bits, extract(vec[Rn].d, 32, 32),
+                             extract(vec[Rm].d, 32, 32)));
     }
   }
 }
@@ -1219,6 +1609,42 @@ insn neon_usra_lanes {
     let amount = (lane_bits << 1) - ((immh << 3) | immb);
     let shifted = ushr_lanes(Q, lane_bits, read_vec(Rn, Q), amount);
     write_vec(Rd, Q, add_lanes(Q, lane_bits, read_vec(Rd, Q), shifted));
+  }
+}
+
+insn neon_sli_lanes {
+  encoding "0" Q:1 "101111" "0" immh:4 immb:3 "010101" Rn:5 Rd:5
+  require immh != 0 && (Q == 1 || immh != 8);
+  asm "sli {Rd:vreg(64 << Q)}, {Rn:vreg(64 << Q)}, #{((immh << 3) | immb) - (8 << highestbit_int(immh)):dec}"
+  semantics {
+    let lane_bits = 8 << highestbit_int(immh);
+    let amount = ((immh << 3) | immb) - lane_bits;
+    let low = sli_lanes64(lane_bits, vec[Rd].d, vec[Rn].d, amount);
+    if Q == 1 {
+      vec[Rd] = concat(sli_lanes64(lane_bits, extract(vec[Rd], 64, 64),
+                                   extract(vec[Rn], 64, 64), amount),
+                       low);
+    } else {
+      vec[Rd].d = low;
+    }
+  }
+}
+
+insn neon_sri_lanes {
+  encoding "0" Q:1 "101111" "0" immh:4 immb:3 "010001" Rn:5 Rd:5
+  require immh != 0 && (Q == 1 || immh != 8);
+  asm "sri {Rd:vreg(64 << Q)}, {Rn:vreg(64 << Q)}, #{(16 << highestbit_int(immh)) - ((immh << 3) | immb):dec}"
+  semantics {
+    let lane_bits = 8 << highestbit_int(immh);
+    let amount = (lane_bits << 1) - ((immh << 3) | immb);
+    let low = sri_lanes64(lane_bits, vec[Rd].d, vec[Rn].d, amount);
+    if Q == 1 {
+      vec[Rd] = concat(sri_lanes64(lane_bits, extract(vec[Rd], 64, 64),
+                                   extract(vec[Rn], 64, 64), amount),
+                       low);
+    } else {
+      vec[Rd].d = low;
+    }
   }
 }
 
@@ -1485,6 +1911,62 @@ insn neon_umov_d {
   }
 }
 
+insn neon_smov_b {
+  encoding "0" Q:1 "0" "01110000" idx:4 "1" "0" "0101" "1" Rn:5 Rd:5
+  asm "smov {Rd:reg(Q)}, {Rn:vreg(128)}.b[{idx:dec}]"
+  semantics {
+    write_gpr(Rd, Q, sext(extract(vec[Rn], idx * 8, 8), 32 << Q));
+  }
+}
+
+insn neon_smov_h {
+  encoding "0" Q:1 "0" "01110000" idx:3 "10" "0" "0101" "1" Rn:5 Rd:5
+  asm "smov {Rd:reg(Q)}, {Rn:vreg(128)}.h[{idx:dec}]"
+  semantics {
+    write_gpr(Rd, Q, sext(extract(vec[Rn], idx * 16, 16), 32 << Q));
+  }
+}
+
+insn neon_smov_s {
+  encoding "01" "0" "01110000" idx:2 "100" "0" "0101" "1" Rn:5 Rd:5
+  asm "smov {Rd:reg(1)}, {Rn:vreg(128)}.s[{idx:dec}]"
+  semantics {
+    write_gpr(Rd, 1, sext(extract(vec[Rn], idx * 32, 32), 64));
+  }
+}
+
+insn neon_dup_scalar_b {
+  encoding "010" "11110000" idx:4 "1" "000001" Rn:5 Rd:5
+  asm "mov {Rd:vreg(8)}, {Rn:vreg(128)}.b[{idx:dec}]"
+  semantics {
+    vec[Rd].b = extract(vec[Rn], idx * 8, 8);
+  }
+}
+
+insn neon_dup_scalar_h {
+  encoding "010" "11110000" idx:3 "10" "000001" Rn:5 Rd:5
+  asm "mov {Rd:vreg(16)}, {Rn:vreg(128)}.h[{idx:dec}]"
+  semantics {
+    vec[Rd].h = extract(vec[Rn], idx * 16, 16);
+  }
+}
+
+insn neon_dup_scalar_s {
+  encoding "010" "11110000" idx:2 "100" "000001" Rn:5 Rd:5
+  asm "mov {Rd:vreg(32)}, {Rn:vreg(128)}.s[{idx:dec}]"
+  semantics {
+    vec[Rd].s = extract(vec[Rn], idx * 32, 32);
+  }
+}
+
+insn neon_dup_scalar_d {
+  encoding "010" "11110000" idx:1 "1000" "000001" Rn:5 Rd:5
+  asm "mov {Rd:vreg(64)}, {Rn:vreg(128)}.d[{idx:dec}]"
+  semantics {
+    vec[Rd].d = extract(vec[Rn], idx * 64, 64);
+  }
+}
+
 insn neon_dup_gpr_b {
   encoding "0" Q:1 "001110" "000" "00001" "000011" Rn:5 Rd:5
   asm "dup {Rd:vreg(64 << Q)}, {Rn:reg(0)}"
@@ -1730,14 +2212,6 @@ insn neon_ins_gpr_d {
   }
 }
 
-insn neon_cmeq_zero_4s {
-  encoding "01" "001110" "10" "10000" "01001" "10" Rn:5 Rd:5
-  asm "cmeq {Rd:vreg(128)}, {Rn:vreg(128)}, #0"
-  semantics {
-    vec[Rd] = cmeq0_4s(vec[Rn]);
-  }
-}
-
 fn rev64_bytes(v: bits(64)) -> bits(64) {
   return concat(
       concat(concat(extract(v, 0, 8), extract(v, 8, 8)),
@@ -1836,11 +2310,20 @@ insn neon_rev16 {
   }
 }
 
-insn neon_ushl_4s {
-  encoding "01" "101110" "10" "1" Rm:5 "010001" Rn:5 Rd:5
-  asm "ushl {Rd:vreg(128)}, {Rn:vreg(128)}, {Rm:vreg(128)}"
+insn neon_ushl_lanes {
+  encoding "0" Q:1 "101110" size:2 "1" Rm:5 "010001" Rn:5 Rd:5
+  require Q == 1 || size != 3;
+  asm "ushl {Rd:vreg(64 << Q)}, {Rn:vreg(64 << Q)}, {Rm:vreg(64 << Q)}"
   semantics {
-    vec[Rd] = ushl_4s(vec[Rn], vec[Rm]);
+    let lane_bits = 8 << size;
+    let low = ushl_half(lane_bits, vec[Rn].d, vec[Rm].d);
+    if Q == 1 {
+      vec[Rd] = concat(ushl_half(lane_bits, extract(vec[Rn], 64, 64),
+                                 extract(vec[Rm], 64, 64)),
+                       low);
+    } else {
+      vec[Rd].d = low;
+    }
   }
 }
 
@@ -1854,6 +2337,22 @@ insn neon_neg_lanes {
   }
 }
 
+insn neon_fcvtl_2d {
+  encoding "00" "001110" "01" "10000" "10111" "10" Rn:5 Rd:5
+  asm "fcvtl {Rd:vreg(128)}.2d, {Rn:vreg(64)}.2s"
+  semantics {
+    vec[Rd] = fcvtl_2d(vec[Rn].d);
+  }
+}
+
+insn neon_fcvtl2_2d {
+  encoding "01" "001110" "01" "10000" "10111" "10" Rn:5 Rd:5
+  asm "fcvtl2 {Rd:vreg(128)}.2d, {Rn:vreg(128)}.4s"
+  semantics {
+    vec[Rd] = fcvtl_2d(extract(vec[Rn], 64, 64));
+  }
+}
+
 // ORR and BIC by immediate share the MOVI encoding space; `op` picks between
 // them and the immediate is splatted across lanes the same way. Unlike MOVI
 // they read the destination, so they cannot go through write_splat*.
@@ -1862,6 +2361,32 @@ insn neon_orr_imm_16 {
   asm "orr {Rd:vreg(64 << Q)}.8h, #{(abc << 5) | defgh:hex}[, lsl #{c * 8:dec}]"
   semantics {
     let half = dup16_64(imm((((abc << 5) | defgh) << (c * 8)) & 0xffff, 16));
+    if Q == 1 {
+      vec[Rd] = vec[Rd] | concat(half, half);
+    } else {
+      write_vec(Rd, 0, vec[Rd].d | half);
+    }
+  }
+}
+
+insn neon_bic_imm_16 {
+  encoding "0" Q:1 "1" "0111100000" abc:3 "10" c:1 "1" "0" "1" defgh:5 Rd:5
+  asm "bic {Rd:vreg(64 << Q)}.8h, #{(abc << 5) | defgh:hex}[, lsl #{c * 8:dec}]"
+  semantics {
+    let half = dup16_64(~imm((((abc << 5) | defgh) << (c * 8)) & 0xffff, 16));
+    if Q == 1 {
+      vec[Rd] = vec[Rd] & concat(half, half);
+    } else {
+      write_vec(Rd, 0, vec[Rd].d & half);
+    }
+  }
+}
+
+insn neon_orr_imm_32 {
+  encoding "0" Q:1 "0" "0111100000" abc:3 "0" cc:2 "1" "0" "1" defgh:5 Rd:5
+  asm "orr {Rd:vreg(64 << Q)}.4s, #{(abc << 5) | defgh:hex}[, lsl #{cc * 8:dec}]"
+  semantics {
+    let half = dup32_64(imm(((abc << 5) | defgh) << (cc * 8), 32));
     if Q == 1 {
       vec[Rd] = vec[Rd] | concat(half, half);
     } else {
@@ -2094,24 +2619,6 @@ insn neon_umaxv {
     } else {
       vec[Rd].s = intrinsic_value("aarch64.umaxv", 32, read_vec(Rn, Q));
     }
-  }
-}
-
-fn ushl64(v: bits(64), control: bits(64)) -> bits(64) {
-  let amount = sext(extract(control, 0, 8), 64);
-  let negative = amount < imm(0, 64);
-  let magnitude = select(negative, imm(0, 64) - amount, amount);
-  let inrange = magnitude <u imm(64, 64);
-  let safe = select(inrange, magnitude, imm(0, 64));
-  return select(inrange, select(negative, v >> safe, v << safe), imm(0, 64));
-}
-
-insn neon_ushl_2d {
-  encoding "01" "101110" "11" "1" Rm:5 "010001" Rn:5 Rd:5
-  asm "ushl {Rd:vreg(128)}.2d, {Rn:vreg(128)}.2d, {Rm:vreg(128)}.2d"
-  semantics {
-    vec[Rd] = concat(ushl64(extract(vec[Rn], 64, 64), extract(vec[Rm], 64, 64)),
-                     ushl64(extract(vec[Rn], 0, 64), extract(vec[Rm], 0, 64)));
   }
 }
 

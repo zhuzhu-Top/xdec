@@ -166,9 +166,9 @@ TEST_CASE("encodings reached by a shipping binary leave the catch-alls",
   CHECK(ruleOf(0x4e080eda) == "neon_dup_gpr_d");    // dup v26.2d, x22
   CHECK(ruleOf(0x6e180528) == "neon_ins_elem_d");   // mov v8.d[1], v9.d[0]
   CHECK(ruleOf(0x4e0c1d31) == "neon_ins_gpr_s");    // mov v17.s[1], w9
-  CHECK(ruleOf(0x4ea09800) == "neon_cmeq_zero_4s"); // cmeq v0.4s, v0.4s, #0
+  CHECK(ruleOf(0x4ea09800) == "neon_cmeq_zero");    // cmeq v0.4s, v0.4s, #0
   CHECK(ruleOf(0x0ea008a5) == "neon_rev64");        // rev64 v5.2s, v5.2s
-  CHECK(ruleOf(0x6eae45ee) == "neon_ushl_4s");      // ushl v14.4s, v15.4s, v14.4s
+  CHECK(ruleOf(0x6eae45ee) == "neon_ushl_lanes");   // ushl v14.4s, v15.4s, v14.4s
   CHECK(ruleOf(0x6ea0ba12) == "neon_neg_lanes");    // neg v18.4s, v16.4s
   CHECK(ruleOf(0x4ea09611) == "neon_mla_lanes");    // mla v17.4s, v16.4s, v0.4s
   CHECK(ruleOf(0x0f0795f1) == "neon_orr_imm_16");   // orr v17.4h, #0xef
