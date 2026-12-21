@@ -9,6 +9,7 @@
 [![Latest Release](https://img.shields.io/github/v/release/zhuzhu-Top/xdec)](https://github.com/zhuzhu-Top/xdec/releases/latest)
 [![Platform](https://img.shields.io/badge/platform-Windows%20%7C%20macOS%20%7C%20Linux-blue)](https://github.com/zhuzhu-Top/xdec/releases)
 [![C++20](https://img.shields.io/badge/C%2B%2B-20-00599C?logo=cplusplus)](CMakeLists.txt)
+[![License: MITNC-1.0](https://img.shields.io/badge/License-MITNC--1.0-red.svg)](LICENSE)
 
 [English](README.md) | **简体中文** | [日本語](README.ja.md) | [한국어](README.ko.md) | [Русский](README.ru.md)
 
@@ -298,4 +299,4 @@ PYTHONPATH=build/bin python3 samples/rqt/devirt_rqt.py
 
 ## 许可证
 
-仓库尚未包含 License 文件。使用条款请联系仓库维护者。
+本项目采用 **MIT + NO CLAUDE License（`MITNC-1.0` / `LicenseRef-MITNC-1.0`）** 许可协议 —— 除 Anthropic, PBC 及其关联方外，向所有人提供类 MIT 的宽松授权。完整条款请参见 [LICENSE](LICENSE)（协议来源：[the-shop/mitnc](https://github.com/the-shop/mitnc)）。

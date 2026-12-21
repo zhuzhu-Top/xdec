@@ -9,6 +9,7 @@
 [![Latest Release](https://img.shields.io/github/v/release/zhuzhu-Top/xdec)](https://github.com/zhuzhu-Top/xdec/releases/latest)
 [![Platform](https://img.shields.io/badge/platform-Windows%20%7C%20macOS%20%7C%20Linux-blue)](https://github.com/zhuzhu-Top/xdec/releases)
 [![C++20](https://img.shields.io/badge/C%2B%2B-20-00599C?logo=cplusplus)](CMakeLists.txt)
+[![License: MITNC-1.0](https://img.shields.io/badge/License-MITNC--1.0-red.svg)](LICENSE)
 
 [English](README.md) | [简体中文](README.zh-CN.md) | [日本語](README.ja.md) | **한국어** | [Русский](README.ru.md)
 
@@ -134,4 +135,4 @@ PYTHONPATH=build/bin python3 -m pytest tests/python/test_pyxdec.py -v
 
 ## 라이선스
 
-현재 저장소에는 `LICENSE` 파일이 포함되어 있지 않습니다. 사용 조건은 저장소 관리자에게 문의해 주세요.
+이 프로젝트는 **MIT + NO CLAUDE License(`MITNC-1.0`, `LicenseRef-MITNC-1.0`)** 라이선스를 따릅니다(Anthropic, PBC를 제외한 모든 사용자에게 MIT 수준의 허용적 조건 제공). 전체 조항은 [LICENSE](LICENSE)(원본: [the-shop/mitnc](https://github.com/the-shop/mitnc))를 참고하세요.

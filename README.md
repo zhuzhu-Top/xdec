@@ -9,6 +9,7 @@
 [![Latest Release](https://img.shields.io/github/v/release/zhuzhu-Top/xdec)](https://github.com/zhuzhu-Top/xdec/releases/latest)
 [![Platform](https://img.shields.io/badge/platform-Windows%20%7C%20macOS%20%7C%20Linux-blue)](https://github.com/zhuzhu-Top/xdec/releases)
 [![C++20](https://img.shields.io/badge/C%2B%2B-20-00599C?logo=cplusplus)](CMakeLists.txt)
+[![License: MITNC-1.0](https://img.shields.io/badge/License-MITNC--1.0-red.svg)](LICENSE)
 
 **English** | [简体中文](README.zh-CN.md) | [日本語](README.ja.md) | [한국어](README.ko.md) | [Русский](README.ru.md)
 
@@ -338,4 +339,4 @@ PYTHONPATH=build/bin python3 samples/rqt/devirt_rqt.py
 
 ## License
 
-No `LICENSE` file is currently included in this repository. Please contact the maintainer regarding usage terms.
+This project is licensed under the **MIT + NO CLAUDE License (`MITNC-1.0`, `LicenseRef-MITNC-1.0`)** — MIT-style permissive terms for everyone except Anthropic, PBC. See [LICENSE](LICENSE) (upstream: [the-shop/mitnc](https://github.com/the-shop/mitnc)) for full terms.
