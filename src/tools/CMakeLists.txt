@@ -1,36 +1,65 @@
+include(FetchContent)
+
+# Fetch quickjs-ng from source and compile it statically into `xdec` for a true
+# zero-dependency, single-binary embedded ES2023 scripting engine (~800 KB).
+set(QJS_BUILD_EXAMPLES OFF CACHE BOOL "" FORCE)
+set(QJS_BUILD_CLI_STATIC OFF CACHE BOOL "" FORCE)
+set(QJS_ENABLE_INSTALL OFF CACHE BOOL "" FORCE)
+set(QJS_BUILD_WERROR OFF CACHE BOOL "" FORCE)
+set(QJS_BUILD_LIBC OFF CACHE BOOL "" FORCE)
+if(CMAKE_VERSION VERSION_GREATER_EQUAL "3.28")
+  FetchContent_Declare(quickjs
+    GIT_REPOSITORY https://github.com/quickjs-ng/quickjs.git
+    GIT_TAG v0.18.0
+    GIT_SHALLOW TRUE
+    EXCLUDE_FROM_ALL)
+  FetchContent_MakeAvailable(quickjs)
+else()
+  FetchContent_Declare(quickjs
+    GIT_REPOSITORY https://github.com/quickjs-ng/quickjs.git
+    GIT_TAG v0.18.0
+    GIT_SHALLOW TRUE)
+  FetchContent_GetProperties(quickjs)
+  if(NOT quickjs_POPULATED)
+    FetchContent_Populate(quickjs)
+    add_subdirectory("${quickjs_SOURCE_DIR}" "${quickjs_BINARY_DIR}" EXCLUDE_FROM_ALL)
+  endif()
+endif()
+
 xdec_add_executable(xdec
   SOURCES
     main.cpp
-    cli/cmd_dex.cpp
-    cli/cmd_exec.cpp
-    cli/cmd_explore.cpp
     cli/cmd_image.cpp
-    cli/cmd_lift.cpp
-    cli/cmd_misc.cpp
+    cli/cmd_js.cpp
     cli/cmd_pipeline.cpp
     cli/cmd_serve.cpp
-    cli/cmd_serve_apk.cpp
-    cli/cmd_spec.cpp
-    cli/cmd_types.cpp
     cli/common.cpp
     cli/dispatch.cpp
     cli/help.cpp
+    cli/js_bind_dex.cpp
+    cli/js_bind_image.cpp
+    cli/js_engine.cpp
     cli/options.cpp
     cli/run_context.cpp
     cli/session.cpp
   DEPS
+    qjs
     xdec_spec
     xdec_il
     xdec_binary
     xdec_dex
+    xdec_devirt
+    xdec_exec
     xdec_pass
     xdec_passes
-      xdec_decompile
-      xdec_analysis
-      xdec_emit
-      xdec_plugin
-      xdec_types
+    xdec_decompile
+    xdec_analysis
+    xdec_emit
+    xdec_plugin
+    xdec_types
     xdec_support)
+
+target_include_directories(xdec SYSTEM PRIVATE "${quickjs_SOURCE_DIR}")
 
 # The CLI loads the architecture spec from source, so it needs to know where the
 # shipped specs live. An installed build would resolve this relative to the

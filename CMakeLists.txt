@@ -3,7 +3,7 @@ cmake_minimum_required(VERSION 3.22)
 project(xdec
   VERSION 0.1.0
   DESCRIPTION "A general-purpose, self-contained, multi-level IL decompiler"
-  LANGUAGES CXX)
+  LANGUAGES C CXX)
 
 list(APPEND CMAKE_MODULE_PATH "${CMAKE_CURRENT_LIST_DIR}/cmake")
 
@@ -36,6 +36,10 @@ if(XDEC_BUILD_PYTHON)
     message(FATAL_ERROR "XDEC_BUILD_PYTHON requires XDEC_BUILD_DECOMPILE")
   endif()
   add_subdirectory(bindings/python)
+endif()
+
+if(XDEC_BUILD_TOOLS)
+  add_subdirectory(src/tools)
 endif()
 
 if(XDEC_BUILD_TESTS)

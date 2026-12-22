@@ -134,10 +134,33 @@ class PyImage {
   ~PyImage();
 
   static std::shared_ptr<PyImage> open(const std::string& path);
+  static std::shared_ptr<PyImage> fromBinaryImage(
+      std::shared_ptr<xdec::binary::BinaryImage> image);
 
   [[nodiscard]] xdec::Arch arch() const noexcept;
   [[nodiscard]] uint64_t entry() const noexcept;
+  [[nodiscard]] py::dict info() const;
+  [[nodiscard]] py::list sections() const;
+  [[nodiscard]] py::list symbols(const std::string& grep = "", const std::string& kind = "",
+                                 std::size_t limit = 200) const;
+  [[nodiscard]] py::list functions(const std::string& grep = "", std::size_t limit = 200) const;
+  [[nodiscard]] py::list strings(const std::string& grep = "", std::size_t minLen = 4,
+                                 std::size_t limit = 200) const;
+  [[nodiscard]] py::list objc(const std::string& cls = "", const std::string& sel = "",
+                              std::size_t limit = 200) const;
+  [[nodiscard]] py::list xrefs(uint64_t targetVa, std::size_t limit = 200) const;
+  [[nodiscard]] py::list callers(uint64_t targetVa, unsigned depth = 1,
+                                 std::size_t limit = 100) const;
+  [[nodiscard]] py::list callees(uint64_t funcVa) const;
+  [[nodiscard]] py::list disasm(uint64_t va, std::size_t count = 20) const;
+  [[nodiscard]] py::list data(uint64_t va, std::size_t count = 16) const;
+  [[nodiscard]] py::dict coverage(std::size_t limit = 20) const;
   [[nodiscard]] py::bytes readBytes(uint64_t va, std::size_t size) const;
+  [[nodiscard]] uint8_t readU8(uint64_t va) const;
+  [[nodiscard]] uint16_t readU16(uint64_t va) const;
+  [[nodiscard]] uint32_t readU32(uint64_t va) const;
+  [[nodiscard]] uint64_t readU64(uint64_t va) const;
+  [[nodiscard]] std::string readCString(uint64_t va, std::size_t maxLen = 512) const;
   [[nodiscard]] std::optional<std::string> symbolAt(uint64_t va) const;
   [[nodiscard]] std::optional<uint64_t> findSymbol(const std::string& name) const;
   [[nodiscard]] std::shared_ptr<PyLayeredMemory> makeLayeredMemory(
@@ -147,17 +170,19 @@ class PyImage {
   [[nodiscard]] std::shared_ptr<PyFunctionBox> lift(
       uint64_t entryVa, const std::vector<uint64_t>& extraEntries = {});
   [[nodiscard]] PyDecompileResult decompile(
-      uint64_t entryVa, bool structuredExprs = true, bool allowUnresolved = true,
+      const py::object& entryOrName, bool structuredExprs = true, bool allowUnresolved = true,
       unsigned maxRounds = 8, uint64_t maxSpan = 0, bool captureAst = true,
       const std::shared_ptr<xdec::analysis::CallSiteFacts>& callsiteFacts = nullptr,
       const std::shared_ptr<PyLayeredMemory>& memory = nullptr,
-      bool foldWriteFreeData = true);
+      bool foldWriteFreeData = true, const std::string& lang = "c");
   [[nodiscard]] std::shared_ptr<xdec::decompile::ProgramAnalysisResult> analyzeProgram(
       const std::vector<uint64_t>& roots, std::size_t maxFunctions = 128, unsigned maxDepth = 6,
       unsigned perFunctionRounds = 4);
   [[nodiscard]] std::vector<uint64_t> discoverRoots() const;
 
  private:
+  [[nodiscard]] uint64_t resolveEntryVa(const py::object& entryOrName) const;
+  [[nodiscard]] const xdec::spec::SpecEngine& ensureEngine() const;
   [[nodiscard]] std::shared_ptr<const xdec::analysis::WriteFreeDataIndex>
   ensureWriteFreeData() const;
   [[nodiscard]] std::shared_ptr<const xdec::analysis::LazyTableIndex>
@@ -177,5 +202,8 @@ void bindDevirt(py::module_& m);
 void bindImage(py::module_& m);
 void bindDex(py::module_& m);
 void bindExec(py::module_& m);
+void bindHelp(py::module_& m);
+[[nodiscard]] std::string helpTextForTopic(std::string_view topic);
+void registerXdecModule(py::module_& m);
 
 }  // namespace xdec::pybind

@@ -87,7 +87,8 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y ninja-build ccache
           if [ "${{ matrix.python_test }}" = "true" ]; then
-            python3 -m pip install --break-system-packages pybind11 pytest
+            sudo apt-get install -y python3-dev pybind11-dev
+            python3 -m pip install --break-system-packages pytest
           fi
 
       - name: Install macOS dependencies
@@ -164,13 +165,13 @@ jobs:
           cp README.md "${STAGE}/"
           [ -f LICENSE ] && cp LICENSE "${STAGE}/" || true
 
-          # Verify the bundle runs completely outside the source/build tree
+          # Verify the single-binary bundle runs completely outside the source/build tree
           TMP_RUN="$(mktemp -d)"
           cp -r "${STAGE}" "${TMP_RUN}/xdec-pkg"
           (
             cd "${TMP_RUN}"
-            echo "0xd65f03c0" | ./xdec-pkg/xdec decode
-            ./xdec-pkg/xdec types parse ios-sdk
+            ./xdec-pkg/xdec js -c "if (!xdec.help().includes('image')) throw new Error('help failed'); console.log('qjs-ok')"
+            ./xdec-pkg/xdec info ./xdec-pkg/xdec
           )
           rm -rf "${TMP_RUN}"
 
@@ -217,8 +218,8 @@ jobs:
           cp -r "${STAGE}" "${TMP_RUN}/xdec-pkg"
           (
             cd "${TMP_RUN}"
-            /usr/bin/printf "0xd65f03c0\n" | /usr/bin/env PATH="/c/Windows/System32:/c/Windows" ./xdec-pkg/xdec.exe decode
-            /usr/bin/env PATH="/c/Windows/System32:/c/Windows" ./xdec-pkg/xdec.exe types parse ios-sdk
+            /usr/bin/env PATH="/c/Windows/System32:/c/Windows" ./xdec-pkg/xdec.exe js -c "if (!xdec.help().includes('image')) throw new Error('help failed'); console.log('qjs-ok')"
+            /usr/bin/env PATH="/c/Windows/System32:/c/Windows" ./xdec-pkg/xdec.exe --help
           )
           rm -rf "${TMP_RUN}"
 
@@ -285,8 +286,8 @@ jobs:
 
           # Regression check for Issue #1: parallel batch decompile of 60 functions
           # from xdec's own ARM64 ELF binary under ThreadSanitizer.
-          ADDRS=$(setarch "$(uname -m)" -R ./build-tsan/bin/xdec functions build-tsan/bin/xdec --limit 80 \
-            | awk '/^  0x/ {print $1}' | sed -n '3,62p')
+          ADDRS=$(setarch "$(uname -m)" -R ./build-tsan/bin/xdec js build-tsan/bin/xdec -c \
+            "console.log(img.functions('', 80).slice(2, 62).map(f => hex(f.va)).join(' '))")
           test -n "${ADDRS}"
           mkdir -p /tmp/xdec-tsan-out
           setarch "$(uname -m)" -R ./build-tsan/bin/xdec decompile build-tsan/bin/xdec ${ADDRS} \

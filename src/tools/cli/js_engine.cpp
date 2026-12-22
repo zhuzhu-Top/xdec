@@ -1,0 +1,841 @@
+#include "js_engine.h"
+
+#include <algorithm>
+#include <atomic>
+#include <cctype>
+#include <chrono>
+#include <condition_variable>
+#include <cstdio>
+#include <cstring>
+#include <filesystem>
+#include <format>
+#include <fstream>
+#include <iostream>
+#include <mutex>
+#include <string>
+#include <thread>
+#include <vector>
+
+#include "js_bind_internal.h"
+#include "xdec/dex/apk_zip.h"
+#include "xdec/obs/job.h"
+
+namespace xdec::cli {
+
+namespace js {
+
+namespace {
+
+[[nodiscard]] bool icontains(std::string_view hay, std::string_view needle) noexcept {
+  if (needle.empty()) return true;
+  auto lower = [](char c) { return static_cast<char>(std::tolower(static_cast<unsigned char>(c))); };
+  const auto it = std::search(hay.begin(), hay.end(), needle.begin(), needle.end(),
+                              [&](char a, char b) { return lower(a) == lower(b); });
+  return it != hay.end();
+}
+
+}  // namespace
+
+bool globMatchCI(std::string_view pattern, std::string_view text) noexcept {
+  if (pattern.empty()) return true;
+  if (pattern.find('*') == std::string_view::npos && pattern.find('?') == std::string_view::npos) {
+    return icontains(text, pattern);
+  }
+  auto lower = [](char c) { return static_cast<char>(std::tolower(static_cast<unsigned char>(c))); };
+  std::size_t p = 0;
+  std::size_t t = 0;
+  std::size_t starP = std::string_view::npos;
+  std::size_t starT = 0;
+  while (t < text.size()) {
+    if (p < pattern.size() && (pattern[p] == '?' || lower(pattern[p]) == lower(text[t]))) {
+      ++p;
+      ++t;
+    } else if (p < pattern.size() && pattern[p] == '*') {
+      starP = p++;
+      starT = t;
+    } else if (starP != std::string_view::npos) {
+      p = starP + 1;
+      t = ++starT;
+    } else {
+      return false;
+    }
+  }
+  while (p < pattern.size() && pattern[p] == '*') ++p;
+  return p == pattern.size();
+}
+
+bool toUint64(JSContext* ctx, JSValueConst val, uint64_t& out) noexcept {
+  if (JS_IsBigInt(val)) {
+    return JS_ToBigUint64(ctx, &out, val) == 0;
+  }
+  if (JS_IsNumber(val)) {
+    double d = 0.0;
+    if (JS_ToFloat64(ctx, &d, val) != 0 || d < 0.0) return false;
+    out = static_cast<uint64_t>(d);
+    return true;
+  }
+  if (JS_IsString(val)) {
+    const char* s = JS_ToCString(ctx, val);
+    if (s == nullptr) return false;
+    bool ok = false;
+    try {
+      std::size_t idx = 0;
+      const std::string str{s};
+      const uint64_t v = std::stoull(str, &idx, 0);
+      if (idx == str.size()) {
+        out = v;
+        ok = true;
+      }
+    } catch (...) {
+      ok = false;
+    }
+    JS_FreeCString(ctx, s);
+    return ok;
+  }
+  return false;
+}
+
+JSValue fromUint64Addr(JSContext* ctx, uint64_t v) noexcept {
+  constexpr uint64_t kMaxSafeInt = (uint64_t{1} << 53) - 1;
+  if (v <= kMaxSafeInt) {
+    return JS_NewInt64(ctx, static_cast<int64_t>(v));
+  }
+  return JS_NewBigUint64(ctx, v);
+}
+
+std::string toStdString(JSContext* ctx, JSValueConst val) {
+  const char* s = JS_ToCString(ctx, val);
+  if (s == nullptr) return {};
+  std::string out{s};
+  JS_FreeCString(ctx, s);
+  return out;
+}
+
+JSValue makeString(JSContext* ctx, std::string_view s) {
+  return JS_NewStringLen(ctx, s.data(), s.size());
+}
+
+JSValue makeUint8Array(JSContext* ctx, const uint8_t* data, std::size_t len) {
+  JSValue ab = JS_NewArrayBufferCopy(ctx, data, len);
+  if (JS_IsException(ab)) return ab;
+  JSValue global = JS_GetGlobalObject(ctx);
+  JSValue ctor = JS_GetPropertyStr(ctx, global, "Uint8Array");
+  JSValue argv[1] = {ab};
+  JSValue u8 = JS_CallConstructor(ctx, ctor, 1, argv);
+  JS_FreeValue(ctx, ab);
+  JS_FreeValue(ctx, ctor);
+  JS_FreeValue(ctx, global);
+  return u8;
+}
+
+std::string formatJsValue(JSContext* ctx, JSValueConst val) {
+  if (JS_IsString(val)) {
+    return toStdString(ctx, val);
+  }
+  if (JS_IsUndefined(val)) return "undefined";
+  if (JS_IsNull(val)) return "null";
+  if (JS_IsBigInt(val)) {
+    return toStdString(ctx, val) + "n";
+  }
+  if (JS_IsObject(val)) {
+    // Pretty-print plain objects/arrays with BigInt-safe JSON replacer.
+    JSValue global = JS_GetGlobalObject(ctx);
+    JSValue fmt = JS_GetPropertyStr(ctx, global, "__xdec_fmt");
+    if (JS_IsFunction(ctx, fmt)) {
+      JSValue argv[1] = {val};
+      JSValue res = JS_Call(ctx, fmt, global, 1, argv);
+      JS_FreeValue(ctx, fmt);
+      JS_FreeValue(ctx, global);
+      if (!JS_IsException(res)) {
+        std::string s = toStdString(ctx, res);
+        JS_FreeValue(ctx, res);
+        return s;
+      }
+      JS_FreeValue(ctx, JS_GetException(ctx));
+    } else {
+      JS_FreeValue(ctx, fmt);
+      JS_FreeValue(ctx, global);
+    }
+  }
+  return toStdString(ctx, val);
+}
+
+std::string helpTextForTopic(std::string_view topic) {
+  std::string key{topic};
+  for (char& ch : key) {
+    ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
+  }
+
+  static constexpr const char* kOverview = R"(# xdec Embedded JavaScript (QuickJS-ng ES2023) API Map
+
+Pre-bound globals in `xdec js` / `xdec serve --mcp`:
+  xdec          Core API namespace (`xdec.open`, `xdec.help`, `xdec.openImage`, `xdec.openApk`)
+  img           Active native BinaryImage (ELF / Mach-O / dyld shared cache), if opened
+  apk           Active Android DexWorkspace (APK / DEX), if opened
+  targets       Map of all opened targets (`targets[alias]`); `open_target(path, alias?)`
+  fs / zlib     Unrestricted local file I/O & RFC-1951 inflate
+  hex / hexdump Formatting helpers (`hex(va)`, `hexdump(u8arr, baseVa?)`)
+  _last_out     Full untruncated stdout from previous `xdec_eval` call
+
+Call `xdec.help("<topic>")` for full signatures & recipes:
+  "image"       BinaryImage: info, sections, symbols, functions, strings, objc, xrefs,
+                callers, callees, disasm, data, coverage, readBytes/U8/U16/U32/U64/Ptr/CString
+  "decompile"   img.decompile(addrOrSym, opts?) -> { c_text, labeled_blocks, ast, exec(...) }
+  "ast"         Structured Dual-View AST (out.ast: name, params, body, switches)
+  "dex"         APK/DEX: info, decodeManifest, nativeLibs, listClasses/Methods/Strings,
+                findXrefs, disasmMethod, decompileClass/Method, openSo, jniBridges
+  "exec"        Bit-exact IL Interpreter: out.exec({ args: [...], regs: {...}, mem: {...} })
+  "fs"          Local I/O: fs.readText, fs.writeText, fs.readBytes, fs.writeBytes, fs.listDir
+
+Quick 1-liners:
+  img.info()
+  img.strings("AES", 4, 20)
+  img.xrefs(0x100004000)
+  let out = img.decompile(0x100001000); console.log(out.c_text)
+  apk.jniBridges("com.example.App")
+)";
+
+  static constexpr const char* kImage = R"(# Topic: image (ELF64, Mach-O, dyld shared cache)
+
+Opening:
+  const img = xdec.openImage(path)          // or xdec.open(path, alias?)
+
+Inspection & Memory:
+  img.info()                                // { path, format, kind, arch, entry, section_count, ... }
+  img.sections()                            // [{ name, va, size, file_offset, readable, writable, executable }]
+  img.symbols(grep="", kind="", limit=200)  // kind: ""|"func"|"data"|"import"|"export"
+  img.functions(grep="", limit=200)         // defined funcs + Mach-O ObjC methods + LC_FUNCTION_STARTS
+  img.strings(grep="", minLen=4, limit=200) // CStrings (__cstring / .rodata)
+  img.objc(cls="", sel="", limit=200)       // Mach-O ObjC classes, super, ivars, methods
+  img.symbolAt(va) / img.findSymbol(name)
+  img.readBytes(va, size) -> Uint8Array     // use DataView(bytes.buffer) for struct unpacking
+  img.readU8(va) / readU16(va) / readU32(va) / readPtr(va) -> Number
+  img.readU64(va) -> BigInt                 // exact 64-bit unsigned integer
+  img.readCString(va, maxLen=512) -> string
+  img.data(va, count=16)                    // pointer slots + resolved symbols/imports
+
+Navigation & Disassembly:
+  img.disasm(va, count=20)                  // [{ va, word, text }]
+  img.xrefs(targetVa, limit=200)            // [{ from_va, target_va, via_stub_va, kind, func_va, func_name }]
+  img.callers(targetVa, depth=1, limit=100) // recursive callers up to depth N
+  img.callees(funcVa)                       // [{ call_va, target_va, name }]
+  img.coverage(limit=20)                    // { covered, total, pct, top_rules }
+  img.isWriteFreeData(va, size=8) -> bool
+)";
+
+  static constexpr const char* kDecompile = R"(# Topic: decompile (Native C / Objective-C & Dual-View AST)
+
+  const out = img.decompile(entry, {
+    lang: "c",                  // "c" or "objc"
+    allow_unresolved: true,     // seal unresolved indirect branches
+    max_rounds: 8,
+    max_span: 0,
+    fold_write_free_data: true,
+    capture_ast: true,
+  });
+  // `entry` accepts a Number VA, BigInt VA, "0x..." string, symbol name, or ObjC "-[Cls sel:]".
+
+  out.c_text                    // string: Hex-Rays-style C or ObjC
+  out.labeled_blocks            // number: remaining goto labels
+  out.ast                       // structured HlFunction AST ({ name, params, body, switches })
+  out.exec(opts?)               // bit-exact il::Interpreter execution on the decompiled IL
+)";
+
+  static constexpr const char* kAst = R"(# Topic: ast (Structured HlFunction AST)
+
+Returned in `out.ast` from `img.decompile(va, { capture_ast: true })`:
+  out.ast.name                  // function name
+  out.ast.params                // parameter list
+  out.ast.body                  // nested statement tree ({ kind, text?, va?, children? })
+  out.ast.switches              // extracted switch dispatchers ([{ va, case_count, cases: [...] }])
+)";
+
+  static constexpr const char* kDex = R"(# Topic: dex (Android APK / DEX / AXML / Dalvik-to-Java / JNI Bridge)
+
+  const apk = xdec.openApk("app.apk")       // works on .apk or standalone .dex
+  apk.info()                                // { is_apk, dex_names, native_libs, has_manifest }
+  apk.decodeManifest()                      // formatted AndroidManifest.xml
+  apk.listClasses(prefix="", grep="", hasNativeOnly=false, limit=200)
+  apk.listMethods(className="", grep="", hasNativeOnly=false, limit=200)
+  apk.listStrings(filter="", limit=200)
+  apk.findXrefs(kind, query, className="", caseInsensitive=false, limit=200)
+      // kind: "string" | "type" | "method" | "field" | "extends" | "impl"
+  apk.disasmMethod(className, methodName)
+  apk.decompileClass(className, deep=false)
+  apk.decompileMethod(className, methodName, deep=false)
+  apk.nativeLibs()                          // list of embedded .so paths
+  apk.jniBridges(classFilter="", libFilter="") // static Java_* + RegisterNatives tables
+  const so = apk.openSo("libfoo.so")        // returns full Image object (in-memory, zero temp files)
+)";
+
+  static constexpr const char* kExec = R"(# Topic: exec (Deterministic Bit-Exact IL Interpreter)
+
+Run directly on any decompile result `out = img.decompile(va)`:
+  const res = out.exec({
+    args: [0x100000, 16],                   // sets x0..x7
+    regs: { x8: 42 },                       // optional extra registers (Number or BigInt)
+    mem:  { 0x100000: new Uint8Array([...]) }, // seed guest memory
+    max_steps: 100000,
+  });
+  res.stop                                  // "return" | "call" | "intrinsic" | "unimplemented" | ...
+  res.ret                                   // return value (BigInt)
+  res.regs                                  // { x0: ..., x1: ... }
+  res.readBytes(addr, len) -> Uint8Array    // inspect mutated output buffers
+)";
+
+  static constexpr const char* kFs = R"(# Topic: fs & helpers (Unrestricted Local I/O + Binary Utils)
+
+  fs.readText(path) -> string
+  fs.writeText(path, text)
+  fs.readBytes(path) -> Uint8Array
+  fs.writeBytes(path, uint8Array)
+  fs.exists(path) -> bool
+  fs.listDir(path) -> string[]
+  zlib.inflate(uint8Array) -> Uint8Array    // raw RFC-1951 inflate
+  hex(n) -> "0x..."
+  hexdump(uint8Array, baseVa=0) -> string
+)";
+
+  if (key.empty() || key == "overview" || key == "all" || key == "index") return kOverview;
+  if (key == "image" || key == "binary" || key == "macho" || key == "elf" || key == "objc" ||
+      key == "xrefs")
+    return kImage;
+  if (key == "decompile" || key == "c") return kDecompile;
+  if (key == "ast" || key == "hl") return kAst;
+  if (key == "dex" || key == "apk" || key == "jni" || key == "java") return kDex;
+  if (key == "exec" || key == "interp" || key == "interpreter") return kExec;
+  if (key == "fs" || key == "io" || key == "zlib") return kFs;
+  return std::string{"Unknown help topic '"} + std::string{topic} +
+         "'. Available topics: overview, image, decompile, ast, dex, exec, fs.\n\n" + kOverview;
+}
+
+}  // namespace js
+
+namespace {
+
+struct EngineState {
+  std::string* activeOut = nullptr;
+  std::atomic<bool> interrupted{false};
+};
+
+int qjsInterruptHandler(JSContext*, void* opaque) {
+  auto* st = static_cast<EngineState*>(opaque);
+  return (st != nullptr && st->interrupted.load(std::memory_order_relaxed)) ? 1 : 0;
+}
+
+JSValue jsPrint(JSContext* ctx, JSValueConst, int argc, JSValueConst* argv) {
+  auto* st = static_cast<EngineState*>(JS_GetContextOpaque(ctx));
+  std::string line;
+  for (int i = 0; i < argc; ++i) {
+    if (i > 0) line.push_back(' ');
+    line += js::formatJsValue(ctx, argv[i]);
+  }
+  line.push_back('\n');
+  if (st != nullptr && st->activeOut != nullptr) {
+    *st->activeOut += line;
+  } else {
+    std::fwrite(line.data(), 1, line.size(), stdout);
+    std::fflush(stdout);
+  }
+  return JS_UNDEFINED;
+}
+
+JSValue jsHelp(JSContext* ctx, JSValueConst, int argc, JSValueConst* argv) {
+  std::string topic;
+  if (argc >= 1 && !JS_IsUndefined(argv[0]) && !JS_IsNull(argv[0])) {
+    topic = js::toStdString(ctx, argv[0]);
+  }
+  return js::makeString(ctx, js::helpTextForTopic(topic));
+}
+
+JSValue jsHex(JSContext* ctx, JSValueConst, int argc, JSValueConst* argv) {
+  if (argc < 1) return js::makeString(ctx, "0x0");
+  uint64_t v = 0;
+  if (!js::toUint64(ctx, argv[0], v)) {
+    return JS_ThrowTypeError(ctx, "hex() expects a non-negative integer or BigInt");
+  }
+  return js::makeString(ctx, std::format("0x{:x}", v));
+}
+
+JSValue jsHexdump(JSContext* ctx, JSValueConst, int argc, JSValueConst* argv) {
+  if (argc < 1) return JS_ThrowTypeError(ctx, "hexdump(bytes, baseVa?) requires a Uint8Array");
+  std::size_t off = 0, len = 0, bpe = 0;
+  JSValue ab = JS_GetTypedArrayBuffer(ctx, argv[0], &off, &len, &bpe);
+  if (JS_IsException(ab)) return ab;
+  std::size_t abLen = 0;
+  const uint8_t* ptr = JS_GetArrayBuffer(ctx, &abLen, ab);
+  uint64_t baseVa = 0;
+  if (argc >= 2 && !JS_IsUndefined(argv[1])) {
+    (void)js::toUint64(ctx, argv[1], baseVa);
+  }
+  std::string out;
+  if (ptr != nullptr && off + len <= abLen) {
+    const uint8_t* p = ptr + off;
+    for (std::size_t row = 0; row < len; row += 16) {
+      out += std::format("0x{:08x}: ", baseVa + row);
+      std::string ascii;
+      for (std::size_t c = 0; c < 16; ++c) {
+        if (row + c < len) {
+          const uint8_t b = p[row + c];
+          out += std::format("{:02x} ", b);
+          ascii.push_back((b >= 0x20 && b <= 0x7e) ? static_cast<char>(b) : '.');
+        } else {
+          out += "   ";
+        }
+      }
+      out += " |" + ascii + "|\n";
+    }
+  }
+  JS_FreeValue(ctx, ab);
+  return js::makeString(ctx, out);
+}
+
+JSValue jsFsReadText(JSContext* ctx, JSValueConst, int argc, JSValueConst* argv) {
+  if (argc < 1) return JS_ThrowTypeError(ctx, "fs.readText(path) requires a path");
+  const std::string path = js::toStdString(ctx, argv[0]);
+  std::ifstream in(std::filesystem::path{path}, std::ios::binary);
+  if (!in) return JS_ThrowReferenceError(ctx, "cannot open file: %s", path.c_str());
+  std::string content((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+  return js::makeString(ctx, content);
+}
+
+JSValue jsFsWriteText(JSContext* ctx, JSValueConst, int argc, JSValueConst* argv) {
+  if (argc < 2) return JS_ThrowTypeError(ctx, "fs.writeText(path, text) requires 2 arguments");
+  const std::string path = js::toStdString(ctx, argv[0]);
+  const std::string content = js::toStdString(ctx, argv[1]);
+  std::ofstream out(std::filesystem::path{path}, std::ios::binary | std::ios::trunc);
+  if (!out) return JS_ThrowReferenceError(ctx, "cannot write file: %s", path.c_str());
+  out.write(content.data(), static_cast<std::streamsize>(content.size()));
+  return JS_NewInt64(ctx, static_cast<int64_t>(content.size()));
+}
+
+JSValue jsFsReadBytes(JSContext* ctx, JSValueConst, int argc, JSValueConst* argv) {
+  if (argc < 1) return JS_ThrowTypeError(ctx, "fs.readBytes(path) requires a path");
+  const std::string path = js::toStdString(ctx, argv[0]);
+  std::ifstream in(std::filesystem::path{path}, std::ios::binary);
+  if (!in) return JS_ThrowReferenceError(ctx, "cannot open file: %s", path.c_str());
+  std::vector<uint8_t> buf((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+  return js::makeUint8Array(ctx, buf.data(), buf.size());
+}
+
+JSValue jsFsWriteBytes(JSContext* ctx, JSValueConst, int argc, JSValueConst* argv) {
+  if (argc < 2) return JS_ThrowTypeError(ctx, "fs.writeBytes(path, bytes) requires 2 arguments");
+  const std::string path = js::toStdString(ctx, argv[0]);
+  std::size_t off = 0, len = 0, bpe = 0;
+  JSValue ab = JS_GetTypedArrayBuffer(ctx, argv[1], &off, &len, &bpe);
+  if (JS_IsException(ab)) return ab;
+  std::size_t abLen = 0;
+  const uint8_t* ptr = JS_GetArrayBuffer(ctx, &abLen, ab);
+  std::ofstream out(std::filesystem::path{path}, std::ios::binary | std::ios::trunc);
+  if (!out || ptr == nullptr || off + len > abLen) {
+    JS_FreeValue(ctx, ab);
+    return JS_ThrowReferenceError(ctx, "cannot write file: %s", path.c_str());
+  }
+  out.write(reinterpret_cast<const char*>(ptr + off), static_cast<std::streamsize>(len));
+  JS_FreeValue(ctx, ab);
+  return JS_NewInt64(ctx, static_cast<int64_t>(len));
+}
+
+JSValue jsFsExists(JSContext* ctx, JSValueConst, int argc, JSValueConst* argv) {
+  if (argc < 1) return JS_FALSE;
+  return JS_NewBool(ctx, std::filesystem::exists(std::filesystem::path{js::toStdString(ctx, argv[0])}));
+}
+
+JSValue jsFsListDir(JSContext* ctx, JSValueConst, int argc, JSValueConst* argv) {
+  const std::string path = argc >= 1 ? js::toStdString(ctx, argv[0]) : ".";
+  JSValue arr = JS_NewArray(ctx);
+  std::error_code ec;
+  uint32_t idx = 0;
+  for (const auto& entry : std::filesystem::directory_iterator(std::filesystem::path{path}, ec)) {
+    JS_SetPropertyUint32(ctx, arr, idx++, js::makeString(ctx, entry.path().filename().string()));
+  }
+  if (ec) {
+    JS_FreeValue(ctx, arr);
+    return JS_ThrowReferenceError(ctx, "cannot list dir: %s", path.c_str());
+  }
+  return arr;
+}
+
+JSValue jsZlibInflate(JSContext* ctx, JSValueConst, int argc, JSValueConst* argv) {
+  if (argc < 1) return JS_ThrowTypeError(ctx, "zlib.inflate(bytes) requires a Uint8Array");
+  std::size_t off = 0, len = 0, bpe = 0;
+  JSValue ab = JS_GetTypedArrayBuffer(ctx, argv[0], &off, &len, &bpe);
+  if (JS_IsException(ab)) return ab;
+  std::size_t abLen = 0;
+  const uint8_t* ptr = JS_GetArrayBuffer(ctx, &abLen, ab);
+  std::vector<uint8_t> out;
+  auto res = xdec::dex::inflateRawDeflate(std::span<const uint8_t>{ptr + off, len}, out);
+  JS_FreeValue(ctx, ab);
+  if (!res) {
+    return JS_ThrowInternalError(ctx, "%s", res.error().format().c_str());
+  }
+  return js::makeUint8Array(ctx, out.data(), out.size());
+}
+
+JSValue jsOpenImage(JSContext* ctx, JSValueConst, int argc, JSValueConst* argv) {
+  if (argc < 1) return JS_ThrowTypeError(ctx, "openImage(path) requires a path");
+  return js::openImageJs(ctx, js::toStdString(ctx, argv[0]));
+}
+
+JSValue jsOpenApk(JSContext* ctx, JSValueConst, int argc, JSValueConst* argv) {
+  if (argc < 1) return JS_ThrowTypeError(ctx, "openApk(path) requires a path");
+  return js::openDexJs(ctx, js::toStdString(ctx, argv[0]));
+}
+
+JSValue jsOpenTarget(JSContext* ctx, JSValueConst, int argc, JSValueConst* argv) {
+  if (argc < 1) return JS_ThrowTypeError(ctx, "open_target(path, alias?) requires a path");
+  const std::string path = js::toStdString(ctx, argv[0]);
+  std::string alias;
+  if (argc >= 2 && !JS_IsUndefined(argv[1]) && !JS_IsNull(argv[1])) {
+    alias = js::toStdString(ctx, argv[1]);
+  }
+  if (alias.empty()) {
+    alias = std::filesystem::path{path}.filename().string();
+  }
+  std::string low = path;
+  for (char& c : low) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+  const bool isDex = low.ends_with(".apk") || low.ends_with(".dex");
+
+  JSValue obj = isDex ? js::openDexJs(ctx, path) : js::openImageJs(ctx, path);
+  if (JS_IsException(obj)) return obj;
+
+  JSValue global = JS_GetGlobalObject(ctx);
+  JS_SetPropertyStr(ctx, global, isDex ? "apk" : "img", JS_DupValue(ctx, obj));
+  JSValue targets = JS_GetPropertyStr(ctx, global, "targets");
+  if (JS_IsObject(targets)) {
+    JS_SetPropertyStr(ctx, targets, alias.c_str(), JS_DupValue(ctx, obj));
+  }
+  JS_FreeValue(ctx, targets);
+  JS_FreeValue(ctx, global);
+  return obj;
+}
+
+std::string extractExceptionText(JSContext* ctx) {
+  JSValue ex = JS_GetException(ctx);
+  std::string msg = js::toStdString(ctx, ex);
+  if (JS_IsObject(ex)) {
+    JSValue stack = JS_GetPropertyStr(ctx, ex, "stack");
+    if (JS_IsString(stack)) {
+      const std::string s = js::toStdString(ctx, stack);
+      if (!s.empty()) {
+        msg += "\n" + s;
+      }
+    }
+    JS_FreeValue(ctx, stack);
+  }
+  JS_FreeValue(ctx, ex);
+  return msg;
+}
+
+constexpr const char* kBootstrapJs = R"JS(
+globalThis.targets = {};
+globalThis.img = null;
+globalThis.apk = null;
+globalThis._last_out = "";
+globalThis.__xdec_fmt = function(v) {
+  try {
+    return JSON.stringify(v, (_, val) => typeof val === "bigint" ? ("0x" + val.toString(16)) : val, 2);
+  } catch (_) {
+    return String(v);
+  }
+};
+)JS";
+
+}  // namespace
+
+struct JsEngine::Impl {
+  JSRuntime* rt = nullptr;
+  JSContext* ctx = nullptr;
+  EngineState state;
+
+  ~Impl() {
+    if (ctx != nullptr) JS_FreeContext(ctx);
+    if (rt != nullptr) JS_FreeRuntime(rt);
+  }
+};
+
+JsEngine::JsEngine() : impl_(std::make_unique<Impl>()) {
+  impl_->rt = JS_NewRuntime();
+  JS_SetMemoryLimit(impl_->rt, 1024ULL * 1024ULL * 1024ULL);  // 1 GiB generous ceiling
+  JS_SetMaxStackSize(impl_->rt, 8ULL * 1024ULL * 1024ULL);
+  JS_SetInterruptHandler(impl_->rt, qjsInterruptHandler, &impl_->state);
+
+  impl_->ctx = JS_NewContext(impl_->rt);
+  JS_SetContextOpaque(impl_->ctx, &impl_->state);
+
+  js::initImageClass(impl_->ctx);
+  js::initDexClass(impl_->ctx);
+
+  JSContext* ctx = impl_->ctx;
+  JSValue global = JS_GetGlobalObject(ctx);
+
+  // console.log / console.error / print
+  JSValue consoleObj = JS_NewObject(ctx);
+  JS_SetPropertyStr(ctx, consoleObj, "log", JS_NewCFunction(ctx, jsPrint, "log", 1));
+  JS_SetPropertyStr(ctx, consoleObj, "info", JS_NewCFunction(ctx, jsPrint, "info", 1));
+  JS_SetPropertyStr(ctx, consoleObj, "warn", JS_NewCFunction(ctx, jsPrint, "warn", 1));
+  JS_SetPropertyStr(ctx, consoleObj, "error", JS_NewCFunction(ctx, jsPrint, "error", 1));
+  JS_SetPropertyStr(ctx, global, "console", consoleObj);
+  JS_SetPropertyStr(ctx, global, "print", JS_NewCFunction(ctx, jsPrint, "print", 1));
+
+  // Reverse-engineering utilities
+  JS_SetPropertyStr(ctx, global, "hex", JS_NewCFunction(ctx, jsHex, "hex", 1));
+  JS_SetPropertyStr(ctx, global, "hexdump", JS_NewCFunction(ctx, jsHexdump, "hexdump", 2));
+  JS_SetPropertyStr(ctx, global, "open_target", JS_NewCFunction(ctx, jsOpenTarget, "open_target", 2));
+
+  // fs namespace (unrestricted local I/O)
+  JSValue fsObj = JS_NewObject(ctx);
+  JS_SetPropertyStr(ctx, fsObj, "readText", JS_NewCFunction(ctx, jsFsReadText, "readText", 1));
+  JS_SetPropertyStr(ctx, fsObj, "writeText", JS_NewCFunction(ctx, jsFsWriteText, "writeText", 2));
+  JS_SetPropertyStr(ctx, fsObj, "readBytes", JS_NewCFunction(ctx, jsFsReadBytes, "readBytes", 1));
+  JS_SetPropertyStr(ctx, fsObj, "writeBytes", JS_NewCFunction(ctx, jsFsWriteBytes, "writeBytes", 2));
+  JS_SetPropertyStr(ctx, fsObj, "exists", JS_NewCFunction(ctx, jsFsExists, "exists", 1));
+  JS_SetPropertyStr(ctx, fsObj, "listDir", JS_NewCFunction(ctx, jsFsListDir, "listDir", 1));
+  JS_SetPropertyStr(ctx, global, "fs", fsObj);
+
+  // zlib namespace
+  JSValue zlibObj = JS_NewObject(ctx);
+  JS_SetPropertyStr(ctx, zlibObj, "inflate", JS_NewCFunction(ctx, jsZlibInflate, "inflate", 1));
+  JS_SetPropertyStr(ctx, global, "zlib", zlibObj);
+
+  // xdec namespace
+  JSValue xdecObj = JS_NewObject(ctx);
+  JS_SetPropertyStr(ctx, xdecObj, "open", JS_NewCFunction(ctx, jsOpenTarget, "open", 2));
+  JS_SetPropertyStr(ctx, xdecObj, "openImage", JS_NewCFunction(ctx, jsOpenImage, "openImage", 1));
+  JS_SetPropertyStr(ctx, xdecObj, "openApk", JS_NewCFunction(ctx, jsOpenApk, "openApk", 1));
+  JS_SetPropertyStr(ctx, xdecObj, "help", JS_NewCFunction(ctx, jsHelp, "help", 1));
+  JS_SetPropertyStr(ctx, global, "xdec", xdecObj);
+
+  JS_FreeValue(ctx, global);
+
+  JSValue boot = JS_Eval(ctx, kBootstrapJs, std::strlen(kBootstrapJs), "<bootstrap>", JS_EVAL_TYPE_GLOBAL);
+  JS_FreeValue(ctx, boot);
+}
+
+JsEngine::~JsEngine() = default;
+
+JsOpenResult JsEngine::openTarget(std::string_view path, std::string_view alias) {
+  JsOpenResult res;
+  JSContext* ctx = impl_->ctx;
+
+  JSValue global = JS_GetGlobalObject(ctx);
+  JSValue fn = JS_GetPropertyStr(ctx, global, "open_target");
+  JSValue argv[2] = {js::makeString(ctx, path),
+                     alias.empty() ? JS_UNDEFINED : js::makeString(ctx, alias)};
+  JSValue obj = JS_Call(ctx, fn, global, alias.empty() ? 1 : 2, argv);
+  JS_FreeValue(ctx, argv[0]);
+  JS_FreeValue(ctx, argv[1]);
+  JS_FreeValue(ctx, fn);
+  JS_FreeValue(ctx, global);
+
+  if (JS_IsException(obj)) {
+    res.ok = false;
+    res.error = extractExceptionText(ctx);
+    return res;
+  }
+
+  std::string low{path};
+  for (char& c : low) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+  res.kind = low.ends_with(".apk") ? "apk" : (low.ends_with(".dex") ? "dex" : "image");
+  res.alias = alias.empty() ? std::filesystem::path{path}.filename().string() : std::string{alias};
+
+  JSValue infoFn = JS_GetPropertyStr(ctx, obj, "info");
+  if (JS_IsFunction(ctx, infoFn)) {
+    JSValue infoVal = JS_Call(ctx, infoFn, obj, 0, nullptr);
+    if (!JS_IsException(infoVal)) {
+      res.summary = js::formatJsValue(ctx, infoVal);
+      JS_FreeValue(ctx, infoVal);
+    } else {
+      JS_FreeValue(ctx, JS_GetException(ctx));
+    }
+  }
+  JS_FreeValue(ctx, infoFn);
+  JS_FreeValue(ctx, obj);
+  res.ok = true;
+  return res;
+}
+
+JsEvalResult JsEngine::eval(std::string_view code, uint64_t timeoutMs,
+                            std::size_t maxOutputBytes) {
+  JsEvalResult res;
+  std::string captured;
+  impl_->state.activeOut = &captured;
+  impl_->state.interrupted.store(false, std::memory_order_relaxed);
+
+  obs::Job job{"xdec_eval"};
+  if (timeoutMs > 0) {
+    job.setHardDeadline(std::chrono::milliseconds{timeoutMs});
+  }
+  obs::JobScope jobScope{job};
+
+  std::mutex stopMu;
+  std::condition_variable stopCv;
+  bool finished = false;
+  std::thread watchdog;
+  if (timeoutMs > 0) {
+    watchdog = std::thread([&] {
+      std::unique_lock<std::mutex> lock(stopMu);
+      if (!stopCv.wait_for(lock, std::chrono::milliseconds{timeoutMs}, [&] { return finished; })) {
+        job.requestCancel();
+        impl_->state.interrupted.store(true, std::memory_order_relaxed);
+      }
+    });
+  }
+
+  JSContext* ctx = impl_->ctx;
+  const std::string src{code};
+  JSValue val = JS_Eval(ctx, src.c_str(), src.size(), "<xdec_eval>", JS_EVAL_TYPE_GLOBAL);
+
+  if (watchdog.joinable()) {
+    {
+      std::lock_guard<std::mutex> lock(stopMu);
+      finished = true;
+    }
+    stopCv.notify_all();
+    watchdog.join();
+  }
+  impl_->state.activeOut = nullptr;
+
+  if (JS_IsException(val)) {
+    res.ok = false;
+    res.error = impl_->state.interrupted.load(std::memory_order_relaxed)
+                    ? "TimeoutError: xdec_eval interrupted after timeout_ms"
+                    : extractExceptionText(ctx);
+  } else {
+    res.ok = true;
+    if (!JS_IsUndefined(val)) {
+      const std::string repr = js::formatJsValue(ctx, val);
+      if (!repr.empty()) {
+        if (!captured.empty() && captured.back() != '\n') captured.push_back('\n');
+        captured += repr + "\n";
+      }
+    }
+    JS_FreeValue(ctx, val);
+  }
+
+  // Persist untruncated output in global `_last_out`.
+  JSValue global = JS_GetGlobalObject(ctx);
+  JS_SetPropertyStr(ctx, global, "_last_out", js::makeString(ctx, captured));
+  JS_FreeValue(ctx, global);
+
+  res.fullLength = captured.size();
+  if (maxOutputBytes > 0 && captured.size() > maxOutputBytes) {
+    res.truncated = true;
+    const std::size_t head = maxOutputBytes / 2;
+    const std::size_t tail = maxOutputBytes - head;
+    res.output = captured.substr(0, head) +
+                 std::format("\n... [truncated {} chars; full output saved in `_last_out` (len={})] ...\n",
+                             captured.size() - maxOutputBytes, captured.size()) +
+                 captured.substr(captured.size() - tail);
+  } else {
+    res.output = std::move(captured);
+  }
+  return res;
+}
+
+int JsEngine::runFile(std::string_view scriptPath,
+                      std::span<const std::string_view> scriptArgs) {
+  std::ifstream in(std::filesystem::path{scriptPath}, std::ios::binary);
+  if (!in) {
+    std::fprintf(stderr, "error: cannot open script '%.*s'\n",
+                 static_cast<int>(scriptPath.size()), scriptPath.data());
+    return 1;
+  }
+  const std::string src((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+
+  JSContext* ctx = impl_->ctx;
+  JSValue argvArr = JS_NewArray(ctx);
+  JS_SetPropertyUint32(ctx, argvArr, 0, js::makeString(ctx, scriptPath));
+  for (std::size_t i = 0; i < scriptArgs.size(); ++i) {
+    JS_SetPropertyUint32(ctx, argvArr, static_cast<uint32_t>(i + 1),
+                         js::makeString(ctx, scriptArgs[i]));
+  }
+  JSValue global = JS_GetGlobalObject(ctx);
+  JS_SetPropertyStr(ctx, global, "argv", argvArr);
+  JS_FreeValue(ctx, global);
+
+  const std::string fileStr{scriptPath};
+  JSValue val = JS_Eval(ctx, src.c_str(), src.size(), fileStr.c_str(), JS_EVAL_TYPE_GLOBAL);
+  if (JS_IsException(val)) {
+    const std::string err = extractExceptionText(ctx);
+    std::fprintf(stderr, "%s\n", err.c_str());
+    return 1;
+  }
+  JS_FreeValue(ctx, val);
+  return 0;
+}
+
+int JsEngine::runRepl() {
+  std::cout << "xdec embedded JS REPL (QuickJS-ng ES2023) — preloaded: xdec, img, apk, targets, fs, zlib, hex\n"
+            << "Type `xdec.help()` for API overview and recipes, or `.exit` / Ctrl-D to quit.\n"
+            << std::flush;
+  std::string line;
+  while (true) {
+    std::cout << "xdec> " << std::flush;
+    if (!std::getline(std::cin, line)) break;
+    if (line == ".exit" || line == ".quit") break;
+    if (line.empty()) continue;
+    const JsEvalResult r = eval(line, /*timeoutMs=*/0, /*maxOutputBytes=*/0);
+    if (!r.output.empty()) {
+      std::fwrite(r.output.data(), 1, r.output.size(), stdout);
+      std::fflush(stdout);
+    }
+    if (!r.ok) {
+      std::fprintf(stderr, "%s\n", r.error.c_str());
+    }
+  }
+  return 0;
+}
+
+std::string JsEngine::help(std::string_view topic) { return js::helpTextForTopic(topic); }
+
+std::string JsEngine::mcpInstructions() {
+  return R"(# xdec MCP Server — Persistent Embedded QuickJS-ng (ES2023) Reverse-Engineering Kernel
+
+Workflow:
+  1. Call `xdec_open(path, alias?)` to mount ELF64 / Mach-O / dyld-cache (binds `img`) or Android APK / DEX (binds `apk`) and `targets[alias]`. Multiple targets can stay mounted simultaneously.
+  2. Call `xdec_eval(code, timeout_ms?)` to run ES2023 JS directly inside the warm C++ process. Top-level variables (`var x = ...` or `globalThis.x = ...`) persist across calls; the trailing expression value is returned automatically; full stdout is saved in `_last_out`.
+  3. Never guess unfamiliar method signatures — call `xdec_help(topic)` (`image`|`decompile`|`ast`|`dex`|`exec`|`fs`) whenever you need parameter details.
+
+Pre-bound Globals:
+  xdec       xdec.open(path, alias?), xdec.openImage(path), xdec.openApk(path), xdec.help(topic?)
+  img / apk  Active Image / Apk; `targets[alias]` map; `open_target(path, alias?)`; `_last_out`
+  fs / zlib  fs.readText/writeText/readBytes/writeBytes/exists/listDir; zlib.inflate(u8)
+  utils      hex(n), hexdump(u8, baseVa?), console.log(...), BigInt, Uint8Array, DataView, JSON, RegExp
+
+Exact API Surface:
+  Image (ELF/Mach-O/dyld):
+    info(), sections(), symbols(grep?, kind?, limit?), functions(grep?, limit?),
+    strings(grep?, minLen?, limit?), objc(cls?, sel?, limit?), symbolAt(va), findSymbol(name),
+    xrefs(targetVa, limit?), callers(targetVa, depth?, limit?), callees(funcVa),
+    disasm(va, count?), data(va, count?), coverage(limit?), isWriteFreeData(va, size?),
+    readBytes(va, size)->Uint8Array, readU8/readU16/readU32/readPtr(va)->Number, readU64(va)->BigInt,
+    readCString(va, maxLen?),
+    decompile(vaOrSym, {lang?, allow_unresolved?, max_rounds?, max_span?, fold_write_free_data?, capture_ast?}?)
+  DecompileResult (`out = img.decompile(...)`):
+    out.c_text, out.labeled_blocks, out.ast ({name, body, switches}),
+    out.exec({args?, regs?, mem?, max_steps?}?) -> {stop, va, detail?, ret:BigInt, regs, readBytes(addr, len)}
+  Apk / DexWorkspace (.apk / .dex):
+    info(), decodeManifest(), nativeLibs(),
+    listClasses(prefix?, grep?, hasNativeOnly?, limit?), listMethods(cls?, grep?, hasNativeOnly?, limit?),
+    listStrings(filter?, limit?), findXrefs(kind, query, cls?, ci?, limit?),
+    disasmMethod(cls, method), decompileClass(cls, deep?), decompileMethod(cls, method, deep?),
+    jniBridges(clsFilter?, libFilter?), openSo(libName)->Image
+
+Canonical Recipes:
+  // 1) String -> xrefs -> decompile & inspect AST switches in one eval call
+  var s = img.strings("AES", 4, 20), x = img.xrefs(s[0].va), out = img.decompile(x[0].func_va);
+  ({ func: x[0].func_name, va: hex(x[0].func_va), switches: out.ast.switches.length, c: out.c_text.slice(0, 800) })
+
+  // 2) APK JNI bridge -> in-memory .so -> decompile native function
+  var b = apk.jniBridges("com.example.Signer")[0], so = apk.openSo(b.so_name);
+  so.decompile(b.native_va).c_text
+
+  // 3) Decompile & bit-exact IL Interpreter verification with seeded memory + readback
+  var out = img.decompile("encrypt_buf");
+  var r = out.exec({ args: [0x100000, 16], mem: { 0x100000: new Uint8Array(16).fill(0x41) } });
+  ({ stop: r.stop, ret: hex(r.ret), outHex: hexdump(r.readBytes(0x100000, 16), 0x100000) })
+)";
+}
+
+}  // namespace xdec::cli

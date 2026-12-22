@@ -15,19 +15,23 @@ find_package(pybind11 CONFIG REQUIRED)
 
 pybind11_add_module(pyxdec MODULE
   pyxdec.cpp
+  register.cpp
   bind_il.cpp
   bind_ast.cpp
   bind_analysis.cpp
   bind_devirt.cpp
   bind_image.cpp
   bind_dex.cpp
-  bind_exec.cpp)
+  bind_exec.cpp
+  bind_help.cpp)
 set_target_properties(pyxdec PROPERTIES
   OUTPUT_NAME "xdec"
   LIBRARY_OUTPUT_DIRECTORY "${CMAKE_RUNTIME_OUTPUT_DIRECTORY}"
   RUNTIME_OUTPUT_DIRECTORY "${CMAKE_RUNTIME_OUTPUT_DIRECTORY}")
 
-target_include_directories(pyxdec PRIVATE "${CMAKE_SOURCE_DIR}/include")
+target_include_directories(pyxdec PRIVATE
+  "${CMAKE_CURRENT_SOURCE_DIR}"
+  "${CMAKE_SOURCE_DIR}/include")
 target_compile_definitions(pyxdec PRIVATE
   XDEC_SPEC_DIR="${CMAKE_SOURCE_DIR}/specs")
 if(WIN32 AND CMAKE_SIZEOF_VOID_P EQUAL 8)
