@@ -91,7 +91,7 @@ jobs:
           fi
 
       - name: Install macOS dependencies
-        if: runner.os == 'macOS'
+        if: runner.os == 'macOS' && matrix.target == 'macos-arm64'
         run: brew install ninja ccache
 
       - name: Setup MSYS2 UCRT64 (Windows)
@@ -109,24 +109,37 @@ jobs:
       - name: Configure and Build (Linux / macOS)
         if: runner.os != 'Windows'
         run: |
-          export CCACHE_DIR="${GITHUB_WORKSPACE}/.ccache"
-          export CCACHE_BASEDIR="${GITHUB_WORKSPACE}"
-          export CCACHE_MAXSIZE="512M"
-          export CCACHE_COMPRESS="1"
-          ccache --zero-stats
+          GEN_ARGS=()
+          if command -v ninja >/dev/null 2>&1; then
+            GEN_ARGS=(-G Ninja)
+          fi
+
+          CCACHE_ARGS=()
+          if command -v ccache >/dev/null 2>&1; then
+            export CCACHE_DIR="${GITHUB_WORKSPACE}/.ccache"
+            export CCACHE_BASEDIR="${GITHUB_WORKSPACE}"
+            export CCACHE_MAXSIZE="512M"
+            export CCACHE_COMPRESS="1"
+            ccache --zero-stats
+            CCACHE_ARGS=(
+              -DCMAKE_C_COMPILER_LAUNCHER=ccache
+              -DCMAKE_CXX_COMPILER_LAUNCHER=ccache
+            )
+          fi
 
           PY_OPT="-DXDEC_BUILD_PYTHON=OFF"
           if [ "${{ matrix.python_test }}" = "true" ]; then
             PY_OPT="-DXDEC_BUILD_PYTHON=ON"
           fi
-          cmake -B build -G Ninja \
+          cmake -B build "${GEN_ARGS[@]}" \
             -DCMAKE_BUILD_TYPE=Release \
-            -DCMAKE_C_COMPILER_LAUNCHER=ccache \
-            -DCMAKE_CXX_COMPILER_LAUNCHER=ccache \
+            "${CCACHE_ARGS[@]}" \
             -DXDEC_BUILD_TESTS=ON \
             ${PY_OPT}
           cmake --build build --parallel
-          ccache --show-stats
+          if command -v ccache >/dev/null 2>&1; then
+            ccache --show-stats
+          fi
 
       - name: Run Tests (Linux / macOS)
         if: runner.os != 'Windows'

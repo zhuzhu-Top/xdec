@@ -392,7 +392,7 @@ class MachOLoader {
     }
     const std::span<const std::byte> stream =
         bytes.subspan(functionStartsOff_, functionStartsSize_);
-    std::size_t pos = 0;
+    uint64_t pos = 0;
     uint64_t addr = textBase;
     while (pos < stream.size()) {
       const uint64_t delta = readUleb(stream, pos);
