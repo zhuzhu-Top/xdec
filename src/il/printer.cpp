@@ -122,6 +122,7 @@ class Printer {
         }
         break;
       case OpCode::Intrinsic:
+      case OpCode::PureIntrinsic:
         if (!op.type.isVoid()) {
           out_ += std::format(":{}", op.type.toString());
         }
@@ -196,6 +197,7 @@ class Printer {
         out_ += std::format(" \"{}\"", function_.nameOf(op.payload));
         break;
       case OpCode::Intrinsic:
+      case OpCode::PureIntrinsic:
         out_ += std::format(" \"{}\"(", function_.nameOf(op.payload));
         for (std::size_t index = 0; index < operands.size(); ++index) {
           out_ += index == 0 ? "" : ", ";

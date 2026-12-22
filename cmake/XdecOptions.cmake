@@ -6,6 +6,7 @@ set(XDEC_TEST_SHARDS "8" CACHE STRING "Number of Catch2 shards registered in CTe
 option(XDEC_BUILD_TOOLS "Build xdec command-line tools" ON)
 option(XDEC_BUILD_DECOMPILE "Build the decompiler and analysis stack" ON)
 option(XDEC_BUILD_PYTHON "Build the pyxdec Python extension module" OFF)
+option(XDEC_ENABLE_X86 "Enable preliminary x86-64 frontend (X86Frontend)" ON)
 option(XDEC_WERROR "Treat compiler warnings as errors" OFF)
 option(XDEC_ENABLE_LTO "Enable link-time optimization for release builds" OFF)
 

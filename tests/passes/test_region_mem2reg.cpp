@@ -10,6 +10,8 @@
 #include "xdec/devirt/memory.h"
 #include "xdec/il/builder.h"
 #include "xdec/il/interp.h"
+#include "xdec/il/parser.h"
+#include "xdec/il/printer.h"
 #include "xdec/passes/builtin.h"
 
 namespace il = xdec::il;
@@ -528,4 +530,66 @@ TEST_CASE("region-dse eliminates self-defining dead PrivateStack loop slots whil
                            ? out.returnValue->lo
                            : interp.readRegister(res->function->registers().find("r0")).lo;
   CHECK(got == 15ULL);
+}
+
+TEST_CASE("PureIntrinsic preserves private stack forwarding and allows DCE",
+          "[passes][region_mem2reg][pure_intrinsic]") {
+  RegisterFile rf;
+  const RegId r0 = rf.add("r0", 64, RegClass::General);
+  const RegId r1 = rf.add("r1", 64, RegClass::General);
+  const RegId vsp = rf.add("vsp", 64, RegClass::General);
+
+  il::Function fn(Arch::Custom64, rf, 0x1000);
+  fn.setMaturity(Maturity::Cfg);
+  const BlockId b0 = fn.createBlock(0x1000);
+  const ExprId vspVal = fn.valueRef(fn.appendReadReg(b0, 0x1000, vsp));
+  const ExprId r1Val = fn.valueRef(fn.appendReadReg(b0, 0x1004, r1));
+  const ExprId slot = fn.binary(ExprOp::Add, vspVal, fn.constant(il::Type::integer(64), 0x10));
+  fn.appendStore(b0, 0x1008, il::Type::integer(64), slot, fn.constant(il::Type::integer(64), 0x1234));
+  // Dead pure_intrinsic between store and load: must neither clobber [vsp+0x10] nor survive DCE.
+  const ExprId deadArgs[] = {r1Val};
+  (void)fn.appendPureIntrinsic(b0, 0x100c, "test.dead_simd", il::Type::integer(64), deadArgs);
+  // Live pure_intrinsic using the forwarded constant 0x1234 and r1.
+  const ExprId loaded = fn.valueRef(fn.appendLoad(b0, 0x1010, il::Type::integer(64), slot));
+  const ExprId liveArgs[] = {loaded, r1Val};
+  const ExprId resVal = fn.valueRef(fn.resultOf(
+      fn.appendPureIntrinsic(b0, 0x1014, "test.live_simd", il::Type::integer(64), liveArgs)));
+  fn.appendWriteReg(b0, 0x1018, r0, resVal);
+  fn.appendReturn(b0, 0x101c);
+
+  // Verify IL printer/parser round-trip for PureIntrinsic.
+  const std::string printed = xdec::il::print(fn);
+  CHECK(printed.find("pure_intrinsic:i64 \"test.live_simd\"") != std::string::npos);
+  auto reparsed = xdec::il::parse(printed, rf);
+  const std::string parseErr = reparsed ? std::string{} : reparsed.error().format();
+  INFO(parseErr);
+  REQUIRE(reparsed.hasValue());
+
+  AbiSpec abi;
+  abi.name = "pure-intrin-64";
+  abi.intArgRegs = {vsp, r1};
+  abi.intRetRegs = {r0};
+
+  MemoryRegionMap regions;
+  regions.add(MemoryRegion{.name = "vstack",
+                           .kind = RegionKind::PrivateStack,
+                           .fixedBase = std::nullopt,
+                           .baseReg = vsp,
+                           .size = 0x100,
+                           .callClobbered = false});
+
+  xdec::pass::Registry registry;
+  xdec::passes::registerBuiltinPasses(registry);
+  DecompileFromILOptions opts;
+  opts.abi = abi;
+  opts.regions = &regions;
+  auto res = decompileFromIL(std::move(*reparsed), registry, opts);
+  const std::string decErr = res ? std::string{} : res.error().format();
+  INFO(decErr);
+  REQUIRE(res.hasValue());
+
+  // Dead PureIntrinsic must be removed by DCE; live one survives with forwarded 0x1234!
+  CHECK(res->cSource.find("test_dead_simd") == std::string::npos);
+  CHECK(res->cSource.find("test_live_simd") != std::string::npos);
+  CHECK(res->cSource.find("0x1234") != std::string::npos);
 }

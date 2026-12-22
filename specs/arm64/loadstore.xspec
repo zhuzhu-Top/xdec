@@ -147,6 +147,16 @@ insn ldursh64 {
   }
 }
 
+insn ldursh32 {
+  encoding "01111000110" imm9:9 "00" Rn:5 Rt:5
+  asm "ldursh {Rt:reg(0)}, \[{Rn:regsp(1)}, #{sextint(imm9, 9):dec}\]"
+  semantics {
+    write_gpr(Rt, 0,
+              sext(load(read_gpr_sp(Rn, 1) +
+                        imm(sextint(imm9, 9), 64), 16), 32));
+  }
+}
+
 insn stur {
   encoding "1" sz:1 "111000000" imm9:9 "00" Rn:5 Rt:5
   asm "stur {Rt:reg(sz)}, \[{Rn:regsp(1)}, #{sextint(imm9, 9):dec}\]"
@@ -395,6 +405,14 @@ insn ldursb {
   asm "ldursb {Rt:reg(1)}, \[{Rn:regsp(1)}, #{sextint(imm9, 9):dec}\]"
   semantics {
     write_gpr(Rt, 1, sext(load(read_gpr_sp(Rn, 1) + imm(sextint(imm9, 9), 64), 8), 64));
+  }
+}
+
+insn ldursb32 {
+  encoding "00111000110" imm9:9 "00" Rn:5 Rt:5
+  asm "ldursb {Rt:reg(0)}, \[{Rn:regsp(1)}, #{sextint(imm9, 9):dec}\]"
+  semantics {
+    write_gpr(Rt, 0, sext(load(read_gpr_sp(Rn, 1) + imm(sextint(imm9, 9), 64), 8), 32));
   }
 }
 

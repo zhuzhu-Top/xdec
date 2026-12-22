@@ -75,6 +75,7 @@ enum OpFlags : uint16_t {
   /* honest representation for SIMD, system registers and barriers: the         */             \
   /* operation is identified, its effect is opaque, and nothing is invented.    */             \
   X(Intrinsic, "intrinsic", OpFlagSideEffects | OpFlagVariadic)                                 \
+  X(PureIntrinsic, "pure_intrinsic", OpFlagDefinesValue | OpFlagVariadic)                       \
   X(Nop, "nop", OpFlagNone)                                                                     \
   /* Control cannot reach here. Used after a proven non-returning call.         */              \
   X(Unreachable, "unreachable", OpFlagTerminator)                                               \

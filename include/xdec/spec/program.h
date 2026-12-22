@@ -203,6 +203,9 @@ struct ProgramAsm {
 
 struct ProgramInsn {
   std::string name;
+  /// Instruction width in bytes (0 defaults to `SpecProgram::insnWidth / 8`).
+  /// Enables mixed-width specs such as RISC-V RVC (2-byte + 4-byte).
+  uint8_t widthBytes = 0;
   std::vector<ProgramField> fields;
   /// Guards that must all be non-zero for this rule to match.
   std::vector<Body> guards;
@@ -224,7 +227,7 @@ struct ProgramRegFile {
 /// Everything the engine needs, and nothing that only the checker needed.
 struct SpecProgram {
   static constexpr uint32_t kMagic = 0x43455053;  // "SPEC"
-  static constexpr uint32_t kVersion = 1;
+  static constexpr uint32_t kVersion = 2;
 
   std::string name;
   Arch arch = Arch::Unknown;

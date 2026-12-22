@@ -774,7 +774,8 @@ ExecOutcome Interpreter::runBlock(BlockId blockId) {
       }
       case OpCode::Nop:
         break;
-      case OpCode::Intrinsic: {
+      case OpCode::Intrinsic:
+      case OpCode::PureIntrinsic: {
         const std::string_view name = function_->nameOf(op.payload);
         std::vector<ConcreteValue> arguments(operands.size());
         for (std::size_t index = 0; index < operands.size(); ++index) {
@@ -978,7 +979,8 @@ ExecOutcome Interpreter::runFunction(BlockId entry, CallHook callHook,
           outcome.target = target->lo;
           return outcome;
         }
-        case OpCode::Intrinsic: {
+        case OpCode::Intrinsic:
+        case OpCode::PureIntrinsic: {
           const std::string_view name = function_->nameOf(op.payload);
           std::vector<ConcreteValue> arguments(operands.size());
           for (std::size_t index = 0; index < operands.size(); ++index) {

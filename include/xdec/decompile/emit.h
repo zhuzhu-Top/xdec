@@ -153,6 +153,11 @@ struct DecompileToCResult {
                                                        pass::Registry& registry,
                                                        const DecompileToCOptions& options);
 
+[[nodiscard]] Result<DecompileToCResult> decompileToC(const frontend::ArchFrontend& frontend,
+                                                       const ByteReader& reader, uint64_t entry,
+                                                       pass::Registry& registry,
+                                                       const DecompileToCOptions& options);
+
 /// Everything decompileToC does after the driver hands back a function --
 /// the half of `DecompileToCResult` that has nothing to do with lifting or
 /// discovery. Split out so a caller that already has an il::Function at Vars

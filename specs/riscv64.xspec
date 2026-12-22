@@ -1,0 +1,360 @@
+// Preliminary RISC-V 64 (RV64I + M + RVC 16-bit compressed + F/D/V long-tail)
+// instruction semantics specification.
+//
+// Follows xdec's two-tier frontend architecture:
+//   - Tier 1 (priority 0): Core RV64I/M scalar ALU, branches, loads/stores,
+//     calls/returns, and RVC 16-bit compressed instructions with exact IL.
+//   - Tier 2 (priority -50): Floating-point & Vector register-to-register
+//     extensions lifted to sound `pure_intrinsic` ops without truncating CFG.
+
+arch riscv64 {
+  endian little
+  insnwidth 32
+  pointer 64
+
+  regfile gpr : bits(64) [32] {
+    prefix "x"
+    zero 0 as "zero"
+  }
+
+  regfile fpr : bits(64) [32] {
+    prefix "f"
+    role float
+  }
+
+  regfile vpr : bits(128) [32] {
+    prefix "v"
+    role vector
+  }
+}
+
+fn sext32_to_64(v: bits(32)) -> bits(64) {
+  return sext(v, 64);
+}
+
+// ---------------------------------------------------------------------------
+// RV64I Upper Immediate & Control Flow (32-bit, bits[1:0] == 11)
+// ---------------------------------------------------------------------------
+
+insn rv_lui {
+  encoding imm20:20 rd:5 "0110111"
+  asm "lui {rd:reg(64)}, #{imm20 << 12:hex}"
+  semantics {
+    gpr[rd] = imm(sextint(imm20 << 12, 32), 64);
+  }
+}
+
+insn rv_auipc {
+  encoding imm20:20 rd:5 "0010111"
+  asm "auipc {rd:reg(64)}, #{imm20 << 12:hex}"
+  semantics {
+    gpr[rd] = imm(insn_pc + sextint(imm20 << 12, 32), 64);
+  }
+}
+
+insn rv_jal {
+  encoding s:1 imm10_1:10 imm11:1 imm19_12:8 rd:5 "1101111"
+  asm "jal {rd:reg(64)}, {insn_pc + sextint((s << 20) | (imm19_12 << 12) | (imm11 << 11) | (imm10_1 << 1), 21):hex}"
+  semantics {
+    let target = insn_pc + sextint((s << 20) | (imm19_12 << 12) | (imm11 << 11) | (imm10_1 << 1), 21);
+    if rd == 0 {
+      branch(target);
+    } else {
+      gpr[rd] = imm(insn_pc + insn_len, 64);
+      call(target);
+    }
+  }
+}
+
+insn rv_jalr_ret {
+  encoding "000000000000" "00001" "000" "00000" "1100111"
+  priority 10
+  asm "ret"
+  semantics {
+    ret();
+  }
+}
+
+insn rv_jalr {
+  encoding imm12:12 rs1:5 "000" rd:5 "1100111"
+  asm "jalr {rd:reg(64)}, {rs1:reg(64)}, #{sextint(imm12, 12):hex}"
+  semantics {
+    let target = (gpr[rs1] + imm(sextint(imm12, 12), 64)) & imm(~1, 64);
+    if rd == 0 {
+      brind(target);
+    } else {
+      gpr[rd] = imm(insn_pc + insn_len, 64);
+      callind(target);
+    }
+  }
+}
+
+insn rv_branch {
+  encoding s:1 imm10_5:6 rs2:5 rs1:5 funct3:3 imm4_1:4 imm11:1 "1100011"
+  require funct3 != 2 && funct3 != 3;
+  asm "b.{funct3:dec} {rs1:reg(64)}, {rs2:reg(64)}, {insn_pc + sextint((s << 12) | (imm11 << 11) | (imm10_5 << 5) | (imm4_1 << 1), 13):hex}"
+  semantics {
+    let target = insn_pc + sextint((s << 12) | (imm11 << 11) | (imm10_5 << 5) | (imm4_1 << 1), 13);
+    let a = gpr[rs1];
+    let b = gpr[rs2];
+    if funct3 == 0 {
+      cbranch(a == b, target, insn_pc + insn_len);
+    } else if funct3 == 1 {
+      cbranch(a != b, target, insn_pc + insn_len);
+    } else if funct3 == 4 {
+      cbranch(a < b, target, insn_pc + insn_len);
+    } else if funct3 == 5 {
+      cbranch(a >= b, target, insn_pc + insn_len);
+    } else if funct3 == 6 {
+      cbranch(a <u b, target, insn_pc + insn_len);
+    } else {
+      cbranch(a >=u b, target, insn_pc + insn_len);
+    }
+  }
+}
+
+// ---------------------------------------------------------------------------
+// RV64I Integer Register-Immediate & Register-Register ALU
+// ---------------------------------------------------------------------------
+
+insn rv_op_imm {
+  encoding imm12:12 rs1:5 funct3:3 rd:5 "0010011"
+  require funct3 != 1 && funct3 != 5;
+  asm "op_imm.{funct3:dec} {rd:reg(64)}, {rs1:reg(64)}, #{sextint(imm12, 12):hex}"
+  semantics {
+    let a = gpr[rs1];
+    let k = imm(sextint(imm12, 12), 64);
+    if funct3 == 0 {
+      gpr[rd] = a + k;
+    } else if funct3 == 2 {
+      gpr[rd] = zext(a < k, 64);
+    } else if funct3 == 3 {
+      gpr[rd] = zext(a <u k, 64);
+    } else if funct3 == 4 {
+      gpr[rd] = a ^ k;
+    } else if funct3 == 6 {
+      gpr[rd] = a | k;
+    } else {
+      gpr[rd] = a & k;
+    }
+  }
+}
+
+insn rv_shift_imm {
+  encoding "0" arith:1 "0000" shamt:6 rs1:5 funct3:3 rd:5 "0010011"
+  require funct3 == 1 || funct3 == 5;
+  asm "sh_imm.{funct3:dec} {rd:reg(64)}, {rs1:reg(64)}, #{shamt:dec}"
+  semantics {
+    let a = gpr[rs1];
+    let s = imm(shamt, 64);
+    if funct3 == 1 {
+      gpr[rd] = a << s;
+    } else if arith == 1 {
+      gpr[rd] = a >>> s;
+    } else {
+      gpr[rd] = a >> s;
+    }
+  }
+}
+
+insn rv_op_imm32 {
+  encoding imm12:12 rs1:5 "000" rd:5 "0011011"
+  asm "addiw {rd:reg(64)}, {rs1:reg(64)}, #{sextint(imm12, 12):hex}"
+  semantics {
+    let res = trunc(gpr[rs1], 32) + imm(sextint(imm12, 12), 32);
+    gpr[rd] = sext32_to_64(res);
+  }
+}
+
+insn rv_op_reg {
+  encoding "0" sub_arith:1 "00000" rs2:5 rs1:5 funct3:3 rd:5 "0110011"
+  asm "op.{funct3:dec} {rd:reg(64)}, {rs1:reg(64)}, {rs2:reg(64)}"
+  semantics {
+    let a = gpr[rs1];
+    let b = gpr[rs2];
+    let sh = b & imm(63, 64);
+    if funct3 == 0 {
+      gpr[rd] = sub_arith == 1 ? (a - b) : (a + b);
+    } else if funct3 == 1 {
+      gpr[rd] = a << sh;
+    } else if funct3 == 2 {
+      gpr[rd] = zext(a < b, 64);
+    } else if funct3 == 3 {
+      gpr[rd] = zext(a <u b, 64);
+    } else if funct3 == 4 {
+      gpr[rd] = a ^ b;
+    } else if funct3 == 5 {
+      gpr[rd] = sub_arith == 1 ? (a >>> sh) : (a >> sh);
+    } else if funct3 == 6 {
+      gpr[rd] = a | b;
+    } else {
+      gpr[rd] = a & b;
+    }
+  }
+}
+
+insn rv_muldiv {
+  encoding "0000001" rs2:5 rs1:5 funct3:3 rd:5 "0110011"
+  asm "m.{funct3:dec} {rd:reg(64)}, {rs1:reg(64)}, {rs2:reg(64)}"
+  semantics {
+    let a = gpr[rs1];
+    let b = gpr[rs2];
+    if funct3 == 0 {
+      gpr[rd] = a * b;
+    } else if funct3 == 1 {
+      gpr[rd] = mulhi_s(a, b);
+    } else if funct3 == 3 {
+      gpr[rd] = mulhi_u(a, b);
+    } else if funct3 == 4 {
+      gpr[rd] = a /s b;
+    } else if funct3 == 5 {
+      gpr[rd] = a / b;
+    } else if funct3 == 6 {
+      gpr[rd] = a %s b;
+    } else if funct3 == 7 {
+      gpr[rd] = a % b;
+    } else {
+      gpr[rd] = pure_intrinsic("riscv64.mulhsu", 64, a, b);
+    }
+  }
+}
+
+insn rv_op_reg32 {
+  encoding "0" sub_arith:1 "00000" rs2:5 rs1:5 "000" rd:5 "0111011"
+  asm "opw.{sub_arith:dec} {rd:reg(64)}, {rs1:reg(64)}, {rs2:reg(64)}"
+  semantics {
+    let a = trunc(gpr[rs1], 32);
+    let b = trunc(gpr[rs2], 32);
+    let res = sub_arith == 1 ? (a - b) : (a + b);
+    gpr[rd] = sext32_to_64(res);
+  }
+}
+
+// ---------------------------------------------------------------------------
+// RV64I Loads & Stores
+// ---------------------------------------------------------------------------
+
+insn rv_load {
+  encoding imm12:12 rs1:5 funct3:3 rd:5 "0000011"
+  require funct3 != 7;
+  asm "ld.{funct3:dec} {rd:reg(64)}, [{rs1:reg(64)}, #{sextint(imm12, 12):hex}]"
+  semantics {
+    let addr = gpr[rs1] + imm(sextint(imm12, 12), 64);
+    if funct3 == 0 {
+      gpr[rd] = sext(load(addr, 8), 64);
+    } else if funct3 == 1 {
+      gpr[rd] = sext(load(addr, 16), 64);
+    } else if funct3 == 2 {
+      gpr[rd] = sext(load(addr, 32), 64);
+    } else if funct3 == 3 {
+      gpr[rd] = load(addr, 64);
+    } else if funct3 == 4 {
+      gpr[rd] = zext(load(addr, 8), 64);
+    } else if funct3 == 5 {
+      gpr[rd] = zext(load(addr, 16), 64);
+    } else {
+      gpr[rd] = zext(load(addr, 32), 64);
+    }
+  }
+}
+
+insn rv_store {
+  encoding imm11_5:7 rs2:5 rs1:5 funct3:3 imm4_0:5 "0100011"
+  require funct3 <= 3;
+  asm "st.{funct3:dec} {rs2:reg(64)}, [{rs1:reg(64)}, #{sextint((imm11_5 << 5) | imm4_0, 12):hex}]"
+  semantics {
+    let addr = gpr[rs1] + imm(sextint((imm11_5 << 5) | imm4_0, 12), 64);
+    if funct3 == 0 {
+      store(addr, trunc(gpr[rs2], 8));
+    } else if funct3 == 1 {
+      store(addr, trunc(gpr[rs2], 16));
+    } else if funct3 == 2 {
+      store(addr, trunc(gpr[rs2], 32));
+    } else {
+      store(addr, gpr[rs2]);
+    }
+  }
+}
+
+// ---------------------------------------------------------------------------
+// RVC 16-bit Compressed Core Instructions (bits[1:0] != 11)
+// ---------------------------------------------------------------------------
+
+insn rvc_addi {
+  encoding "000" s:1 rd:5 imm5:5 "01"
+  asm "c.addi {rd:reg(64)}, #{sextint((s << 5) | imm5, 6):hex}"
+  semantics {
+    if rd == 0 {
+      nop();
+    } else {
+      gpr[rd] = gpr[rd] + imm(sextint((s << 5) | imm5, 6), 64);
+    }
+  }
+}
+
+insn rvc_li {
+  encoding "010" s:1 rd:5 imm5:5 "01"
+  require rd != 0;
+  asm "c.li {rd:reg(64)}, #{sextint((s << 5) | imm5, 6):hex}"
+  semantics {
+    gpr[rd] = imm(sextint((s << 5) | imm5, 6), 64);
+  }
+}
+
+insn rvc_mv {
+  encoding "100" "0" rd:5 rs2:5 "10"
+  require rd != 0 && rs2 != 0;
+  asm "c.mv {rd:reg(64)}, {rs2:reg(64)}"
+  semantics {
+    gpr[rd] = gpr[rs2];
+  }
+}
+
+insn rvc_add {
+  encoding "100" "1" rd:5 rs2:5 "10"
+  require rd != 0 && rs2 != 0;
+  asm "c.add {rd:reg(64)}, {rs2:reg(64)}"
+  semantics {
+    gpr[rd] = gpr[rd] + gpr[rs2];
+  }
+}
+
+insn rvc_ret {
+  encoding "100" "0" "00001" "00000" "10"
+  priority 10
+  asm "c.ret"
+  semantics {
+    ret();
+  }
+}
+
+insn rvc_jr {
+  encoding "100" "0" rs1:5 "00000" "10"
+  require rs1 != 0;
+  asm "c.jr {rs1:reg(64)}"
+  semantics {
+    brind(gpr[rs1]);
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Tier 2 Long-Tail Sound PureIntrinsic Fallbacks (RV64 F/D/V Extensions)
+// ---------------------------------------------------------------------------
+
+insn rv_fp_op_longtail {
+  encoding funct7:7 rs2:5 rs1:5 rm:3 rd:5 "1010011"
+  priority -50
+  asm "fp.{funct7:hex} f{rd:dec}, f{rs1:dec}, f{rs2:dec}"
+  semantics {
+    fpr[rd] = pure_intrinsic("riscv64.fp", 64, imm((funct7 << 3) | rm, 32), fpr[rs1], fpr[rs2]);
+  }
+}
+
+insn rv_vec_op_longtail {
+  encoding funct6:6 vm:1 vs2:5 vs1:5 funct3:3 vd:5 "1010111"
+  priority -50
+  asm "rvv.{funct6:hex} v{vd:dec}, v{vs2:dec}, v{vs1:dec}"
+  semantics {
+    vpr[vd] = pure_intrinsic("riscv64.rvv", 128, imm((funct6 << 4) | (vm << 3) | funct3, 32), vpr[vs2], vpr[vs1], vpr[vd]);
+  }
+}

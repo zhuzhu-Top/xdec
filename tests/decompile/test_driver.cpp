@@ -343,4 +343,49 @@ TEST_CASE("a job past its hard deadline stops the driver with a timeout",
   CHECK(result.error().code() == xdec::DiagCode::Timeout);
 }
 
+TEST_CASE("post-inlining settle on an already-SSA function does not re-run Cfg passes",
+          "[decompile][driver]") {
+  FlatMemory memory;
+  // 0x1000: allocate a stack slot, pass its address in x0 and target 0x1030 in
+  // x1 to a single-block store-only leaf helper at 0x1020, then load and `br`.
+  // Inlining the helper triggers a second `runSettleSsa` while the function is
+  // already at Maturity::Ssa (which must not re-run Cfg->Ssa passes such as
+  // `trampoline-fold`).
+  memory.putInsn(0x1000, 0xD10043FF);  // sub sp, sp, #0x10
+  memory.putInsn(0x1004, 0x910003E0);  // mov x0, sp
+  memory.putInsn(0x1008, 0xD2820601);  // movz x1, #0x1030
+  memory.putInsn(0x100C, 0x94000005);  // bl 0x1020
+  memory.putInsn(0x1010, 0xF94003E8);  // ldr x8, [sp]
+  memory.putInsn(0x1014, 0xD61F0100);  // br x8
+  // 0x1020: leaf helper `str x1, [x0]; ret`
+  memory.putInsn(0x1020, 0xF9000001);  // str x1, [x0]
+  memory.putInsn(0x1024, 0xD65F03C0);  // ret
+  // 0x1030: indirect branch target tearing down the frame and returning 0x42
+  memory.putInsn(0x1030, 0xD2800840);  // movz x0, #0x42
+  memory.putInsn(0x1034, 0x910043FF);  // add sp, sp, #0x10
+  memory.putInsn(0x1038, 0xD65F03C0);  // ret
+
+  xdec::pass::Registry registry;
+  xdec::passes::registerBuiltinPasses(registry);
+
+  xdec::decompile::DriverOptions options;
+  options.inlineLeafHelpers = true;
+  options.memory.executable = [](uint64_t va) { return va >= 0x1000 && va < 0x1040; };
+  auto result = xdec::decompile::decompile(engine(), memory.reader(), 0x1000, registry,
+                                           options);
+  const std::string error = result ? std::string{} : result.error().format();
+  INFO(error);
+  REQUIRE(result);
+  CHECK(result->report.converged);
+  bool sawTargetOp = false;
+  for (const il::BlockId bid : result->function->blockHandles()) {
+    for (const il::OpId oid : result->function->block(bid).ops) {
+      if (result->function->op(oid).va == 0x1030 || result->function->op(oid).va == 0x1038) {
+        sawTargetOp = true;
+      }
+    }
+  }
+  CHECK(sawTargetOp);
+}
+
 }  // namespace

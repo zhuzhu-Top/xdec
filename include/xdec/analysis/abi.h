@@ -43,6 +43,12 @@ struct AbiSpec {
   /// Constructs the standard AAPCS64 ABI against `registers`.
   [[nodiscard]] static AbiSpec aarch64(const il::RegisterFile& registers);
 
+  /// Constructs the standard RISC-V LP64D ABI against `registers`.
+  [[nodiscard]] static AbiSpec riscv64(const il::RegisterFile& registers);
+
+  /// Constructs the standard System V AMD64 ABI against `registers`.
+  [[nodiscard]] static AbiSpec x86_64SysV(const il::RegisterFile& registers);
+
   /// Default ABI for `function` when no explicit `AbiSpec` is supplied.
   [[nodiscard]] static AbiSpec defaultFor(const il::Function& function);
 };

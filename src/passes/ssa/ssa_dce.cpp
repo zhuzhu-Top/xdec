@@ -82,7 +82,8 @@ bool ssaDce(il::Function& function) {
     for (const il::BlockId blockId : function.blockHandles()) {
       for (const il::OpId opId : function.block(blockId).ops) {
         const il::Op& op = function.op(opId);
-        if ((op.code == il::OpCode::Phi || op.code == il::OpCode::Load) &&
+        if ((op.code == il::OpCode::Phi || op.code == il::OpCode::Load ||
+             op.code == il::OpCode::PureIntrinsic) &&
           op.result.valid() && op.result.index() < needed.size() &&
           needed[op.result.index()] == 0) {
           dead.emplace_back(blockId, opId);

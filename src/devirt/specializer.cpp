@@ -445,14 +445,19 @@ Result<std::unique_ptr<il::Function>> Specializer::run(const il::Function& input
           clobberNonStateRegs(state);
           break;
         }
-        case il::OpCode::Intrinsic: {
+        case il::OpCode::Intrinsic:
+        case il::OpCode::PureIntrinsic: {
           std::vector<il::ExprId> args;
           args.reserve(operands.size());
           for (const il::ExprId a : operands) {
             args.push_back(cloneAndFoldExpr(input, *outFn, a, valueMap, exprMemo));
           }
-          const il::OpId intrinOp = outFn->appendIntrinsic(
-              outBlock, op.va, input.nameOf(op.payload), op.type, args);
+          const il::OpId intrinOp =
+              op.code == il::OpCode::PureIntrinsic
+                  ? outFn->appendPureIntrinsic(outBlock, op.va, input.nameOf(op.payload),
+                                               op.type, args)
+                  : outFn->appendIntrinsic(outBlock, op.va, input.nameOf(op.payload), op.type,
+                                           args);
           if (op.result.valid() && outFn->op(intrinOp).result.valid()) {
             valueMap[op.result.index()] = outFn->valueRef(outFn->op(intrinOp).result);
           }

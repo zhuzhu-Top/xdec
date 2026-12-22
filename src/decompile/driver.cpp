@@ -735,7 +735,7 @@ Result<DriverResult> decompileImpl(const spec::SpecEngine& engine, const ByteRea
         applyResolutions(*lifted->function, resolved);
         auto runSettleSsa = [&](bool includeDeep) -> Result<void> {
           XDEC_TRY(const std::vector<pass::Pass*> plan,
-                   registry.resolve(il::Maturity::Cfg, il::Maturity::Ssa));
+                   registry.resolve(lifted->function->maturity(), il::Maturity::Ssa));
           std::vector<pass::Pass*> filtered;
           filtered.reserve(plan.size());
           for (pass::Pass* p : plan) {
@@ -923,6 +923,30 @@ Result<DriverResult> decompile(const spec::SpecEngine& engine, const ByteReader&
   XDEC_LOG_CONTEXT("entry", obs::hex(entry));
   XDEC_SPAN(span, "driver", "decompile", "entry", obs::hex(entry));
   return catchStop([&] { return decompileImpl(engine, reader, entry, registry, options); });
+}
+
+Result<DriverResult> decompile(const frontend::ArchFrontend& frontend, const ByteReader& reader,
+                               uint64_t entry, pass::Registry& registry,
+                               const DriverOptions& options) {
+  if (const spec::SpecEngine* specEngine = frontend.asSpecEngine(); specEngine != nullptr) {
+    return decompile(*specEngine, reader, entry, registry, options);
+  }
+  XDEC_LOG_CONTEXT("entry", obs::hex(entry));
+  XDEC_SPAN(span, "driver", "decompile_frontend", "entry", obs::hex(entry));
+  return catchStop([&]() -> Result<DriverResult> {
+    const spec::LiftRange fence{options.fence.start, options.fence.end};
+    XDEC_TRY(spec::LiftedFunction lifted,
+             frontend::liftFunction(frontend, reader, entry, options.memory, nullptr, fence,
+                                    options.isTailCall));
+    pass::Manager manager(options.observer);
+    configure(manager, reader, options);
+    XDEC_TRY_VOID(manager.runTo(*lifted.function, registry, options.target));
+    DriverReport report;
+    report.rounds = 1;
+    report.converged = true;
+    report.stop = DriverStop::Converged;
+    return DriverResult{std::move(lifted.function), std::move(report)};
+  });
 }
 
 }  // namespace xdec::decompile

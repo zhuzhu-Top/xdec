@@ -893,6 +893,7 @@ class AstLowerer {
         lowerCall(opId, op, out);
         break;
       case il::OpCode::Intrinsic:
+      case il::OpCode::PureIntrinsic:
         lowerIntrinsic(opId, op, out);
         break;
       case il::OpCode::Unimplemented:

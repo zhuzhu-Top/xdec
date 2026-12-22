@@ -142,6 +142,7 @@ add_executable(xdec_tests
   spec/test_spec_engine.cpp
   spec/test_scalar_fp_spec.cpp
   spec/test_vector_fp_spec.cpp
+  spec/test_secondary_isas.cpp
   types/test_type_database.cpp
   types/test_hdecl_parser.cpp
   types/test_syscall_table.cpp
@@ -188,6 +189,7 @@ target_link_libraries(xdec_tests PRIVATE
   xdec_binary
   xdec_decompile
   xdec_dex
+  xdec_wasm
   xdec_devirt
   xdec_emit
   xdec_exec

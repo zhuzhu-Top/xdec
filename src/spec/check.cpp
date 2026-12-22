@@ -87,6 +87,7 @@ namespace {
   X(Unreachable, "unreachable", 0, 0)             \
   X(Intrinsic, "intrinsic", 1, 0xFF)              \
   X(IntrinsicValue, "intrinsic_value", 2, 0xFF)   \
+  X(PureIntrinsic, "pure_intrinsic", 2, 0xFF)     \
   X(Unimplemented, "unimplemented", 1, 1)
 
 enum class Builtin : uint8_t {
@@ -475,7 +476,11 @@ class Checker {
       error(insn.loc, std::format("instruction '{}' is declared more than once", insn.name));
     }
 
-    if (insn.encoding.width != module_.arch.insnWidth) {
+    const bool mixed16Allowed =
+        (module_.arch.arch == Arch::RiscV32 || module_.arch.arch == Arch::RiscV64 ||
+         module_.arch.arch == Arch::Thumb) &&
+        module_.arch.insnWidth == 32 && insn.encoding.width == 16;
+    if (insn.encoding.width != module_.arch.insnWidth && !mixed16Allowed) {
       error(insn.encoding.loc,
             std::format("encoding is {} bits but the architecture's instructions are {} bits",
                         insn.encoding.width, module_.arch.insnWidth));
@@ -520,7 +525,7 @@ class Checker {
     // branch target is computed from.
     env["insn_pc"] = Binding{SemType::integer(), syms_.symbol("insn_pc")};
     env["insn_len"] = Binding{SemType::integer(),
-                              syms_.constant(module_.arch.insnWidth / 8)};
+                              syms_.constant(insn.encoding.width / 8)};
     env["opcode"] = Binding{SemType::integer(), syms_.symbol("opcode")};
 
     for (const ExprPtr& condition : insn.requires_) {
@@ -1252,6 +1257,76 @@ class Checker {
 
       case ExprKind::Call:
         return checkCall(expr, env);
+
+      case ExprKind::ForLanes: {
+        const SemType loTy = checkExpr(*expr.args[0], env);
+        const SemType hiTy = checkExpr(*expr.args[1], env);
+        if (loTy.isError() || hiTy.isError()) {
+          return SemType::error();
+        }
+        if (loTy.kind != SemKind::Int || hiTy.kind != SemKind::Int) {
+          error(expr.loc, "'for' bounds must be compile-time integers");
+          return SemType::error();
+        }
+        uint64_t lo = 0;
+        uint64_t hi = 0;
+        if (!syms_.asConstant(intValueOf(*expr.args[0], env), lo) ||
+            !syms_.asConstant(intValueOf(*expr.args[1], env), hi)) {
+          error(expr.loc, "'for' bounds must be constant compile-time integers");
+          return SemType::error();
+        }
+        if (lo >= hi || hi - lo > 64) {
+          error(expr.loc,
+                std::format("'for' range {}..{} must have 1..64 iterations", lo, hi));
+          return SemType::error();
+        }
+        const auto saved = env.find(expr.name);
+        const bool hadSaved = saved != env.end();
+        const Binding savedBinding = hadSaved ? saved->second : Binding{};
+
+        SymId laneWidth;
+        bool hasLaneWidth = false;
+        bool ok = true;
+        for (uint64_t k = lo; k < hi; ++k) {
+          Binding iter;
+          iter.type = SemType::integer();
+          iter.value = syms_.constant(k);
+          iter.hasRange = true;
+          iter.rangeLow = k;
+          iter.rangeHigh = k;
+          env[expr.name] = iter;
+
+          const SemType bodyTy = checkExpr(*expr.args[2], env);
+          if (bodyTy.isError()) {
+            ok = false;
+            break;
+          }
+          if (bodyTy.kind != SemKind::Bits) {
+            error(expr.args[2]->loc,
+                  std::format("'for' lane body must produce bits(...) but got {}",
+                              describe(bodyTy)));
+            ok = false;
+            break;
+          }
+          if (!hasLaneWidth) {
+            laneWidth = bodyTy.width;
+            hasLaneWidth = true;
+          } else if (!syms_.provablyEqual(laneWidth, bodyTy.width)) {
+            error(expr.args[2]->loc, "'for' lane iterations produced different bit widths");
+            ok = false;
+            break;
+          }
+        }
+        if (hadSaved) {
+          env[expr.name] = savedBinding;
+        } else {
+          env.erase(expr.name);
+        }
+        if (!ok || !hasLaneWidth) {
+          return SemType::error();
+        }
+        return SemType::bits(syms_.binary(SymOp::Mul, syms_.constant(hi - lo), laneWidth));
+      }
     }
     return SemType::error();
   }
@@ -1768,7 +1843,8 @@ class Checker {
         }
         return SemType::voidType();
       }
-      case Builtin::IntrinsicValue: {
+      case Builtin::IntrinsicValue:
+      case Builtin::PureIntrinsic: {
         if (!requireStr(0) || !requireInt(1)) {
           return SemType::error();
         }

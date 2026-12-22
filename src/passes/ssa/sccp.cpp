@@ -895,6 +895,7 @@ class Sccp {
       case il::OpCode::ReadReg:
       case il::OpCode::Load:
       case il::OpCode::Intrinsic:
+      case il::OpCode::PureIntrinsic:
       case il::OpCode::Call:
         if (op.result.valid()) {
           updateCell(op.result, Cell::overdefined());

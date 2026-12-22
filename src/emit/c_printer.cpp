@@ -220,6 +220,7 @@ class Assembler {
           case il::OpCode::Load:
           case il::OpCode::Call:
           case il::OpCode::Intrinsic:
+          case il::OpCode::PureIntrinsic:
           case il::OpCode::ReadReg:
             break;
           default:

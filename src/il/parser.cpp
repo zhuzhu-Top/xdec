@@ -544,7 +544,8 @@ class Parser {
       case OpCode::Unimplemented:
         opId = function_->appendUnimplemented(block, address, cursor.takeQuoted());
         break;
-      case OpCode::Intrinsic: {
+      case OpCode::Intrinsic:
+      case OpCode::PureIntrinsic: {
         const std::string_view name = cursor.takeQuoted();
         if (!cursor.consume('(')) {
           return fail(line.number, "expected '(' after an intrinsic name");
@@ -562,7 +563,9 @@ class Parser {
             }
           }
         }
-        opId = function_->appendIntrinsic(block, address, name, type, arguments);
+        opId = code == OpCode::PureIntrinsic
+                   ? function_->appendPureIntrinsic(block, address, name, type, arguments)
+                   : function_->appendIntrinsic(block, address, name, type, arguments);
         defined = function_->op(opId).result;
         break;
       }

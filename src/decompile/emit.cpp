@@ -35,6 +35,21 @@ Result<DecompileToCResult> decompileToC(const spec::SpecEngine& engine, const By
   });
 }
 
+Result<DecompileToCResult> decompileToC(const frontend::ArchFrontend& frontend,
+                                         const ByteReader& reader, uint64_t entry,
+                                         pass::Registry& registry,
+                                         const DecompileToCOptions& options) {
+  XDEC_TRY(DriverResult driven, decompile(frontend, reader, entry, registry, options.driver));
+  return catchStop([&]() -> Result<DecompileToCResult> {
+    XDEC_LOG_CONTEXT("entry", obs::hex(entry));
+    RenderToCResult rendered = renderToC(*driven.function, options);
+    return DecompileToCResult{std::move(driven.function),     std::move(driven.report),
+                              std::move(rendered.variables),  rendered.frame,
+                              std::move(rendered.structured), std::move(rendered.cSource),
+                              std::move(rendered.ast),        std::move(rendered.report)};
+  });
+}
+
 RenderToCResult renderToC(const il::Function& function, const DecompileToCOptions& options) {
   DecompileReport report;
   XDEC_SPAN(renderSpan, "emit", "render", "blocks", function.blockCount());

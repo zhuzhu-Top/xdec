@@ -575,10 +575,11 @@ class Interpreter {
         const Type resultType =
             insn.c == kNoSlot ? Type::voidType()
                               : Type::integer(static_cast<unsigned>(intAt(base, insn.c)));
+        const std::string_view name = program_.string(static_cast<uint32_t>(insn.imm));
         const il::OpId op =
-            fn.appendIntrinsic(site_->block, insn_.address,
-                               program_.string(static_cast<uint32_t>(insn.imm)), resultType,
-                               arguments);
+            insn.aux != 0
+                ? fn.appendPureIntrinsic(site_->block, insn_.address, name, resultType, arguments)
+                : fn.appendIntrinsic(site_->block, insn_.address, name, resultType, arguments);
         if (insn.dest != kNoSlot) {
           slot(base, insn.dest).expr = fn.valueRef(fn.resultOf(op));
         }
@@ -629,14 +630,16 @@ SpecEngine::SpecEngine(std::unique_ptr<SpecProgram> program) : program_(std::mov
 DecodedInsn SpecEngine::decode(std::span<const std::byte> bytes, uint64_t address) const {
   DecodedInsn decoded;
   decoded.address = address;
-  decoded.length = program_->insnWidth / 8;
+  const unsigned maxBytes = program_->insnWidth / 8;
+  decoded.length = maxBytes;
 
-  if (bytes.size() < decoded.length) {
+  if (bytes.empty() || maxBytes == 0) {
     return decoded;
   }
 
+  const unsigned avail = static_cast<unsigned>(std::min<std::size_t>(bytes.size(), maxBytes));
   uint64_t word = 0;
-  for (unsigned index = 0; index < decoded.length; ++index) {
+  for (unsigned index = 0; index < avail; ++index) {
     const auto byte = static_cast<uint64_t>(bytes[index]);
     if (program_->endian == Endian::Little) {
       word |= byte << (index * 8);
@@ -648,18 +651,26 @@ DecodedInsn SpecEngine::decode(std::span<const std::byte> bytes, uint64_t addres
 
   for (const uint32_t candidate : program_->decoder.lookup(word)) {
     const EncodingPattern& pattern = program_->patterns[candidate];
-    if ((word & pattern.mask) != pattern.value) {
+    const ProgramInsn& rule = program_->instructions[pattern.instruction];
+    const unsigned insnBytes = rule.widthBytes != 0 ? static_cast<unsigned>(rule.widthBytes) : maxBytes;
+    if (avail < insnBytes) {
+      continue;
+    }
+    const uint64_t ruleWord =
+        insnBytes < 8 ? (word & lowMask(insnBytes * 8u)) : word;
+    if ((ruleWord & pattern.mask) != pattern.value) {
       continue;
     }
 
-    const ProgramInsn& rule = program_->instructions[pattern.instruction];
     DecodedInsn trial = decoded;
+    trial.length = insnBytes;
+    trial.word = ruleWord;
     trial.instruction = pattern.instruction;
     trial.fieldCount = static_cast<unsigned>(std::min<std::size_t>(rule.fields.size(),
                                                                    kMaxFields));
     for (unsigned index = 0; index < trial.fieldCount; ++index) {
       const ProgramField& field = rule.fields[index];
-      trial.fields[index] = (word >> field.shift) & lowMask(field.bits);
+      trial.fields[index] = (ruleWord >> field.shift) & lowMask(field.bits);
     }
 
     // Guards run against the decoded fields, which is what lets an alias be

@@ -15,6 +15,7 @@ if(XDEC_BUILD_DECOMPILE)
   add_subdirectory(decompile)
   add_subdirectory(emit)
   add_subdirectory(dex)
+  add_subdirectory(wasm)
   add_subdirectory(plugin)
 endif()
 

@@ -609,12 +609,12 @@ class AbstractStepper {
           }
           continue;
         case Opcode::Intrinsic: {
-          scratch_.intrinsicArgs.clear();
-          scratch_.intrinsicArgs.reserve(insn.b);
-          for (uint16_t i = 0; i < insn.b; ++i) {
-            scratch_.intrinsicArgs.push_back(valAt(base, static_cast<uint16_t>(insn.a + i)));
-          }
-          if (hooks_.onIntrinsic) {
+          if (insn.aux == 0 && hooks_.onIntrinsic) {
+            scratch_.intrinsicArgs.clear();
+            scratch_.intrinsicArgs.reserve(insn.b);
+            for (uint16_t i = 0; i < insn.b; ++i) {
+              scratch_.intrinsicArgs.push_back(valAt(base, static_cast<uint16_t>(insn.a + i)));
+            }
             hooks_.onIntrinsic(insn_.address, program_.string(static_cast<uint32_t>(insn.imm)),
                                scratch_.intrinsicArgs, state_);
           }

@@ -73,7 +73,9 @@ include "arm64/loadstore-fp.xspec"
 include "arm64/scalar-fp.xspec"
 include "arm64/system.xspec"
 
-// Last, because it is the floor everything else stands on: negative-priority
-// rules that turn an unmodelled word into a known intrinsic rather than an
-// undecodable one.
+// Last, because it is the floor everything else stands on: auto-generated
+// priority -50 pure-register SIMD/FP/Crypto rules sit directly below hand-
+// crafted exact rules (priority 0) and above the negative-priority unmodelled
+// catch-all floor (priority -100).
 include "arm64/simd.xspec"
+include "arm64/simd-generated.xspec"

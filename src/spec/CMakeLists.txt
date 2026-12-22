@@ -1,6 +1,7 @@
 xdec_add_library(xdec_spec
   SOURCES
     abstract_eval.cpp
+    arch_frontend.cpp
     ast.cpp
     check.cpp
     compile.cpp
@@ -15,6 +16,7 @@ xdec_add_library(xdec_spec
     program.cpp
     serialize.cpp
     symint.cpp
+    $<$<BOOL:${XDEC_ENABLE_X86}>:x86_frontend.cpp>
   DEPS
     xdec_il
     xdec_support)

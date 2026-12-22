@@ -89,6 +89,10 @@ enum class ExprKind : uint8_t {
   /// `c ? a : b`. The condition must be compile-time; runtime selection is the
   /// `select` builtin, which becomes an IL node.
   Conditional,
+  /// `for i in lo..hi { body }`: compile-time unrolled lane concatenation
+  /// (`lane(hi-1) :: ... :: lane(lo)`). `name` is the loop variable,
+  /// `args` = `{lo, hi, body}`.
+  ForLanes,
 };
 
 struct Expr;

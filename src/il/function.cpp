@@ -406,6 +406,20 @@ OpId Function::appendIntrinsic(BlockId block, uint64_t va, std::string_view name
   return id;
 }
 
+OpId Function::appendPureIntrinsic(BlockId block, uint64_t va, std::string_view name,
+                                   Type resultType, std::span<const ExprId> arguments) {
+  XDEC_ASSERT(!resultType.isVoid(), "PureIntrinsic must produce a non-void typed value");
+  Op op;
+  op.code = OpCode::PureIntrinsic;
+  op.va = va;
+  op.type = resultType;
+  op.payload = internName(name);
+  const OpId id = appendOp(block, op, arguments, {});
+  const ValueId value = defineValue(resultType, id, block);
+  ops_[id].result = value;
+  return id;
+}
+
 OpId Function::appendPhi(BlockId block, uint64_t va, Type type, std::span<const ExprId> incoming) {
   Op op;
   op.code = OpCode::Phi;

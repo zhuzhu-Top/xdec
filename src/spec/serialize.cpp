@@ -198,6 +198,7 @@ std::vector<std::byte> serialize(const SpecProgram& program) {
   out.u32(static_cast<uint32_t>(program.instructions.size()));
   for (const ProgramInsn& insn : program.instructions) {
     out.string(insn.name);
+    out.u8(insn.widthBytes);
     out.u32(static_cast<uint32_t>(insn.fields.size()));
     for (const ProgramField& field : insn.fields) {
       out.string(field.name);
@@ -324,6 +325,7 @@ Result<std::unique_ptr<SpecProgram>> deserialize(std::span<const std::byte> byte
   for (uint32_t index = 0; index < insnCount && !in.failed(); ++index) {
     ProgramInsn insn;
     insn.name = in.string();
+    insn.widthBytes = in.u8();
     const uint32_t fields = in.count(6);
     for (uint32_t field = 0; field < fields && !in.failed(); ++field) {
       ProgramField compiled;

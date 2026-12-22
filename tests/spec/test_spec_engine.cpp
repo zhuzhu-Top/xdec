@@ -166,9 +166,9 @@ TEST_CASE("encodings reached by a shipping binary leave the catch-alls",
   CHECK(ruleOf(0x4e080eda) == "neon_dup_gpr_d");    // dup v26.2d, x22
   CHECK(ruleOf(0x6e180528) == "neon_ins_elem_d");   // mov v8.d[1], v9.d[0]
   CHECK(ruleOf(0x4e0c1d31) == "neon_ins_gpr_s");    // mov v17.s[1], w9
-  CHECK(ruleOf(0x4ea09800) == "neon_cmeq_zero_4s"); // cmeq v0.4s, v0.4s, #0
+  CHECK(ruleOf(0x4ea09800) == "neon_cmeq_zero");    // cmeq v0.4s, v0.4s, #0
   CHECK(ruleOf(0x0ea008a5) == "neon_rev64");        // rev64 v5.2s, v5.2s
-  CHECK(ruleOf(0x6eae45ee) == "neon_ushl_4s");      // ushl v14.4s, v15.4s, v14.4s
+  CHECK(ruleOf(0x6eae45ee) == "neon_ushl_lanes");   // ushl v14.4s, v15.4s, v14.4s
   CHECK(ruleOf(0x6ea0ba12) == "neon_neg_lanes");    // neg v18.4s, v16.4s
   CHECK(ruleOf(0x4ea09611) == "neon_mla_lanes");    // mla v17.4s, v16.4s, v0.4s
   CHECK(ruleOf(0x0f0795f1) == "neon_orr_imm_16");   // orr v17.4h, #0xef
@@ -952,4 +952,102 @@ TEST_CASE("a corrupt blob is refused", "[spec][engine]") {
     REQUIRE_FALSE(loaded);
     CHECK(loaded.error().format().find("version") != std::string::npos);
   }
+}
+
+TEST_CASE("spec pure_intrinsic emits OpCode::PureIntrinsic and preserves abstract state",
+          "[spec][engine][pure_intrinsic]") {
+  const std::string src = R"(
+arch arm64 {
+  endian little
+  insnwidth 32
+  pointer 64
+  regfile gpr : bits(64) [32] {
+    prefix "x"
+    zero 31 as "xzr"
+  }
+}
+insn test_pure {
+  encoding "1111111111111111111111" Rn:5 Rd:5
+  asm "test_pure {Rd:reg(64)}, {Rn:reg(64)}"
+  semantics {
+    gpr[Rd] = pure_intrinsic("arm64.test_pure", 64, gpr[Rn]);
+  }
+}
+)";
+  auto compiled = xdec::spec::compileSource(src, "pure_test.xspec");
+  INFO(errorText(compiled));
+  REQUIRE(compiled);
+  const SpecEngine eng{std::move(compiled).value()};
+
+  const auto bytes = encode(0xFFFFFC20u);  // Rn=1, Rd=0
+  const DecodedInsn d = eng.decode(bytes, 0x1000);
+  REQUIRE(d.valid);
+  CHECK(eng.probe(d).kind == FlowKind::Fallthrough);
+
+  xdec::il::Function fn(eng.program().arch, eng.program().registers, 0x1000);
+  fn.setMaturity(xdec::il::Maturity::Lifted);
+  const auto blk = fn.createBlock(0x1000);
+  xdec::spec::LiftSite site;
+  site.function = &fn;
+  site.block = blk;
+  site.address = 0x1000;
+  site.blockAt = [&](uint64_t) { return blk; };
+  REQUIRE(eng.elaborate(d, site));
+
+  bool sawPure = false;
+  for (const auto oid : fn.block(blk).ops) {
+    if (fn.op(oid).code == xdec::il::OpCode::PureIntrinsic) {
+      sawPure = true;
+    }
+  }
+  CHECK(sawPure);
+}
+
+TEST_CASE("spec compile-time for-lane expression unrolls into exact lane concat",
+          "[spec][engine][for_lanes]") {
+  const std::string src = R"(
+arch arm64 {
+  endian little
+  insnwidth 32
+  pointer 64
+  regfile gpr : bits(64) [32] {
+    prefix "x"
+    zero 31 as "xzr"
+  }
+}
+insn swap_bytes_for {
+  encoding "1111111111111111111110" Rn:5 Rd:5
+  asm "swap_bytes_for {Rd:reg(64)}, {Rn:reg(64)}"
+  semantics {
+    let a = gpr[Rn];
+    gpr[Rd] = for i in 0..4 { extract(a, i * 16, 16) + imm(1, 16) };
+  }
+}
+)";
+  auto compiled = xdec::spec::compileSource(src, "for_lanes_test.xspec");
+  INFO(errorText(compiled));
+  REQUIRE(compiled);
+  const SpecEngine eng{std::move(compiled).value()};
+
+  const auto bytes = encode(0xFFFFF820u);  // Rn=1, Rd=0
+  const DecodedInsn d = eng.decode(bytes, 0x1000);
+  REQUIRE(d.valid);
+
+  xdec::il::Function fn(eng.program().arch, eng.program().registers, 0x1000);
+  fn.setMaturity(xdec::il::Maturity::Lifted);
+  const auto blk = fn.createBlock(0x1000);
+  xdec::spec::LiftSite site;
+  site.function = &fn;
+  site.block = blk;
+  site.address = 0x1000;
+  site.blockAt = [&](uint64_t) { return blk; };
+  REQUIRE(eng.elaborate(d, site));
+  fn.appendReturn(blk, 0x1004);
+
+  xdec::il::Interpreter interp(fn);
+  interp.writeRegister(fn.registers().find("x1"),
+                       xdec::il::ConcreteValue{0x0003000200010000ULL, 0});
+  const auto out = interp.runBlock(blk);
+  REQUIRE(out.stop == xdec::il::ExecStop::Return);
+  CHECK(interp.readRegister(fn.registers().find("x0")).lo == 0x0004000300020001ULL);
 }

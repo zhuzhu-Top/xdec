@@ -76,6 +76,7 @@
 #include "xdec/il/maturity.h"
 #include "xdec/pass/manager.h"
 #include "xdec/pass/registry.h"
+#include "xdec/frontend/arch_frontend.h"
 #include "xdec/spec/engine.h"
 #include "xdec/spec/lift.h"
 #include "xdec/support/reader.h"
@@ -290,6 +291,14 @@ struct DriverResult {
 /// early (DriverStop::WindDown, output still produced), a stop request comes
 /// back as a Cancelled/Timeout diagnostic.
 [[nodiscard]] Result<DriverResult> decompile(const spec::SpecEngine& engine,
+                                             const ByteReader& reader, uint64_t entry,
+                                             pass::Registry& registry,
+                                             const DriverOptions& options);
+
+/// Architecture-independent frontend entry point: fast-paths `SpecEngine`
+/// frontends through the full discovery driver and lifts non-spec frontends
+/// (such as x86-64 or WASM) directly into the pass pipeline.
+[[nodiscard]] Result<DriverResult> decompile(const frontend::ArchFrontend& frontend,
                                              const ByteReader& reader, uint64_t entry,
                                              pass::Registry& registry,
                                              const DriverOptions& options);

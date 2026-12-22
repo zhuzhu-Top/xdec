@@ -157,6 +157,10 @@ class Function {
   /// be void for a pure side effect.
   OpId appendIntrinsic(BlockId block, uint64_t va, std::string_view name, Type resultType,
                        std::span<const ExprId> arguments);
+  /// A deterministic, memory-free, control-flow-free named operation that
+  /// produces a non-void value solely from its operands.
+  OpId appendPureIntrinsic(BlockId block, uint64_t va, std::string_view name, Type resultType,
+                           std::span<const ExprId> arguments);
   OpId appendPhi(BlockId block, uint64_t va, Type type, std::span<const ExprId> incoming);
   /// A phi with no operands yet, inserted at the block's head: SSA
   /// construction places phis before it knows the renaming, and phis must

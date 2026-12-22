@@ -997,6 +997,25 @@ class Parser {
       advance();
       return Expr::makeInteger(token.loc, token.integer);
     }
+    if (token.kind == TokenKind::Identifier && token.text == "for" &&
+        position_ + 1 < tokens_.size() && tokens_[position_ + 1].kind == TokenKind::Identifier) {
+      advance();  // consume 'for'
+      auto expr = std::make_unique<Expr>();
+      expr->kind = ExprKind::ForLanes;
+      expr->loc = token.loc;
+      XDEC_TRY(expr->name, expectIdentifier("a loop variable"));
+      XDEC_TRY_VOID(expectKeyword("in"));
+      XDEC_TRY(ExprPtr lo, parseExpr());
+      XDEC_TRY_VOID(expect(TokenKind::DotDot));
+      XDEC_TRY(ExprPtr hi, parseExpr());
+      XDEC_TRY_VOID(expect(TokenKind::LBrace));
+      XDEC_TRY(ExprPtr body, parseExpr());
+      XDEC_TRY_VOID(expect(TokenKind::RBrace));
+      expr->args.push_back(std::move(lo));
+      expr->args.push_back(std::move(hi));
+      expr->args.push_back(std::move(body));
+      return expr;
+    }
     if (token.kind == TokenKind::Identifier) {
       advance();
       return Expr::makeName(token.loc, token.text);

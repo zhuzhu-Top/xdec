@@ -25,11 +25,16 @@ namespace xdec::spec {
 
 Result<LiftedBlock> liftBasicBlock(const SpecEngine& engine,
                                    std::span<const std::byte> bytes, uint64_t base) {
-  const unsigned width = engine.program().insnWidth / 8;
-  if (bytes.empty() || bytes.size() % width != 0) {
+  const unsigned maxWidth = engine.program().insnWidth / 8;
+  unsigned minWidth = maxWidth;
+  for (const ProgramInsn& rule : engine.program().instructions) {
+    if (rule.widthBytes != 0 && static_cast<unsigned>(rule.widthBytes) < minWidth) {
+      minWidth = static_cast<unsigned>(rule.widthBytes);
+    }
+  }
+  if (bytes.empty() || minWidth == 0 || bytes.size() % minWidth != 0) {
     return err(DiagCode::BadFormat, "lift range must be a whole number of instructions");
   }
-  const std::size_t count = bytes.size() / width;
   const uint64_t end = base + bytes.size();
   const auto inRange = [&](uint64_t va) { return va >= base && va < end; };
 
@@ -37,20 +42,22 @@ Result<LiftedBlock> liftBasicBlock(const SpecEngine& engine,
       std::make_unique<il::Function>(engine.program().arch, engine.program().registers, base);
   function->setMaturity(il::Maturity::Lifted);
 
-  const auto insnAt = [&](std::size_t index) {
-    return engine.decode(bytes.subspan(index * width, width), base + index * width);
-  };
-
-  // Pass one: where blocks begin. Internal targets lead real blocks; external
-  // ones get stubs so elaboration can resolve every edge.
+  // Pass one: where blocks begin. Step by per-instruction decoded length so
+  // mixed-width encodings (e.g. RISC-V RVC 16/32-bit) work uniformly.
+  std::vector<DecodedInsn> insns;
   std::set<uint64_t> leaders{base};
   std::set<uint64_t> external;
-  for (std::size_t index = 0; index < count; ++index) {
-    const InsnFlow flow = engine.probe(insnAt(index));
+  for (std::size_t off = 0; off < bytes.size();) {
+    const uint64_t va = base + off;
+    const DecodedInsn insn = engine.decode(bytes.subspan(off), va);
+    const unsigned step = insn.length != 0 ? insn.length : minWidth;
+    if (step == 0 || off + step > bytes.size()) {
+      return err(DiagCode::BadFormat, "lift range ends with a truncated instruction");
+    }
+    const InsnFlow flow = engine.probe(insn);
+    insns.push_back(insn);
+    off += step;
     if (!flow.terminates()) {
-      // A fall-through instruction continues the current block; its `next` is
-      // not a leader. (probe reports fallthrough for every instruction, so
-      // this guard is what keeps basic blocks whole.)
       continue;
     }
     for (const uint64_t target : {flow.target, flow.fallthrough}) {
@@ -59,8 +66,8 @@ Result<LiftedBlock> liftBasicBlock(const SpecEngine& engine,
       }
       (inRange(target) ? leaders : external).insert(target);
     }
-    if (index + 1 < count) {
-      leaders.insert(base + (index + 1) * width);
+    if (off < bytes.size()) {
+      leaders.insert(base + off);
     }
   }
   // A fallthrough off the end of the range is an edge to the first unlisted
@@ -92,26 +99,28 @@ Result<LiftedBlock> liftBasicBlock(const SpecEngine& engine,
   // Pass two: elaborate, closing each block as the next leader is reached and
   // spelling out the fallthrough edge the engine cannot see.
   auto current = blocks.find(base);
-  for (std::size_t index = 0; index < count; ++index) {
-    const uint64_t va = base + index * width;
+  uint64_t prevVa = base;
+  for (const DecodedInsn& insn : insns) {
+    const uint64_t va = insn.address;
     if (const auto leader = blocks.find(va);
         leader != blocks.end() && leader != current && inRange(va)) {
       function->block(current->second).endVa = va;
       const il::Block& previous = function->block(current->second);
       if (previous.ops.empty() || !function->op(previous.ops.back()).isTerminator()) {
-        function->appendBranch(current->second, va - width, leader->second);
+        function->appendBranch(current->second, prevVa, leader->second);
       }
       current = leader;
     }
     site.block = current->second;
     site.address = va;
-    XDEC_TRY_VOID(engine.elaborate(insnAt(index), site));
+    XDEC_TRY_VOID(engine.elaborate(insn, site));
+    prevVa = va;
   }
   function->block(current->second).endVa = end;
   {
     const il::Block& last = function->block(current->second);
     if (last.ops.empty() || !function->op(last.ops.back()).isTerminator()) {
-      function->appendBranch(current->second, end - width, blocks.at(end));
+      function->appendBranch(current->second, prevVa, blocks.at(end));
     }
   }
   function->rebuildEdges();
@@ -140,6 +149,12 @@ class Discovery {
         isTailCall_(isTailCall) {
     const SpecProgram& program = engine_.program();
     width_ = program.insnWidth / 8;
+    minWidth_ = width_;
+    for (const ProgramInsn& rule : program.instructions) {
+      if (rule.widthBytes != 0 && static_cast<unsigned>(rule.widthBytes) < minWidth_) {
+        minWidth_ = static_cast<unsigned>(rule.widthBytes);
+      }
+    }
 
     // Pre-seed with what is already lifted: existing starts are scan
     // boundaries and edge targets, existing extents are honoured (never
@@ -233,6 +248,7 @@ class Discovery {
       }
 
       uint64_t at = start;
+      uint64_t prevVa = start;
       while (true) {
         // Ran into a leader discovered by an earlier scan: this block ends
         // just short of it, with a fall-through edge spelled out in phase two.
@@ -247,33 +263,29 @@ class Discovery {
           break;
         }
         std::array<std::byte, 16> storage{};
-        if (!readWord(at, storage)) {
+        const std::size_t got = readWindow(at, storage);
+        if (got < minWidth_) {
           // Fell off the mapped world mid-block (or the block starts there).
           unresolved_.push_back(start);
           break;
         }
         const DecodedInsn insn =
-            engine_.decode(std::span<const std::byte>{storage}.first(width_), at);
+            engine_.decode(std::span<const std::byte>{storage}.first(got), at);
+        const unsigned step = insn.length != 0 ? insn.length : minWidth_;
         immutableIndirectTargets.clear();
         const InsnFlow flow =
             trackImmutableBranches
                 ? stepAbstract(engine_, insn, blockState, abstractHooks, &abstractScratch)
                 : engine_.probe(insn);
-        at += width_;
+        prevVa = at;
+        at += step;
         if (flow.calls && flow.callTargetKnown &&
             analysis::isProvablyNoreturnTarget(engine_, flow.callTarget, reader_, facts_,
                                                &noreturnCache_)) {
-          // A call that is provably noreturn (via imported symbol OR bounded
-          // static CFG non-termination proof) ends the block right here: its
-          // fall-through is not more of this function, even if another branch
-          // in this function legitimately jumps to `at` (another error block).
           noreturnBlocks_.insert(start);
           break;
         }
         if (flow.calls && trackImmutableBranches) {
-          // Preserve ABI callee-saved registers across calls during speculative
-          // Phase-1 discovery so immutable constants held in x19..x28 survive
-          // across calls (every CFG edge is still proved from scratch by SSA).
           blockState.clearExcept(calleeSavedSlots);
         }
         if (!flow.terminates()) {
@@ -281,10 +293,7 @@ class Discovery {
         }
         std::vector<uint64_t> targets;
         if (coverage_ != nullptr) {
-          targets = coverage_->successors(at - width_);
-          // Elaboration still needs handles for both statically encoded arms.
-          // Arms not taken by the trace are boundary stubs and are removed
-          // from the terminator immediately after elaboration.
+          targets = coverage_->successors(prevVa);
           for (const uint64_t encoded : {flow.target, flow.fallthrough}) {
             if (encoded != 0 &&
                 std::ranges::find(targets, encoded) == targets.end()) {
@@ -294,7 +303,7 @@ class Discovery {
         } else {
           if (flow.kind == FlowKind::Branch && flow.target != 0 &&
               !extents_.contains(flow.target) &&
-              ((isTailCall_ && isTailCall_(at - width_, flow.target)) ||
+              ((isTailCall_ && isTailCall_(prevVa, flow.target)) ||
                isCallOnlyLandingPadTailTarget(flow.target))) {
             tailCalls_[start] = flow.target;
             break;
@@ -304,7 +313,7 @@ class Discovery {
           }
           targets = {flow.target, flow.fallthrough};
           if (flow.kind == FlowKind::IndirectBranch && !immutableIndirectTargets.empty()) {
-            const uint64_t brVa = at - width_;
+            const uint64_t brVa = prevVa;
             for (const uint64_t cand : immutableIndirectTargets) {
               if (cand == 0 || !fence_.contains(cand) || !readable(cand)) {
                 continue;
@@ -353,6 +362,7 @@ class Discovery {
         break;
       }
       extents_[start] = at;
+      lastVa_[start] = prevVa;
     }
   }
 
@@ -388,31 +398,35 @@ class Discovery {
       const uint64_t end = extents_.at(start);
       const il::BlockId block = blocks_.at(start);
       const auto tailIt = tailCalls_.find(start);
-      const uint64_t liftEnd =
-          (tailIt != tailCalls_.end() && end >= start + width_) ? end - width_ : end;
+      const uint64_t tailVa =
+          lastVa_.contains(start) ? lastVa_.at(start) : (end >= width_ ? end - width_ : end);
+      const uint64_t liftEnd = (tailIt != tailCalls_.end() && tailVa >= start) ? tailVa : end;
       site.block = block;
-      for (uint64_t at = start; at < liftEnd; at += width_) {
+      for (uint64_t at = start; at < liftEnd;) {
         std::array<std::byte, 16> storage{};
-        if (!readWord(at, storage)) {
+        const std::size_t got = readWindow(at, storage);
+        if (got < minWidth_) {
           break;  // mapped in phase one; if it vanished, end the block here
         }
         site.address = at;
         const DecodedInsn insn =
-            engine_.decode(std::span<const std::byte>{storage}.first(width_), at);
+            engine_.decode(std::span<const std::byte>{storage}.first(got), at);
+        const unsigned step = insn.length != 0 ? insn.length : minWidth_;
         const InsnFlow flow = engine_.probe(insn);
         if (coverage_ == nullptr && flow.calls && flow.callTargetKnown) {
           const analysis::OutlinedFragment frag = analysis::analyzeOutlinedFragment(
               engine_, flow.callTarget, reader_, facts_, &outlinedCache_);
           if (frag.valid()) {
             XDEC_TRY_VOID(elaborateOutlinedFragment(frag, at, site));
+            at += step;
             continue;
           }
         }
         XDEC_TRY_VOID(engine_.elaborate(insn, site));
+        at += step;
       }
       function_.block(block).endVa = end;
       if (tailIt != tailCalls_.end()) {
-        const uint64_t tailVa = end >= width_ ? end - width_ : end;
         (void)function_.appendCall(
             block, tailVa, function_.constant(il::Type::integer(64), tailIt->second),
             il::Type::integer(64));
@@ -420,7 +434,7 @@ class Discovery {
       }
       const il::Block& built = function_.block(block);
       if (built.ops.empty() || !function_.op(built.ops.back()).isTerminator()) {
-        const uint64_t attributedTo = end >= width_ ? end - width_ : end;
+        const uint64_t attributedTo = tailVa;
         if (noreturnBlocks_.contains(start)) {
           // Proven noreturn call: never fall through even if another block
           // starts at `end`.
@@ -481,7 +495,16 @@ class Discovery {
  private:
   [[nodiscard]] bool readable(uint64_t va) const {
     std::array<std::byte, 16> probe{};
-    return readWord(va, probe).hasValue();
+    return readWindow(va, probe) >= minWidth_;
+  }
+  [[nodiscard]] std::size_t readWindow(uint64_t va, std::span<std::byte, 16> storage) const {
+    if (reader_(va, storage.first(width_)).hasValue()) {
+      return width_;
+    }
+    if (minWidth_ < width_ && reader_(va, storage.first(minWidth_)).hasValue()) {
+      return minWidth_;
+    }
+    return 0;
   }
   [[nodiscard]] Result<void> readWord(uint64_t va, std::span<std::byte, 16> storage) const {
     return reader_(va, storage.first(width_));
@@ -533,12 +556,14 @@ class Discovery {
   LiftRange fence_{};
   const TailCallTargetTest& isTailCall_;
   unsigned width_ = 0;
+  unsigned minWidth_ = 0;
 
   std::set<uint64_t> leaders_;
   std::set<uint64_t> external_;
   std::set<uint64_t> noreturnBlocks_;
   std::map<uint64_t, uint64_t> tailCalls_;
   std::map<uint64_t, uint64_t> extents_;  // block start -> just past its end
+  std::map<uint64_t, uint64_t> lastVa_;   // block start -> VA of its last instruction
   std::map<uint64_t, il::BlockId> blocks_;
   std::set<uint64_t> existing_;           // starts that already have content
   std::vector<uint64_t> unresolved_;

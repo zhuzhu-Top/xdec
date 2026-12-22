@@ -15,6 +15,7 @@ void addExprRoots(const Function& function, const Op& op, std::vector<ExprId>& r
     case OpCode::Store:
     case OpCode::Call:
     case OpCode::Intrinsic:
+    case OpCode::PureIntrinsic:
       roots.insert(roots.end(), operands.begin(), operands.end());
       break;
     case OpCode::WriteReg:

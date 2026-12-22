@@ -91,6 +91,7 @@ const std::unordered_map<std::string_view, BuiltinLowering>& loweringTable() {
       {"unreachable", {Opcode::Unreachable, 0, true}},
       {"intrinsic", {Opcode::Intrinsic, 0, true}},
       {"intrinsic_value", {Opcode::Intrinsic, 0, false}},
+      {"pure_intrinsic", {Opcode::Intrinsic, 1, false}},
       {"unimplemented", {Opcode::Unimplemented, 0, true}},
   };
   return kTable;
@@ -439,6 +440,7 @@ class Compiler {
   Result<ProgramInsn> compileInsn(const InsnDecl& insn) {
     ProgramInsn compiled;
     compiled.name = insn.name;
+    compiled.widthBytes = static_cast<uint8_t>(insn.encoding.width / 8);
 
     unsigned offset = insn.encoding.width;
     for (const EncodingItem& item : insn.encoding.items) {
@@ -761,6 +763,41 @@ class Compiler {
 
       case ExprKind::Call:
         return compileCall(expr);
+
+      case ExprKind::ForLanes: {
+        uint64_t lo = 0;
+        uint64_t hi = 0;
+        if (!evalConstInt(*expr.args[0], lo) || !evalConstInt(*expr.args[1], hi) ||
+            lo >= hi || hi - lo > 64) {
+          return fail(expr.loc, "'for' bounds must be constant integers with 1..64 iterations");
+        }
+        const auto prevName = names_.find(expr.name);
+        const bool hadPrev = prevName != names_.end();
+        const uint16_t prevSlot = hadPrev ? prevName->second : kNoSlot;
+
+        uint16_t acc = kNoSlot;
+        for (uint64_t k = lo; k < hi; ++k) {
+          const uint16_t iterSlot = allocSlot();
+          emit(Insn{Opcode::ConstInt, 0, iterSlot, kNoSlot, kNoSlot, kNoSlot, k});
+          names_[expr.name] = iterSlot;
+          intSlots_.insert(iterSlot);
+
+          XDEC_TRY(const uint16_t laneSlot, compileExpr(*expr.args[2]));
+          if (acc == kNoSlot) {
+            acc = laneSlot;
+          } else {
+            const uint16_t next = allocSlot();
+            emit(Insn{Opcode::Concat, 0, next, laneSlot, acc, kNoSlot, 0});
+            acc = next;
+          }
+        }
+        if (hadPrev) {
+          names_[expr.name] = prevSlot;
+        } else {
+          names_.erase(expr.name);
+        }
+        return acc;
+      }
     }
     return fail(expr.loc, "unhandled expression kind");
   }
@@ -908,7 +945,7 @@ class Compiler {
     // The two variadic builtins take a name first and their arguments after, so
     // they are handled before the uniform path.
     if (lowering.op == Opcode::Intrinsic) {
-      const bool hasResult = expr.name == "intrinsic_value";
+      const bool hasResult = expr.name == "intrinsic_value" || expr.name == "pure_intrinsic";
       const uint32_t name = internString(expr.args[0]->name);
       uint16_t width = kNoSlot;
       std::size_t firstArgument = 1;
@@ -918,7 +955,7 @@ class Compiler {
       }
       XDEC_TRY(const uint16_t base, gatherArguments(expr.args, firstArgument));
       const uint16_t dest = hasResult ? allocSlot() : kNoSlot;
-      emit(Insn{Opcode::Intrinsic, 0, dest, base,
+      emit(Insn{Opcode::Intrinsic, lowering.aux, dest, base,
                 static_cast<uint16_t>(expr.args.size() - firstArgument), width, name});
       return dest;
     }
@@ -968,6 +1005,39 @@ class Compiler {
         return false;
       case ExprKind::Call:
         return isIntCall(expr);
+      case ExprKind::ForLanes:
+        return false;
+    }
+    return false;
+  }
+
+  [[nodiscard]] bool evalConstInt(const Expr& expr, uint64_t& out) const noexcept {
+    if (expr.kind == ExprKind::Integer) {
+      out = expr.integer;
+      return true;
+    }
+    if (expr.kind == ExprKind::Unary && expr.unaryOp == UnaryOp::Negate &&
+        expr.args.size() == 1) {
+      uint64_t v = 0;
+      if (evalConstInt(*expr.args[0], v)) {
+        out = ~v + 1;
+        return true;
+      }
+    }
+    if (expr.kind == ExprKind::Binary && expr.args.size() == 2) {
+      uint64_t a = 0;
+      uint64_t b = 0;
+      if (evalConstInt(*expr.args[0], a) && evalConstInt(*expr.args[1], b)) {
+        switch (expr.binaryOp) {
+          case BinaryOp::Add: out = a + b; return true;
+          case BinaryOp::Sub: out = a - b; return true;
+          case BinaryOp::Mul: out = a * b; return true;
+          case BinaryOp::DivU: if (b != 0) { out = a / b; return true; } return false;
+          case BinaryOp::Shl: if (b < 64) { out = a << b; return true; } return false;
+          case BinaryOp::ShrU: if (b < 64) { out = a >> b; return true; } return false;
+          default: return false;
+        }
+      }
     }
     return false;
   }

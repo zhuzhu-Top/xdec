@@ -473,3 +473,163 @@ TEST_CASE("fairplayd vector coverage rules execute lane-accurate semantics",
     CHECK(out.hi == 0x0c0d0e0f08090a0bULL);
   }
 }
+
+TEST_CASE("AOT long-tail SIMD/FP/Crypto rules lift to PureIntrinsic without truncating CFG",
+          "[spec][vector_fp][longtail]") {
+  // Representative instructions previously falling into `simd_fp_unmodelled`:
+  //   zip1 v0.16b, v1.16b, v2.16b      = 0x4e023820
+  //   sli  v0.2d, v1.2d, #8            = 0x6f485420
+  //   addhn v0.8b, v1.8h, v2.8h        = 0x0e224020
+  //   umlal v0.4s, v1.4h, v2.4h        = 0x2e628020
+  //   smov x0, v1.s[0]                 = 0x4e042c20
+  //   tbl  v0.16b, {v1.16b}, v2.16b    = 0x4e020020
+  //   aese v0.16b, v1.16b              = 0x4e284820
+  //   fmadd d0, d1, d2, d3             = 0x1f420c20
+  const uint32_t words[] = {
+      0x4e023820u,  // zip1
+      0x6f485420u,  // sli
+      0x0e224020u,  // addhn
+      0x2e628020u,  // umlal
+      0x4e042c20u,  // smov
+      0x4e020020u,  // tbl
+      0x4e284820u,  // aese
+      0x1f420c20u,  // fmadd
+  };
+  for (const uint32_t word : words) {
+    CAPTURE(word);
+    xdec::il::Function function = lift(word);
+    bool sawUnimpl = false;
+    bool sawPureOrWrite = false;
+    for (const auto oid : function.block(function.entryBlock()).ops) {
+      const auto code = function.op(oid).code;
+      if (code == xdec::il::OpCode::Unimplemented) {
+        sawUnimpl = true;
+      }
+      if (code == xdec::il::OpCode::PureIntrinsic || code == xdec::il::OpCode::WriteReg) {
+        sawPureOrWrite = true;
+      }
+    }
+    CHECK_FALSE(sawUnimpl);
+    CHECK(sawPureOrWrite);
+  }
+}
+
+TEST_CASE("integer permute, variable shift, insert, add-high-narrow, and zero-compare NEON families",
+          "[spec][vector-fp][coverage]") {
+  CHECK(ruleOf(0x4ec13800) == "neon_zip1");         // zip1 v0.2d, v0.2d, v1.2d
+  CHECK(ruleOf(0x0e403801) == "neon_zip1");         // zip1 v1.4h, v0.4h, v0.4h
+  CHECK(ruleOf(0x4ec17800) == "neon_zip2");         // zip2 v0.2d, v0.2d, v1.2d
+  CHECK(ruleOf(0x0e001821) == "neon_uzp1");         // uzp1 v1.8b, v1.8b, v0.8b
+  CHECK(ruleOf(0x0e005802) == "neon_uzp2");         // uzp2 v2.8b, v0.8b, v0.8b
+  CHECK(ruleOf(0x2ea84400) == "neon_ushl_lanes");   // ushl v0.2s, v0.2s, v8.2s
+  CHECK(ruleOf(0x2e6a4400) == "neon_ushl_lanes");   // ushl v0.4h, v0.4h, v10.4h
+  CHECK(ruleOf(0x2e214400) == "neon_ushl_lanes");   // ushl v0.8b, v0.8b, v1.8b
+  CHECK(ruleOf(0x6ee14400) == "neon_ushl_lanes");   // ushl v0.2d, v0.2d, v1.2d
+  CHECK(ruleOf(0x2f07b7e0) == "neon_bic_imm_16");   // bic v0.4h, #0xff, lsl #8
+  CHECK(ruleOf(0x0f021400) == "neon_orr_imm_32");   // orr v0.2s, #0x40
+  CHECK(ruleOf(0x6f285420) == "neon_sli_lanes");    // sli v0.4s, v1.4s, #8
+  CHECK(ruleOf(0x6f72445f) == "neon_sri_lanes");    // sri v31.2d, v2.2d, #0xe
+  CHECK(ruleOf(0x0ea04020) == "neon_addhn_lanes");  // addhn v0.2s, v1.2d, v0.2d
+  CHECK(ruleOf(0x4ea440c5) == "neon_addhn2_lanes"); // addhn2 v5.4s, v6.2d, v4.2d
+  CHECK(ruleOf(0x0ea0a822) == "neon_cmlt_zero");    // cmlt v2.2s, v1.2s, #0
+  CHECK(ruleOf(0x6ea08870) == "neon_cmge_zero");    // cmge v16.4s, v3.4s, #0
+  CHECK(ruleOf(0x4ea08884) == "neon_cmgt_zero");    // cmgt v4.4s, v4.4s, #0
+  CHECK(ruleOf(0x6ea09884) == "neon_cmle_zero");    // cmle v4.4s, v4.4s, #0
+  CHECK(ruleOf(0x4ee09800) == "neon_cmeq_zero");    // cmeq v0.2d, v0.2d, #0
+  CHECK(ruleOf(0x2ea580c4) == "neon_umlal_lanes");  // umlal v4.2d, v6.2s, v5.2s
+  CHECK(ruleOf(0x6ea580c2) == "neon_umlal2_lanes"); // umlal2 v2.2d, v6.4s, v5.4s
+  CHECK(ruleOf(0x5e180420) == "neon_dup_scalar_d"); // mov d0, v1.d[1]
+  CHECK(ruleOf(0x0e012c0e) == "neon_smov_b");       // smov w14, v0.b[0]
+  CHECK(ruleOf(0x0e617800) == "neon_fcvtl_2d");     // fcvtl v0.2d, v0.2s
+  CHECK(ruleOf(0x4e617802) == "neon_fcvtl2_2d");    // fcvtl2 v2.2d, v0.4s
+  CHECK(ruleOf(0x5e21d808) == "scvtf_simd_scalar"); // scvtf s8, s0
+  CHECK(ruleOf(0x38dff108) == "ldursb32");          // ldursb w8, [x8, #-1]
+  CHECK(ruleOf(0x78dff108) == "ldursh32");          // ldursh w8, [x8, #-1]
+
+  SECTION("ZIP1 interleaves low halves and zeroes high 64 bits on Q=0") {
+    xdec::il::Function zip2d = lift(0x4ec13800);
+    xdec::il::Interpreter i2d{zip2d};
+    i2d.writeRegister(reg(zip2d, "q0"), {0x1111222233334444ULL, 0xdeadbeefdeadbeefULL});
+    i2d.writeRegister(reg(zip2d, "q1"), {0x5555666677778888ULL, 0xcafebabecafebabeULL});
+    REQUIRE(i2d.runBlock(zip2d.entryBlock()).stop == xdec::il::ExecStop::Return);
+    CHECK(i2d.readRegister(reg(zip2d, "q0")) ==
+          xdec::il::ConcreteValue{0x1111222233334444ULL, 0x5555666677778888ULL});
+
+    xdec::il::Function zip4h = lift(0x0e403801);
+    xdec::il::Interpreter i4h{zip4h};
+    i4h.writeRegister(reg(zip4h, "q0"), {0x0004000300020001ULL, 0xffffffffffffffffULL});
+    i4h.writeRegister(reg(zip4h, "q1"), {0xaaaaaaaaaaaaaaaaULL, 0xbbbbbbbbbbbbbbbbULL});
+    REQUIRE(i4h.runBlock(zip4h.entryBlock()).stop == xdec::il::ExecStop::Return);
+    CHECK(i4h.readRegister(reg(zip4h, "q1")) ==
+          xdec::il::ConcreteValue{0x0002000200010001ULL, 0ULL});
+  }
+
+  SECTION("narrow UZP2 extracts odd bytes and zeroes upper 64 bits") {
+    xdec::il::Function uzp = lift(0x0e005802);
+    xdec::il::Interpreter interp{uzp};
+    interp.writeRegister(reg(uzp, "q0"), {0x0807060504030201ULL, 0x9999999999999999ULL});
+    interp.writeRegister(reg(uzp, "q2"), {0ULL, 0xffffffffffffffffULL});
+    REQUIRE(interp.runBlock(uzp.entryBlock()).stop == xdec::il::ExecStop::Return);
+    CHECK(interp.readRegister(reg(uzp, "q2")) ==
+          xdec::il::ConcreteValue{0x0806040208060402ULL, 0ULL});
+  }
+
+  SECTION("USHL shifts left for positive signed byte, right for negative, and zeroes out-of-range") {
+    xdec::il::Function fn = lift(0x2ea84400);
+    xdec::il::Interpreter interp{fn};
+    interp.writeRegister(reg(fn, "q0"), {0x8000001000000003ULL, 0x123456789abcdef0ULL});
+    interp.writeRegister(reg(fn, "q8"), {0x000000fc00000004ULL, 0ULL});
+    REQUIRE(interp.runBlock(fn.entryBlock()).stop == xdec::il::ExecStop::Return);
+    CHECK(interp.readRegister(reg(fn, "q0")) ==
+          xdec::il::ConcreteValue{0x0800000100000030ULL, 0ULL});
+  }
+
+  SECTION("SLI shifts source left and preserves low destination bits in each lane") {
+    xdec::il::Function fn = lift(0x6f285420);
+    xdec::il::Interpreter interp{fn};
+    interp.writeRegister(reg(fn, "q0"), {0x111111aa222222bbULL, 0x333333cc444444ddULL});
+    interp.writeRegister(reg(fn, "q1"), {0xff010203ff040506ULL, 0xff070809ff0a0b0cULL});
+    REQUIRE(interp.runBlock(fn.entryBlock()).stop == xdec::il::ExecStop::Return);
+    CHECK(interp.readRegister(reg(fn, "q0")) ==
+          xdec::il::ConcreteValue{0x010203aa040506bbULL, 0x070809cc0a0b0cddULL});
+  }
+
+  SECTION("ADDHN and ADDHN2 extract high halves of lane sums") {
+    xdec::il::Function lowFn = lift(0x0ea04020);
+    xdec::il::Interpreter low{lowFn};
+    low.writeRegister(reg(lowFn, "q1"), {0x0000000280000000ULL, 0x0000000500000001ULL});
+    low.writeRegister(reg(lowFn, "q0"), {0x0000000180000000ULL, 0x00000003ffffffffULL});
+    REQUIRE(low.runBlock(lowFn.entryBlock()).stop == xdec::il::ExecStop::Return);
+    CHECK(low.readRegister(reg(lowFn, "q0")) ==
+          xdec::il::ConcreteValue{0x0000000900000004ULL, 0ULL});
+
+    xdec::il::Function highFn = lift(0x4ea440c5);
+    xdec::il::Interpreter high{highFn};
+    high.writeRegister(reg(highFn, "q5"), {0xdeadbeefcafebabeULL, 0ULL});
+    high.writeRegister(reg(highFn, "q6"), {0x0000000280000000ULL, 0x0000000500000001ULL});
+    high.writeRegister(reg(highFn, "q4"), {0x0000000180000000ULL, 0x00000003ffffffffULL});
+    REQUIRE(high.runBlock(highFn.entryBlock()).stop == xdec::il::ExecStop::Return);
+    CHECK(high.readRegister(reg(highFn, "q5")) ==
+          xdec::il::ConcreteValue{0xdeadbeefcafebabeULL, 0x0000000900000004ULL});
+  }
+
+  SECTION("signed compare-with-zero handles INT32_MIN, -1, 0, and +1") {
+    const xdec::il::ConcreteValue vecVal{0xffffffff80000000ULL, 0x0000000100000000ULL};
+    {
+      xdec::il::Function fn = lift(0x4ea08884);
+      xdec::il::Interpreter interp{fn};
+      interp.writeRegister(reg(fn, "q4"), vecVal);
+      REQUIRE(interp.runBlock(fn.entryBlock()).stop == xdec::il::ExecStop::Return);
+      CHECK(interp.readRegister(reg(fn, "q4")) ==
+            xdec::il::ConcreteValue{0ULL, 0xffffffff00000000ULL});
+    }
+    {
+      xdec::il::Function fn = lift(0x6ea09884);
+      xdec::il::Interpreter interp{fn};
+      interp.writeRegister(reg(fn, "q4"), vecVal);
+      REQUIRE(interp.runBlock(fn.entryBlock()).stop == xdec::il::ExecStop::Return);
+      CHECK(interp.readRegister(reg(fn, "q4")) ==
+            xdec::il::ConcreteValue{0xffffffffffffffffULL, 0x00000000ffffffffULL});
+    }
+  }
+}

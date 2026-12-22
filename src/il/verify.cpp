@@ -490,6 +490,16 @@ class Verifier {
           error(std::format("op #{} 'intrinsic' has no name", opId.index()), op.va);
         }
         break;
+      case OpCode::PureIntrinsic:
+        if (function_.nameOf(op.payload).empty()) {
+          error(std::format("op #{} 'pure_intrinsic' has no name", opId.index()), op.va);
+        }
+        if (op.type.isVoid()) {
+          error(std::format("op #{} 'pure_intrinsic' must have a non-void result type",
+                            opId.index()),
+                op.va);
+        }
+        break;
       case OpCode::Phi: {
         const std::size_t predecessorCount = function_.block(blockId).predecessors.size();
         if (atLeast(Maturity::Ssa) && operands.size() != predecessorCount) {
