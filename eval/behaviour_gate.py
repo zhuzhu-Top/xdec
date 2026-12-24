@@ -74,6 +74,7 @@ DECOMPILED_FLAGS = [
 SHARED = ["-shared"] if platform.system() == "Windows" else ["-shared", "-fPIC"]
 if platform.system() == "Linux":
     SHARED.append("-Wl,--no-undefined")
+LIBM = [] if platform.system() == "Windows" else ["-lm"]
 SUFFIX = ".dll" if platform.system() == "Windows" else ".so"
 
 # source_jni.c has a real body only under __ANDROID__, and needs nothing from it.
@@ -119,7 +120,8 @@ def build_original(clang: str, work: Path) -> Path:
         run_checked([clang, "-c", *SEMANTICS, *pic, *flags, "-o", objects[-1],
                      str(CORPUS_DIR / source)], f"compiling the original {source}")
     library = work / f"original{SUFFIX}"
-    run_checked([clang, *SHARED, "-o", str(library), *objects], "linking the original corpus")
+    run_checked([clang, *SHARED, "-o", str(library), *objects, *LIBM],
+                "linking the original corpus")
     return library
 
 
@@ -231,7 +233,7 @@ def build_decompiled(clang: str, helpers: Path, case: Case, directory: Path, cor
     library = work / f"{case.name}{SUFFIX}"
     result = subprocess.run(
         [clang, *SEMANTICS, *DECOMPILED_FLAGS, *SHARED, "-I", str(helpers), "-o", str(library),
-         *sources],
+         *sources, *LIBM],
         capture_output=True, text=True, errors="replace",
     )
     if result.returncode != 0:
