@@ -2,7 +2,9 @@
 // unified 3-tool MCP server (`xdec_open` / `xdec_eval` / `xdec_help`).
 #pragma once
 
+#include <atomic>
 #include <cstdint>
+#include <iosfwd>
 #include <memory>
 #include <span>
 #include <string>
@@ -16,6 +18,10 @@ struct JsEvalResult {
   std::string error;
   bool truncated = false;
   std::size_t fullLength = 0;
+  bool timedOut = false;
+  bool cancelled = false;
+  uint64_t elapsedMs = 0;
+  std::string stage;
 };
 
 struct JsOpenResult {
@@ -44,9 +50,15 @@ class JsEngine {
   /// Evaluates JavaScript source in the persistent global scope. Captures
   /// `console.log`/`print` output plus the formatted trailing expression value.
   /// When `timeoutMs > 0`, cancels both C++ `obs::Job` work and JS loops via
-  /// QuickJS's native interrupt handler.
-  [[nodiscard]] JsEvalResult eval(std::string_view code, uint64_t timeoutMs = 30000,
-                                  std::size_t maxOutputBytes = 32768);
+  /// QuickJS's native interrupt handler. If `externalCancel` becomes true
+  /// before or during evaluation, cancels immediately.
+  [[nodiscard]] JsEvalResult eval(std::string_view code, uint64_t timeoutMs = 20000,
+                                  std::size_t maxOutputBytes = 32768,
+                                  const std::atomic<bool>* externalCancel = nullptr);
+
+  /// Requests cancellation of any currently running `eval()` or `runFile()`
+  /// from another thread (e.g. MCP `notifications/cancelled`). Thread-safe.
+  void cancelActive() noexcept;
 
   /// Runs a `.js` script file on disk with `argv` bound to `[scriptPath, args...]`.
   /// When `timeoutMs > 0`, enforces the same interrupt + `obs::Job` deadline as `eval`.
@@ -68,5 +80,9 @@ class JsEngine {
   struct Impl;
   std::unique_ptr<Impl> impl_;
 };
+
+/// Runs the JSON-RPC 2.0 MCP stdio server loop over arbitrary streams (used by
+/// `xdec serve --mcp` and unit tests for `notifications/cancelled` / recovery).
+void runMcpServeStream(JsEngine& engine, std::istream& in, std::ostream& out);
 
 }  // namespace xdec::cli

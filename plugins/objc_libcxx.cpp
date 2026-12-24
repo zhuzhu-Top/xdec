@@ -300,11 +300,35 @@ class ObjcArityTrimPass final : public xdec::pass::FunctionPass {
           }
           if (missingIntArg) {
             if (const auto fp = function.callFpArg(opId, nextFpSlot); fp.has_value()) {
-              updated[idx] = function.cast(
-                  xdec::il::ExprOp::Bitcast,
-                  xdec::il::Type::floating(fp->bits == 32 ? 32 : 64), fp->value);
-              ++nextFpSlot;
-              fpFilled = true;
+              // Ensure every ValueId inside `fp->value` still has a live
+              // defining op before materializing it into the operand list.
+              bool allLive = true;
+              std::vector<xdec::il::ExprId> checkStack{fp->value};
+              while (!checkStack.empty()) {
+                const xdec::il::ExprId cur = checkStack.back();
+                checkStack.pop_back();
+                if (!cur.valid()) continue;
+                const xdec::il::Expr& ce = function.expr(cur);
+                if (ce.op == xdec::il::ExprOp::Value) {
+                  const xdec::il::ValueId vid{static_cast<uint32_t>(ce.immediate)};
+                  if (!function.hasValue(vid) || !function.hasOp(function.value(vid).definition)) {
+                    allLive = false;
+                    break;
+                  }
+                } else {
+                  for (unsigned ci = 0; ci < ce.operandCount; ++ci) {
+                    checkStack.push_back(ce.operands[ci]);
+                  }
+                }
+              }
+              if (allLive) {
+                updated[idx] = function.cast(
+                    xdec::il::ExprOp::Bitcast,
+                    xdec::il::Type::floating(fp->bits == 32 ? 32 : 64), fp->value);
+                function.setCallFpArg(opId, nextFpSlot, xdec::il::ExprId{}, 0);
+                ++nextFpSlot;
+                fpFilled = true;
+              }
             }
           }
         }
@@ -438,6 +462,16 @@ class ObjcArcElidePass final : public xdec::pass::FunctionPass {
         if (touched) {
           function.setOperands(opId, rewritten);
         }
+        if (op.code == xdec::il::OpCode::Call && function.hasCallFpArgs(opId)) {
+          for (unsigned slot = 0; slot < 8; ++slot) {
+            if (const auto fp = function.callFpArg(opId, slot); fp.has_value()) {
+              const xdec::il::ExprId next = resolveExpr(resolveExpr, fp->value);
+              if (next != fp->value) {
+                function.setCallFpArg(opId, slot, next, fp->bits);
+              }
+            }
+          }
+        }
       }
     }
 
@@ -484,8 +518,16 @@ class ObjcArcElidePass final : public xdec::pass::FunctionPass {
       };
       for (const xdec::il::BlockId b : function.blockHandles()) {
         for (const xdec::il::OpId o : function.block(b).ops) {
-          for (const xdec::il::ExprId operand : function.operands(function.op(o))) {
+          const xdec::il::Op& op = function.op(o);
+          for (const xdec::il::ExprId operand : function.operands(op)) {
             markExpr(operand);
+          }
+          if (op.code == xdec::il::OpCode::Call && function.hasCallFpArgs(o)) {
+            for (unsigned slot = 0; slot < 8; ++slot) {
+              if (const auto fp = function.callFpArg(o, slot); fp.has_value()) {
+                markExpr(fp->value);
+              }
+            }
           }
         }
       }

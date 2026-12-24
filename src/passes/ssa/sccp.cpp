@@ -15,6 +15,7 @@
 #include "xdec/analysis/predicate.h"
 #include "xdec/il/ceval.h"
 #include "xdec/il/function.h"
+#include "xdec/obs/job.h"
 #include "xdec/support/bits.h"
 
 namespace xdec::passes {
@@ -31,9 +32,46 @@ struct Cell {
   [[nodiscard]] static Cell overdefined() { return {Kind::Overdefined, 0}; }
 };
 
-/// Bounded map from hash-consed `ExprId::index()` to a proven constant value
-/// holding along a CFG edge or on entry to a basic block.
-using FactMap = std::unordered_map<uint32_t, uint64_t>;
+/// Compact sorted vector mapping hash-consed `ExprId::index()` to a proven
+/// constant value holding along a CFG edge or on entry to a basic block.
+/// Bounded to <= 64 entries: contiguous storage avoids millions of
+/// `std::unordered_map` node heap allocations on large CFGs and makes
+/// `combineFacts` / `intersectFactsInPlace` fast linear sorted merges.
+struct FactMap {
+  using Entry = std::pair<uint32_t, uint64_t>;
+  std::vector<Entry> entries;
+
+  [[nodiscard]] bool empty() const noexcept { return entries.empty(); }
+  [[nodiscard]] std::size_t size() const noexcept { return entries.size(); }
+  void clear() noexcept { entries.clear(); }
+  [[nodiscard]] auto begin() const noexcept { return entries.begin(); }
+  [[nodiscard]] auto end() const noexcept { return entries.end(); }
+  [[nodiscard]] bool operator==(const FactMap& o) const noexcept { return entries == o.entries; }
+
+  [[nodiscard]] auto find(uint32_t key) const noexcept {
+    if (entries.size() <= 12) {
+      for (auto it = entries.begin(); it != entries.end(); ++it) {
+        if (it->first == key) return it;
+        if (it->first > key) return entries.end();
+      }
+      return entries.end();
+    }
+    const auto it = std::lower_bound(
+        entries.begin(), entries.end(), key,
+        [](const Entry& e, uint32_t k) noexcept { return e.first < k; });
+    return (it != entries.end() && it->first == key) ? it : entries.end();
+  }
+
+  void emplace(uint32_t key, uint64_t val) {
+    const auto it = std::lower_bound(
+        entries.begin(), entries.end(), key,
+        [](const Entry& e, uint32_t k) noexcept { return e.first < k; });
+    if (it != entries.end() && it->first == key) {
+      return;  // match unordered_map::emplace (keep existing on collision)
+    }
+    entries.emplace(it, key, val);
+  }
+};
 
 /// Predicate-aware Wegman-Zadeck sparse conditional constant propagation over
 /// the SSA value graph, specialised to the tree IR.
@@ -142,12 +180,24 @@ class Sccp {
     if (base.empty()) {
       return extra;
     }
-    FactMap out = extra;
-    for (const auto& [k, v] : base) {
-      if (out.size() >= kMaxFacts) {
-        break;
+    // Sorted merge (`extra` wins on key collisions, matching `out = extra; out.emplace(base)`).
+    FactMap out;
+    out.entries.reserve(std::min<std::size_t>(kMaxFacts, base.size() + extra.size()));
+    std::size_t bi = 0, ei = 0;
+    while ((bi < base.entries.size() || ei < extra.entries.size()) &&
+           out.entries.size() < kMaxFacts) {
+      if (ei == extra.entries.size()) {
+        out.entries.push_back(base.entries[bi++]);
+      } else if (bi == base.entries.size()) {
+        out.entries.push_back(extra.entries[ei++]);
+      } else if (extra.entries[ei].first < base.entries[bi].first) {
+        out.entries.push_back(extra.entries[ei++]);
+      } else if (base.entries[bi].first < extra.entries[ei].first) {
+        out.entries.push_back(base.entries[bi++]);
+      } else {
+        out.entries.push_back(extra.entries[ei++]);
+        ++bi;
       }
-      out.emplace(k, v);
     }
     return out;
   }
@@ -161,16 +211,21 @@ class Sccp {
       dst.clear();
       return true;
     }
-    bool shrank = false;
-    for (auto it = dst.begin(); it != dst.end();) {
-      const auto found = other.find(it->first);
-      if (found == other.end() || found->second != it->second) {
-        it = dst.erase(it);
-        shrank = true;
-      } else {
-        ++it;
+    std::size_t write = 0;
+    std::size_t oi = 0;
+    const auto& oe = other.entries;
+    for (std::size_t di = 0; di < dst.entries.size(); ++di) {
+      const auto& d = dst.entries[di];
+      while (oi < oe.size() && oe[oi].first < d.first) {
+        ++oi;
+      }
+      if (oi < oe.size() && oe[oi].first == d.first && oe[oi].second == d.second) {
+        dst.entries[write++] = d;
+        ++oi;
       }
     }
+    const bool shrank = write < dst.entries.size();
+    dst.entries.resize(write);
     return shrank;
   }
 
@@ -703,9 +758,13 @@ class Sccp {
       if (!newEdgeFacts.empty()) {
         edgeFacts_.emplace(ek, std::move(newEdgeFacts));
       }
-      edgeIncoming_.emplace(ek, incoming);
+      if (!incoming.empty()) {
+        edgeIncoming_.emplace(ek, incoming);
+      }
       if (blockFactsInit_[to.index()] == 0) {
-        blockFacts_[to.index()] = incoming;
+        if (!incoming.empty()) {
+          blockFacts_[to.index()] = incoming;
+        }
         blockFactsInit_[to.index()] = 1;
       } else if (intersectFactsInPlace(blockFacts_[to.index()], incoming)) {
         onBlockFactsShrank(to);
@@ -731,7 +790,11 @@ class Sccp {
   }
 
   void drain() {
+    std::size_t steps = 0;
     while (!cfgWork_.empty() || !ssaWork_.empty()) {
+      if ((steps++ & 4095u) == 0) {
+        obs::checkpoint("sccp");
+      }
       if (!cfgWork_.empty()) {
         const auto [from, to] = cfgWork_.back();
         cfgWork_.pop_back();

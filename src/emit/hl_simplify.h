@@ -16,6 +16,9 @@
 // harmless. A language without C's implicit conversions passes none.
 #pragma once
 
+#include <string>
+#include <unordered_map>
+
 #include "xdec/emit/ast.h"
 
 namespace xdec::emit {
@@ -23,5 +26,16 @@ namespace xdec::emit {
 class HlTypeEnv;
 
 void simplifyHlAst(HlFunction& fn, const HlTypeEnv* types = nullptr);
+
+/// Post-transform temporary cleanup (runs after `hlTransforms`, before final
+/// rendering & declaration emission):
+///   1. Converts dead call/ObjC-message assignments `tN = call(...);` (where
+///      `tN` is never read) into plain expression statements `call(...);`.
+///   2. Coalesces plain scalar/pointer temporaries (`tN`) with provably
+///      disjoint live ranges and identical C declaration types into the lowest
+///      available `tK` slot of that exact type, dramatically shrinking temp
+///      declarations while preserving exact evaluation semantics.
+void cleanupHlTemps(HlFunction& fn,
+                    const std::unordered_map<std::string, std::string>& plainTempTypes);
 
 }  // namespace xdec::emit

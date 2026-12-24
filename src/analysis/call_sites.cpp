@@ -3,6 +3,8 @@
 #include <algorithm>
 #include <unordered_map>
 
+#include "xdec/obs/job.h"
+
 namespace xdec::analysis {
 
 CallSiteIndex CallSiteIndex::build(const spec::SpecEngine& engine,
@@ -13,9 +15,15 @@ CallSiteIndex CallSiteIndex::build(const spec::SpecEngine& engine,
   if (wordBytes == 0) {
     return index;
   }
+  obs::checkpoint("call-sites");
+  obs::reportProgress("call-sites", "indexing direct call sites across executable code");
+  std::size_t insnCount = 0;
   for (const CodeSpan& span : code) {
     std::size_t offset = 0;
     while (offset < span.bytes.size()) {
+      if ((insnCount++ & 4095u) == 0) {
+        obs::checkpoint("call-sites");
+      }
       const uint64_t va = span.va + offset;
       const spec::DecodedInsn insn = engine.decode(span.bytes.subspan(offset), va);
       const std::size_t length = insn.length != 0 ? insn.length : wordBytes;

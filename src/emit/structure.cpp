@@ -11,6 +11,7 @@
 
 #include "xdec/analysis/dispatcher_shape.h"
 #include "xdec/analysis/guard_cascade.h"
+#include "xdec/obs/job.h"
 
 namespace xdec::emit {
 
@@ -19,7 +20,7 @@ namespace {
 // visits each of its blocks once), but bounded so a function whose branches
 // mostly fail to structure cannot cascade into unbounded backtracking.
 constexpr std::size_t kBudgetPerBlock = 200;
-constexpr std::size_t kMaxSpeculationBudget = 1'000'000;
+constexpr std::size_t kMaxSpeculationBudget = 200'000;
 }  // namespace
 
 Structurizer::Structurizer(const il::Function& function,
@@ -70,6 +71,7 @@ StructuredFunction Structurizer::run() {
   // pattern serves that not at all while permanently costing the branch above it
   // the chance to absorb the block into a guard or an arm.
   for (const il::BlockId blockId : dominators_.rpo()) {
+    obs::checkpoint("structure");
     if (emitted_.contains(blockId) || !holdsAPattern(blockId)) {
       continue;
     }
@@ -80,6 +82,7 @@ StructuredFunction Structurizer::run() {
   // nothing else wanted.
   oneSidedEnabled_ = true;
   for (const il::BlockId blockId : dominators_.rpo()) {
+    obs::checkpoint("structure");
     if (emitted_.contains(blockId)) {
       continue;
     }
@@ -246,7 +249,11 @@ StructuredFunction Structurizer::run() {
 StmtPtr Structurizer::emitRegion(il::BlockId cur, il::BlockId stop,
                                  unsigned depth) {
   auto seq = Stmt::make(StmtKind::Sequence);
+  std::size_t steps = 0;
   while (cur.valid() && cur != stop) {
+    if ((steps++ & 63u) == 0) {
+      obs::checkpoint("structure");
+    }
     if (emitted_.contains(cur)) {
       // Where this region goes next is a block some other region already owns.
       // The edge is real and has to be said out loud: stopping the sequence here

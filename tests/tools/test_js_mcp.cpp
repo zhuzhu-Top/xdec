@@ -1,11 +1,19 @@
 #include <catch2/catch_test_macros.hpp>
 
 #include <chrono>
+#include <condition_variable>
 #include <cstdint>
+#include <cstring>
+#include <deque>
 #include <filesystem>
 #include <fstream>
+#include <istream>
+#include <mutex>
+#include <ostream>
 #include <sstream>
+#include <streambuf>
 #include <string>
+#include <thread>
 #include <vector>
 
 #include "tools/cli/js_engine.h"
@@ -15,6 +23,7 @@ using xdec::cli::JsEngine;
 using xdec::cli::JsEvalResult;
 using xdec::cli::McpReadStatus;
 using xdec::cli::readMcpJsonMessage;
+using xdec::cli::runMcpServeStream;
 
 namespace {
 
@@ -252,4 +261,378 @@ TEST_CASE("MCP framing rejects oversized or malformed Content-Length without cra
     CHECK_FALSE(cl);
     CHECK(payload == "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"ping\"}");
   }
+}
+
+namespace {
+
+// Minimal valid 64-bit AArch64 Mach-O with:
+//   - __TEXT segment at VA 0x100000000 (size 0x1000)
+//     - __text section at 0x100000400 (0x20 bytes):
+//         0x100000400 (func1): add x0, x0, #1; add x0, x0, #2; b 0x100000410; nop
+//         0x100000410 (func2): add x0, x0, x1; ret
+//     - __cstring section at 0x100000420 (0x20 bytes): "hello_xdec\0other_str\0"
+//   - LC_FUNCTION_STARTS at file offset 0x500 encoding [0x100000400, 0x100000410]
+[[nodiscard]] std::vector<uint8_t> makeTinyAarch64MachO() {
+  std::vector<uint8_t> buf(0x600, 0);
+  auto put32 = [&](std::size_t off, uint32_t v) {
+    for (std::size_t i = 0; i < 4; ++i) buf[off + i] = static_cast<uint8_t>((v >> (i * 8)) & 0xffu);
+  };
+  auto put64 = [&](std::size_t off, uint64_t v) {
+    for (std::size_t i = 0; i < 8; ++i) buf[off + i] = static_cast<uint8_t>((v >> (i * 8)) & 0xffu);
+  };
+  auto putStr = [&](std::size_t off, const char* s) {
+    for (std::size_t i = 0; s[i] != '\0'; ++i) buf[off + i] = static_cast<uint8_t>(s[i]);
+  };
+
+  // mach_header_64 (32 bytes)
+  put32(0, 0xfeedfacfu);   // MH_MAGIC_64
+  put32(4, 0x0100000cu);   // CPU_TYPE_ARM64
+  put32(8, 0);             // CPU_SUBTYPE_ARM64_ALL
+  put32(12, 2);            // MH_EXECUTE
+  put32(16, 2);            // ncmds: LC_SEGMENT_64 + LC_FUNCTION_STARTS
+  const uint32_t segCmdSize = 72u + 2u * 80u;
+  const uint32_t fnStartsCmdSize = 16u;
+  put32(20, segCmdSize + fnStartsCmdSize);
+
+  // LC_SEGMENT_64 (__TEXT) at offset 32
+  std::size_t off = 32;
+  put32(off + 0, 0x19u);             // LC_SEGMENT_64
+  put32(off + 4, segCmdSize);
+  putStr(off + 8, "__TEXT");
+  put64(off + 24, 0x100000000ULL);   // vmaddr
+  put64(off + 32, 0x600ULL);         // vmsize
+  put64(off + 40, 0ULL);             // fileoff
+  put64(off + 48, 0x600ULL);         // filesize
+  put32(off + 56, 5);                // maxprot R|X
+  put32(off + 60, 5);                // initprot R|X
+  put32(off + 64, 2);                // nsects
+
+  // Section 0: __TEXT,__text
+  std::size_t s0 = off + 72;
+  putStr(s0 + 0, "__text");
+  putStr(s0 + 16, "__TEXT");
+  put64(s0 + 32, 0x100000400ULL);    // addr
+  put64(s0 + 40, 0x20ULL);           // size
+  put32(s0 + 48, 0x400u);            // offset
+  put32(s0 + 64, 0x80000400u);       // S_ATTR_PURE_INSTRUCTIONS | S_ATTR_SOME_INSTRUCTIONS
+
+  // Section 1: __TEXT,__cstring
+  std::size_t s1 = s0 + 80;
+  putStr(s1 + 0, "__cstring");
+  putStr(s1 + 16, "__TEXT");
+  put64(s1 + 32, 0x100000420ULL);    // addr
+  put64(s1 + 40, 0x20ULL);           // size
+  put32(s1 + 48, 0x420u);            // offset
+  put32(s1 + 64, 0x2u);              // S_CSTRING_LITERALS
+
+  // LC_FUNCTION_STARTS at off + segCmdSize
+  std::size_t fc = off + segCmdSize;
+  put32(fc + 0, 0x26u);              // LC_FUNCTION_STARTS
+  put32(fc + 4, fnStartsCmdSize);
+  put32(fc + 8, 0x500u);             // dataoff
+  put32(fc + 12, 4u);                // datasize
+
+  // Code at 0x400 (func1: 0x100000400..0x100000410)
+  put32(0x400, 0x91000400u);         // add x0, x0, #1
+  put32(0x404, 0x91000800u);         // add x0, x0, #2
+  put32(0x408, 0x14000002u);         // b +8 -> 0x100000410 (tail call to func2)
+  put32(0x40c, 0xd503201fu);         // nop
+  // Code at 0x410 (func2: 0x100000410..0x100000418)
+  put32(0x410, 0x8b010000u);         // add x0, x0, x1
+  put32(0x414, 0xd65f03c0u);         // ret
+
+  // Strings at 0x420
+  const char cstrs[] = "hello_xdec\0other_str\0";
+  for (std::size_t i = 0; i < sizeof(cstrs); ++i) {
+    buf[0x420 + i] = static_cast<uint8_t>(cstrs[i]);
+  }
+
+  // ULEB128 function starts at 0x500: delta 0x400 (0x80 0x08), delta 0x10 (0x10), terminator 0x00
+  buf[0x500] = 0x80u;
+  buf[0x501] = 0x08u;
+  buf[0x502] = 0x10u;
+  buf[0x503] = 0x00u;
+  return buf;
+}
+
+class BlockingPipeBuf final : public std::streambuf {
+ public:
+  void push(std::string_view s) {
+    {
+      std::lock_guard<std::mutex> lock(mu_);
+      for (const char c : s) q_.push_back(c);
+    }
+    cv_.notify_one();
+  }
+
+  void close() {
+    {
+      std::lock_guard<std::mutex> lock(mu_);
+      closed_ = true;
+    }
+    cv_.notify_all();
+  }
+
+ protected:
+  int_type underflow() override {
+    std::unique_lock<std::mutex> lock(mu_);
+    cv_.wait(lock, [&] { return !q_.empty() || closed_; });
+    if (q_.empty()) return traits_type::eof();
+    ch_ = q_.front();
+    q_.pop_front();
+    setg(&ch_, &ch_, &ch_ + 1);
+    return traits_type::to_int_type(ch_);
+  }
+
+ private:
+  std::mutex mu_;
+  std::condition_variable cv_;
+  std::deque<char> q_;
+  bool closed_ = false;
+  char ch_ = 0;
+};
+
+class NotifyingOutBuf final : public std::streambuf {
+ public:
+  std::string readLineWithTimeout(std::chrono::milliseconds timeout) {
+    std::unique_lock<std::mutex> lock(mu_);
+    if (!cv_.wait_for(lock, timeout, [&] { return !lines_.empty(); })) {
+      return {};
+    }
+    std::string line = std::move(lines_.front());
+    lines_.pop_front();
+    return line;
+  }
+
+ protected:
+  int_type overflow(int_type c) override {
+    if (c == traits_type::eof()) return traits_type::not_eof(c);
+    const char ch = static_cast<char>(c);
+    if (ch == '\n') {
+      {
+        std::lock_guard<std::mutex> lock(mu_);
+        lines_.push_back(std::move(cur_));
+        cur_.clear();
+      }
+      cv_.notify_one();
+    } else {
+      cur_.push_back(ch);
+    }
+    return c;
+  }
+
+ private:
+  std::mutex mu_;
+  std::condition_variable cv_;
+  std::string cur_;
+  std::deque<std::string> lines_;
+};
+
+}  // namespace
+
+TEST_CASE("Mach-O functionAt/sectionAt/resolve_enclosing, scoped xrefs, and zero-copy strings",
+          "[tools][js]") {
+  TempFile machoFile("xdec_test_tiny_macho");
+  {
+    const auto bytes = makeTinyAarch64MachO();
+    std::ofstream out(machoFile.path, std::ios::binary);
+    out.write(reinterpret_cast<const char*>(bytes.data()),
+              static_cast<std::streamsize>(bytes.size()));
+  }
+
+  JsEngine engine;
+  const auto opened = engine.openTarget(machoFile.path.string(), "m");
+  INFO(opened.error);
+  REQUIRE(opened.ok);
+
+  const JsEvalResult res = engine.eval(R"JS(
+    var sec = img.sectionAt(0x100000404);
+    var badSec = img.sectionAt(0xdeadbeef);
+    var fn = img.functionAt(0x100000404);
+    var out = img.decompile(0x100000404, { resolve_enclosing: true });
+    var fencedMid = img.decompile(0x100000404, { max_span: 0x10 });
+    var strs = img.strings("hello", { section: "__cstring", min_len: 4, limit: 10 });
+    var xrefs = img.xrefs(0x100000410, { start: 0x100000400, end: 0x100000410, limit: 5 });
+    var badRangeErr = "";
+    try { img.xrefs(0x100000410, { start: 0x100000410, end: 0x100000400 }); }
+    catch (e) { badRangeErr = String(e); }
+    var badSecErr = "";
+    try { img.strings("x", { section: "__nonexistent" }); }
+    catch (e) { badSecErr = String(e); }
+    JSON.stringify({
+      sec_name: sec ? sec.name : null,
+      sec_code: sec ? sec.code : null,
+      bad_sec: badSec,
+      fn_start: fn ? hex(fn.start) : null,
+      fn_end: fn ? hex(fn.end) : null,
+      fn_size: fn ? fn.size : null,
+      fn_source: fn ? fn.source : null,
+      entry: hex(out.entry_va),
+      has_tailcall: out.c_text.indexOf("sub_100000410") !== -1,
+      fenced_ok: fencedMid.c_text.length > 0,
+      str0: strs.length > 0 ? strs[0].text : null,
+      xref_count: xrefs.length,
+      xref0_from: xrefs.length > 0 ? hex(xrefs[0].from_va) : null,
+      xref0_func: xrefs.length > 0 ? xrefs[0].func_name : null,
+      badRangeErr: badRangeErr.indexOf("strictly greater") !== -1,
+      badSecErr: badSecErr.indexOf("__nonexistent") !== -1,
+    });
+  )JS");
+  INFO(res.error);
+  REQUIRE(res.ok);
+  CHECK(res.output.find("\"sec_name\":\"__text\"") != std::string::npos);
+  CHECK(res.output.find("\"sec_code\":true") != std::string::npos);
+  CHECK(res.output.find("\"bad_sec\":null") != std::string::npos);
+  CHECK(res.output.find("\"fn_start\":\"0x100000400\"") != std::string::npos);
+  CHECK(res.output.find("\"fn_end\":\"0x100000410\"") != std::string::npos);
+  CHECK(res.output.find("\"fn_size\":16") != std::string::npos);
+  CHECK(res.output.find("\"fn_source\":\"function_starts\"") != std::string::npos);
+  CHECK(res.output.find("\"entry\":\"0x100000400\"") != std::string::npos);
+  CHECK(res.output.find("\"has_tailcall\":true") != std::string::npos);
+  CHECK(res.output.find("\"fenced_ok\":true") != std::string::npos);
+  CHECK(res.output.find("\"str0\":\"hello_xdec\"") != std::string::npos);
+  CHECK(res.output.find("\"xref_count\":1") != std::string::npos);
+  CHECK(res.output.find("\"xref0_from\":\"0x100000408\"") != std::string::npos);
+  CHECK(res.output.find("\"xref0_func\":\"sub_100000400\"") != std::string::npos);
+  CHECK(res.output.find("\"badRangeErr\":true") != std::string::npos);
+  CHECK(res.output.find("\"badSecErr\":true") != std::string::npos);
+}
+
+TEST_CASE("JsEngine xrefs fails fast on unscoped >64 MiB code and succeeds when scoped",
+          "[tools][js]") {
+  TempFile bigElf("xdec_test_big_rx.so");
+  {
+    auto hdr = makeTinyAarch64Elf();
+    constexpr uint64_t kBigSize = 65ULL * 1024ULL * 1024ULL;
+    auto put64 = [&](std::size_t off, uint64_t v) {
+      for (std::size_t i = 0; i < 8; ++i) hdr[off + i] = static_cast<uint8_t>((v >> (i * 8)) & 0xffu);
+    };
+    put64(64 + 32, kBigSize);  // p_filesz
+    put64(64 + 40, kBigSize);  // p_memsz
+    std::ofstream out(bigElf.path, std::ios::binary);
+    out.write(reinterpret_cast<const char*>(hdr.data()),
+              static_cast<std::streamsize>(hdr.size()));
+    out.seekp(static_cast<std::streamoff>(kBigSize - 1));
+    const char zero = 0;
+    out.write(&zero, 1);
+  }
+
+  JsEngine engine;
+  const auto opened = engine.openTarget(bigElf.path.string());
+  INFO(opened.error);
+  REQUIRE(opened.ok);
+
+  const JsEvalResult res = engine.eval(R"JS(
+    var unscopedErr = "";
+    try { img.xrefs(0x1000); } catch (e) { unscopedErr = String(e); }
+    var scoped = img.xrefs(0x1000, { start: 0x1000, end: 0x1020, limit: 5 });
+    JSON.stringify({
+      failedFast: unscopedErr.indexOf("64 MiB") !== -1,
+      scopedIsArray: Array.isArray(scoped),
+    });
+  )JS");
+  INFO(res.error);
+  REQUIRE(res.ok);
+  CHECK(res.output.find("\"failedFast\":true") != std::string::npos);
+  CHECK(res.output.find("\"scopedIsArray\":true") != std::string::npos);
+}
+
+TEST_CASE("JsEngine timeout preserves partial output and keeps persistent session healthy",
+          "[tools][js]") {
+  JsEngine engine;
+  REQUIRE(engine.eval("var keep = 41;").ok);
+
+  const JsEvalResult timed = engine.eval(R"JS(
+    console.log("partial_before_timeout");
+    while (true) {}
+  )JS", /*timeoutMs=*/80);
+  CHECK_FALSE(timed.ok);
+  CHECK(timed.timedOut);
+  CHECK(timed.output.find("partial_before_timeout") != std::string::npos);
+  CHECK(timed.error.find("TimeoutError") != std::string::npos);
+
+  const JsEvalResult after = engine.eval("keep + 1");
+  INFO(after.error);
+  REQUIRE(after.ok);
+  CHECK(after.output.find("42") != std::string::npos);
+}
+
+TEST_CASE("MCP server processes ping and notifications/cancelled while eval is running",
+          "[tools][mcp]") {
+  BlockingPipeBuf inBuf;
+  NotifyingOutBuf outBuf;
+  std::istream in(&inBuf);
+  std::ostream out(&outBuf);
+
+  JsEngine engine;
+  std::thread server([&] { runMcpServeStream(engine, in, out); });
+
+  // Start an unbounded JS loop in request 10.
+  inBuf.push(
+      "{\"jsonrpc\":\"2.0\",\"id\":10,\"method\":\"tools/call\","
+      "\"params\":{\"name\":\"xdec_eval\",\"arguments\":{\"code\":\"while(true){}\",\"timeout_ms\":0}}}\n");
+
+  // Ping (id 11) must answer immediately while request 10 is still running.
+  inBuf.push("{\"jsonrpc\":\"2.0\",\"id\":11,\"method\":\"ping\"}\n");
+  const std::string pingLine = outBuf.readLineWithTimeout(std::chrono::milliseconds{2000});
+  REQUIRE(!pingLine.empty());
+  CHECK(pingLine.find("\"id\":11") != std::string::npos);
+
+  // Cancel request 10 via MCP notifications/cancelled.
+  inBuf.push(
+      "{\"jsonrpc\":\"2.0\",\"method\":\"notifications/cancelled\","
+      "\"params\":{\"requestId\":10,\"reason\":\"client cancelled\"}}\n");
+  const std::string cancelResp = outBuf.readLineWithTimeout(std::chrono::milliseconds{2000});
+  REQUIRE(!cancelResp.empty());
+  CHECK(cancelResp.find("\"id\":10") != std::string::npos);
+  CHECK(cancelResp.find("CancelledError") != std::string::npos);
+
+  // Subsequent eval (id 12) must succeed on the exact same warm session.
+  inBuf.push(
+      "{\"jsonrpc\":\"2.0\",\"id\":12,\"method\":\"tools/call\","
+      "\"params\":{\"name\":\"xdec_eval\",\"arguments\":{\"code\":\"21 * 2\"}}}\n");
+  const std::string nextResp = outBuf.readLineWithTimeout(std::chrono::milliseconds{2000});
+  REQUIRE(!nextResp.empty());
+  CHECK(nextResp.find("\"id\":12") != std::string::npos);
+  CHECK(nextResp.find("42") != std::string::npos);
+
+  inBuf.close();
+  server.join();
+}
+
+TEST_CASE("JsEngine out.exec seeds default scratch stack for stack-frame prologues",
+          "[tools][js]") {
+  TempFile elfFile("xdec_test_stack_exec.so");
+  {
+    auto elf = makeTinyAarch64Elf();
+    auto put32 = [&](std::size_t off, uint32_t v) {
+      for (std::size_t i = 0; i < 4; ++i) {
+        elf[off + i] = static_cast<uint8_t>((v >> (i * 8)) & 0xffu);
+      }
+    };
+    // Function at 0x1000 with standard AArch64 prologue/epilogue:
+    //   stp x29, x30, [sp, #-16]!   (0xa9bf7bfd)
+    //   add x0, x0, x1              (0x8b010000)
+    //   ldp x29, x30, [sp], #16     (0xa8c17bfd)
+    //   ret                         (0xd65f03c0)
+    put32(0x1000, 0xa9bf7bfdu);
+    put32(0x1004, 0x8b010000u);
+    put32(0x1008, 0xa8c17bfdu);
+    put32(0x100c, 0xd65f03c0u);
+    std::ofstream out(elfFile.path, std::ios::binary);
+    out.write(reinterpret_cast<const char*>(elf.data()),
+              static_cast<std::streamsize>(elf.size()));
+  }
+
+  JsEngine engine;
+  REQUIRE(engine.openTarget(elfFile.path.string()).ok);
+  const JsEvalResult res = engine.eval(R"JS(
+    var out = img.decompile(0x1000);
+    var r = out.exec({ args: [19, 23] });
+    JSON.stringify({ stop: r.stop, ret: Number(r.ret) });
+  )JS");
+  INFO(res.error);
+  REQUIRE(res.ok);
+  CHECK(res.output.find("\"stop\":\"return\"") != std::string::npos);
+  CHECK(res.output.find("\"ret\":42") != std::string::npos);
 }

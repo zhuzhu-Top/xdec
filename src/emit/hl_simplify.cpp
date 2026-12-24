@@ -2,6 +2,10 @@
 #include "hl_goto_elim.h"
 #include "hl_types.h"
 
+#include <algorithm>
+#include <cctype>
+#include <limits>
+#include <queue>
 #include <string>
 #include <string_view>
 #include <unordered_map>
@@ -742,6 +746,434 @@ void simplifyHlAst(HlFunction& fn, const HlTypeEnv* types) {
     std::unordered_set<std::string_view> usedLabels;
     collectReferencedLabels(fn.body.get(), usedLabels);
     pruneUnusedLabels(*fn.body, usedLabels, strippedGotoTargets);
+  }
+}
+
+namespace {
+
+[[nodiscard]] bool isSideEffectCallExpr(const HlExpr* e) noexcept {
+  return e != nullptr && (e->kind == HlExprKind::Call || e->kind == HlExprKind::ObjcMsg);
+}
+
+void scanRawTokens(std::string_view raw, std::unordered_set<std::string>& out) {
+  const std::size_t n = raw.size();
+  std::size_t i = 0;
+  while (i < n) {
+    const unsigned char c = static_cast<unsigned char>(raw[i]);
+    if (std::isalpha(c) || c == '_') {
+      const std::size_t start = i++;
+      while (i < n && (std::isalnum(static_cast<unsigned char>(raw[i])) || raw[i] == '_')) {
+        ++i;
+      }
+      out.emplace(raw.substr(start, i - start));
+    } else {
+      ++i;
+    }
+  }
+}
+
+void collectReadsAndRawInExpr(const HlExpr* e, std::unordered_map<std::string, std::size_t>& reads,
+                              std::unordered_set<std::string>& rawRefs,
+                              std::unordered_set<std::string>& addrTaken, unsigned depth = 0) {
+  if (e == nullptr || depth >= kMaxSimplifyDepth) {
+    return;
+  }
+  const unsigned next = depth + 1;
+  if (e->kind == HlExprKind::Var) {
+    ++reads[e->text];
+    return;
+  }
+  if (e->kind == HlExprKind::Raw) {
+    std::unordered_set<std::string> toks;
+    scanRawTokens(e->text, toks);
+    for (const std::string& tok : toks) {
+      ++reads[tok];
+      rawRefs.insert(tok);
+    }
+    return;
+  }
+  if (e->kind == HlExprKind::AddressOf && e->lhs && e->lhs->kind == HlExprKind::Var) {
+    addrTaken.insert(e->lhs->text);
+  }
+  collectReadsAndRawInExpr(e->cond.get(), reads, rawRefs, addrTaken, next);
+  collectReadsAndRawInExpr(e->lhs.get(), reads, rawRefs, addrTaken, next);
+  collectReadsAndRawInExpr(e->rhs.get(), reads, rawRefs, addrTaken, next);
+  for (const HlExprPtr& arg : e->args) {
+    collectReadsAndRawInExpr(arg.get(), reads, rawRefs, addrTaken, next);
+  }
+}
+
+void collectReadsAndRawInStmt(const HlStmt* s, std::unordered_map<std::string, std::size_t>& reads,
+                              std::unordered_set<std::string>& rawRefs,
+                              std::unordered_set<std::string>& addrTaken, unsigned depth = 0) {
+  if (s == nullptr || depth >= kMaxSimplifyDepth) {
+    return;
+  }
+  const unsigned next = depth + 1;
+  collectReadsAndRawInExpr(s->cond.get(), reads, rawRefs, addrTaken, next);
+  if (s->kind == HlStmtKind::Assign) {
+    if (s->lhs && s->lhs->kind != HlExprKind::Var) {
+      collectReadsAndRawInExpr(s->lhs.get(), reads, rawRefs, addrTaken, next);
+    }
+    collectReadsAndRawInExpr(s->rhs.get(), reads, rawRefs, addrTaken, next);
+  } else {
+    collectReadsAndRawInExpr(s->lhs.get(), reads, rawRefs, addrTaken, next);
+    collectReadsAndRawInExpr(s->rhs.get(), reads, rawRefs, addrTaken, next);
+  }
+  for (const HlStmtPtr& item : s->items) {
+    collectReadsAndRawInStmt(item.get(), reads, rawRefs, addrTaken, next);
+  }
+  collectReadsAndRawInStmt(s->thenArm.get(), reads, rawRefs, addrTaken, next);
+  collectReadsAndRawInStmt(s->elseArm.get(), reads, rawRefs, addrTaken, next);
+  for (const HlSwitchCase& c : s->cases) {
+    collectReadsAndRawInStmt(c.body.get(), reads, rawRefs, addrTaken, next);
+  }
+  for (const HlCatchClause& cc : s->catches) {
+    collectReadsAndRawInStmt(cc.body.get(), reads, rawRefs, addrTaken, next);
+  }
+}
+
+bool stripUnusedCallAssignsInStmt(HlStmt& s,
+                                  const std::unordered_map<std::string, std::size_t>& reads,
+                                  unsigned depth = 0) {
+  if (depth >= kMaxSimplifyDepth) {
+    return false;
+  }
+  bool changed = false;
+  if (s.kind == HlStmtKind::Assign && s.lhs && s.lhs->kind == HlExprKind::Var &&
+      isTempVarName(s.lhs->text) && isSideEffectCallExpr(s.rhs.get()) && s.text.empty()) {
+    const auto it = reads.find(s.lhs->text);
+    if (it == reads.end() || it->second == 0) {
+      s.kind = HlStmtKind::ExprStmt;
+      s.lhs = std::move(s.rhs);
+      s.rhs.reset();
+      return true;
+    }
+  }
+  const unsigned next = depth + 1;
+  for (HlStmtPtr& item : s.items) {
+    if (item) changed |= stripUnusedCallAssignsInStmt(*item, reads, next);
+  }
+  if (s.thenArm) changed |= stripUnusedCallAssignsInStmt(*s.thenArm, reads, next);
+  if (s.elseArm) changed |= stripUnusedCallAssignsInStmt(*s.elseArm, reads, next);
+  for (HlSwitchCase& c : s.cases) {
+    if (c.body) changed |= stripUnusedCallAssignsInStmt(*c.body, reads, next);
+  }
+  for (HlCatchClause& cc : s.catches) {
+    if (cc.body) changed |= stripUnusedCallAssignsInStmt(*cc.body, reads, next);
+  }
+  return changed;
+}
+
+struct TempInterval {
+  std::string name;
+  std::size_t first = std::numeric_limits<std::size_t>::max();
+  std::size_t last = 0;
+  std::size_t defCount = 0;
+  bool firstIsPureWrite = false;
+  bool pinned = false;
+};
+
+[[nodiscard]] std::size_t tempNumericId(std::string_view name) noexcept {
+  std::size_t v = 0;
+  for (std::size_t i = 1; i < name.size(); ++i) {
+    v = v * 10u + static_cast<std::size_t>(name[i] - '0');
+  }
+  return v;
+}
+
+void renameTempsInExpr(HlExpr* e, const std::unordered_map<std::string, std::string>& mapping,
+                       unsigned depth = 0) {
+  if (e == nullptr || depth >= kMaxSimplifyDepth) return;
+  if (e->kind == HlExprKind::Var) {
+    if (const auto it = mapping.find(e->text); it != mapping.end()) {
+      e->text = it->second;
+    }
+    return;
+  }
+  const unsigned next = depth + 1;
+  renameTempsInExpr(e->cond.get(), mapping, next);
+  renameTempsInExpr(e->lhs.get(), mapping, next);
+  renameTempsInExpr(e->rhs.get(), mapping, next);
+  for (HlExprPtr& arg : e->args) {
+    renameTempsInExpr(arg.get(), mapping, next);
+  }
+}
+
+void renameTempsInStmt(HlStmt* s, const std::unordered_map<std::string, std::string>& mapping,
+                       unsigned depth = 0) {
+  if (s == nullptr || depth >= kMaxSimplifyDepth) return;
+  const unsigned next = depth + 1;
+  renameTempsInExpr(s->cond.get(), mapping, next);
+  renameTempsInExpr(s->lhs.get(), mapping, next);
+  renameTempsInExpr(s->rhs.get(), mapping, next);
+  for (std::string& n : s->names) {
+    if (const auto it = mapping.find(n); it != mapping.end()) {
+      n = it->second;
+    }
+  }
+  for (HlStmtPtr& item : s->items) {
+    renameTempsInStmt(item.get(), mapping, next);
+  }
+  renameTempsInStmt(s->thenArm.get(), mapping, next);
+  renameTempsInStmt(s->elseArm.get(), mapping, next);
+  for (HlSwitchCase& c : s->cases) {
+    renameTempsInStmt(c.body.get(), mapping, next);
+  }
+  for (HlCatchClause& cc : s->catches) {
+    renameTempsInStmt(cc.body.get(), mapping, next);
+  }
+}
+
+}  // namespace
+
+void cleanupHlTemps(HlFunction& fn,
+                    const std::unordered_map<std::string, std::string>& plainTempTypes) {
+  if (!fn.body) {
+    return;
+  }
+
+  // Pass 1: Strip unused call/ObjC-message temp assignments (`t6 = foo();` -> `foo();`).
+  for (unsigned round = 0; round < 3; ++round) {
+    std::unordered_map<std::string, std::size_t> reads;
+    std::unordered_set<std::string> rawRefs;
+    std::unordered_set<std::string> addrTaken;
+    collectReadsAndRawInStmt(fn.body.get(), reads, rawRefs, addrTaken);
+    if (!stripUnusedCallAssignsInStmt(*fn.body, reads)) {
+      break;
+    }
+  }
+
+  if (plainTempTypes.size() < 2) {
+    return;
+  }
+
+  // Pass 2: Provably sound linear-scan live-range coalescing of plain temps.
+  std::unordered_map<std::string, std::size_t> dummyReads;
+  std::unordered_set<std::string> rawRefs;
+  std::unordered_set<std::string> addrTaken;
+  collectReadsAndRawInStmt(fn.body.get(), dummyReads, rawRefs, addrTaken);
+
+  std::unordered_map<std::string, TempInterval> intervals;
+  std::vector<std::pair<std::size_t, std::size_t>> backEdgeSpans;
+  std::vector<std::size_t> labelPositions;
+  std::unordered_map<std::string, std::size_t> labelPosMap;
+  std::vector<std::pair<std::string, std::size_t>> gotoSites;
+  std::size_t cursor = 0;
+
+  auto recordUse = [&](const std::string& name, std::size_t pos, bool isPureWrite) {
+    if (!plainTempTypes.contains(name)) return;
+    auto& iv = intervals[name];
+    if (iv.name.empty()) {
+      iv.name = name;
+      iv.first = pos;
+      iv.last = pos;
+      iv.firstIsPureWrite = isPureWrite;
+      if (rawRefs.contains(name) || addrTaken.contains(name)) {
+        iv.pinned = true;
+      }
+    } else {
+      if (pos < iv.first) {
+        iv.first = pos;
+        iv.firstIsPureWrite = isPureWrite;
+      } else if (pos == iv.first && !isPureWrite) {
+        // Read AND written on the very same statement (e.g. `t0 = t0 + 1`).
+        iv.firstIsPureWrite = false;
+      }
+      if (pos > iv.last) {
+        iv.last = pos;
+      }
+    }
+    if (isPureWrite) {
+      ++iv.defCount;
+    }
+  };
+
+  auto recordExprReads = [&](auto& self, const HlExpr* e, std::size_t pos, unsigned d) -> void {
+    if (e == nullptr || d >= kMaxSimplifyDepth) return;
+    if (e->kind == HlExprKind::Var) {
+      recordUse(e->text, pos, /*isPureWrite=*/false);
+      return;
+    }
+    const unsigned next = d + 1;
+    self(self, e->cond.get(), pos, next);
+    self(self, e->lhs.get(), pos, next);
+    self(self, e->rhs.get(), pos, next);
+    for (const HlExprPtr& arg : e->args) {
+      self(self, arg.get(), pos, next);
+    }
+  };
+
+  auto walk = [&](auto& self, const HlStmt* s, unsigned d) -> void {
+    if (s == nullptr || d >= kMaxSimplifyDepth) return;
+    const std::size_t startPos = cursor++;
+    if (s->kind == HlStmtKind::Label) {
+      labelPositions.push_back(startPos);
+      labelPosMap[s->text] = startPos;
+    } else if (s->kind == HlStmtKind::Goto) {
+      gotoSites.emplace_back(s->text, startPos);
+    }
+
+    recordExprReads(recordExprReads, s->cond.get(), startPos, 0);
+    if (s->kind == HlStmtKind::Assign) {
+      // RHS is evaluated before LHS write; record reads first so `t0 = t0 + 1`
+      // sees `isPureWrite = false` at `startPos`.
+      recordExprReads(recordExprReads, s->rhs.get(), startPos, 0);
+      if (s->lhs && s->lhs->kind == HlExprKind::Var) {
+        recordUse(s->lhs->text, startPos, /*isPureWrite=*/true);
+      } else {
+        recordExprReads(recordExprReads, s->lhs.get(), startPos, 0);
+      }
+    } else if (s->kind == HlStmtKind::MultiAssign) {
+      recordExprReads(recordExprReads, s->rhs.get(), startPos, 0);
+      for (const std::string& n : s->names) {
+        recordUse(n, startPos, /*isPureWrite=*/false);
+        if (auto it = intervals.find(n); it != intervals.end()) {
+          it->second.pinned = true;
+        }
+      }
+    } else {
+      recordExprReads(recordExprReads, s->lhs.get(), startPos, 0);
+      recordExprReads(recordExprReads, s->rhs.get(), startPos, 0);
+    }
+
+    const unsigned next = d + 1;
+    for (const HlStmtPtr& item : s->items) {
+      self(self, item.get(), next);
+    }
+    self(self, s->thenArm.get(), next);
+    self(self, s->elseArm.get(), next);
+    for (const HlSwitchCase& c : s->cases) {
+      self(self, c.body.get(), next);
+    }
+    for (const HlCatchClause& cc : s->catches) {
+      self(self, cc.body.get(), next);
+    }
+
+    const std::size_t endPos = cursor;
+    if (s->kind == HlStmtKind::While || s->kind == HlStmtKind::DoWhile) {
+      backEdgeSpans.emplace_back(startPos, endPos);
+    }
+  };
+
+  walk(walk, fn.body.get(), 0);
+
+  for (const auto& [lbl, gPos] : gotoSites) {
+    if (const auto it = labelPosMap.find(lbl); it != labelPosMap.end()) {
+      const std::size_t lPos = it->second;
+      if (gPos > lPos) {
+        backEdgeSpans.emplace_back(lPos, gPos);
+      }
+    }
+  }
+  std::sort(labelPositions.begin(), labelPositions.end());
+
+  auto hasInteriorLabel = [&](std::size_t lo, std::size_t hi) noexcept {
+    const auto it = std::upper_bound(labelPositions.begin(), labelPositions.end(), lo);
+    return it != labelPositions.end() && *it <= hi;
+  };
+
+  // Conservatively extend any interval that crosses a loop/back-edge boundary
+  // or contains an interior jump label (so a jump can never observe a reused
+  // slot holding another variable's value).
+  for (auto& [name, iv] : intervals) {
+    if (!iv.firstIsPureWrite) {
+      iv.first = 0;
+      iv.last = cursor;
+      iv.pinned = true;
+    }
+    bool changed = true;
+    while (changed) {
+      changed = false;
+      for (const auto& [bLo, bHi] : backEdgeSpans) {
+        if (iv.last < bLo || iv.first > bHi) continue;
+        const bool strictlyLocal =
+            iv.first > bLo && iv.last <= bHi && iv.firstIsPureWrite && iv.defCount == 1 &&
+            !hasInteriorLabel(iv.first, iv.last);
+        if (!strictlyLocal) {
+          if (bLo < iv.first) {
+            iv.first = bLo;
+            changed = true;
+          }
+          if (bHi > iv.last) {
+            iv.last = bHi;
+            changed = true;
+          }
+        }
+      }
+    }
+    if (hasInteriorLabel(iv.first, iv.last)) {
+      iv.pinned = true;
+    }
+  }
+
+  // Group intervals by exact C declaration type and run linear-scan coloring.
+  std::unordered_map<std::string, std::vector<TempInterval*>> byType;
+  for (auto& [name, iv] : intervals) {
+    byType[plainTempTypes.at(name)].push_back(&iv);
+  }
+
+  std::unordered_map<std::string, std::string> renameMap;
+  for (auto& [typeStr, group] : byType) {
+    (void)typeStr;
+    if (group.size() < 2) continue;
+
+    // Color pool: existing temp names in this exact type bucket, lowest tN first.
+    // Separate pinned names (which keep their own name and cannot be reused)
+    // from reusable names so non-pinned intervals color in O(V log C) via a
+    // min-heap instead of O(V * C) linear scans.
+    std::vector<std::string> colorPool;
+    colorPool.reserve(group.size());
+    std::unordered_set<std::string> pinnedNames;
+    for (const TempInterval* iv : group) {
+      if (iv->pinned) {
+        pinnedNames.insert(iv->name);
+      } else {
+        colorPool.push_back(iv->name);
+      }
+    }
+    std::sort(colorPool.begin(), colorPool.end(), [](const std::string& a, const std::string& b) {
+      return tempNumericId(a) < tempNumericId(b);
+    });
+
+    std::sort(group.begin(), group.end(), [](const TempInterval* a, const TempInterval* b) {
+      if (a->first != b->first) return a->first < b->first;
+      return a->last < b->last;
+    });
+
+    // Active colors ordered by earliest `last` (min-heap); free colors ordered
+    // by lowest index in `colorPool` (min-heap) so lowest `tN` is always chosen.
+    using ActiveSlot = std::pair<std::size_t, std::size_t>;  // (endPos, colorIdx)
+    std::priority_queue<ActiveSlot, std::vector<ActiveSlot>, std::greater<ActiveSlot>> activeHeap;
+    std::priority_queue<std::size_t, std::vector<std::size_t>, std::greater<std::size_t>> freeHeap;
+    std::size_t nextFreshColor = 0;
+
+    for (const TempInterval* iv : group) {
+      if (iv->pinned) continue;
+      // Release colors whose interval strictly ended before `iv->first`.
+      while (!activeHeap.empty() && activeHeap.top().first < iv->first) {
+        freeHeap.push(activeHeap.top().second);
+        activeHeap.pop();
+      }
+      std::size_t chosenIdx = 0;
+      if (!freeHeap.empty()) {
+        chosenIdx = freeHeap.top();
+        freeHeap.pop();
+      } else if (nextFreshColor < colorPool.size()) {
+        chosenIdx = nextFreshColor++;
+      } else {
+        continue;
+      }
+      activeHeap.emplace(iv->last, chosenIdx);
+      const std::string& candidate = colorPool[chosenIdx];
+      if (candidate != iv->name) {
+        renameMap.emplace(iv->name, candidate);
+      }
+    }
+  }
+
+  if (!renameMap.empty()) {
+    renameTempsInStmt(fn.body.get(), renameMap);
   }
 }
 

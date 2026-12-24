@@ -19,6 +19,7 @@
 
 #include "xdec/analysis/noreturn.h"
 #include "xdec/analysis/outlined_fragment.h"
+#include "xdec/obs/job.h"
 #include "xdec/spec/abstract_eval.h"
 
 namespace xdec::spec {
@@ -232,7 +233,9 @@ class Discovery {
       }
     };
 
+    std::size_t scannedInsns = 0;
     while (!worklist.empty()) {
+      obs::checkpoint("lift");
       const uint64_t start = worklist.front();
       worklist.pop_front();
       if (extents_.contains(start) || !fence_.contains(start)) {
@@ -250,6 +253,9 @@ class Discovery {
       uint64_t at = start;
       uint64_t prevVa = start;
       while (true) {
+        if ((scannedInsns++ & 1023u) == 0) {
+          obs::checkpoint("lift");
+        }
         // Ran into a leader discovered by an earlier scan: this block ends
         // just short of it, with a fall-through edge spelled out in phase two.
         if (at != start && leaders_.contains(at)) {
@@ -402,6 +408,7 @@ class Discovery {
           lastVa_.contains(start) ? lastVa_.at(start) : (end >= width_ ? end - width_ : end);
       const uint64_t liftEnd = (tailIt != tailCalls_.end() && tailVa >= start) ? tailVa : end;
       site.block = block;
+      obs::checkpoint("lift");
       for (uint64_t at = start; at < liftEnd;) {
         std::array<std::byte, 16> storage{};
         const std::size_t got = readWindow(at, storage);

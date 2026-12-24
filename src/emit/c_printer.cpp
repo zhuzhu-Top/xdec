@@ -22,6 +22,7 @@
 #include "c_context.h"
 #include "c_expr.h"
 #include "c_helpers.h"
+#include "hl_simplify.h"
 #include "xdec/obs/span.h"
 
 namespace xdec::emit {
@@ -49,6 +50,20 @@ class Assembler {
           transform(ctx_.function, hl);
         }
       }
+      // Build exact C declaration type map for plain scalar/pointer temps
+      // (excluding header-typed temps) so `cleanupHlTemps` can strip dead call
+      // results and coalesce disjoint lifetimes strictly within each type.
+      std::unordered_map<std::string, std::string> plainTempTypes;
+      for (const analysis::Variable& temp : ctx_.variables.temps()) {
+        plainTempTypes.emplace(temp.name, temp.type.format());
+      }
+      for (const auto& [valueIndex, temp] : ctx_.tempNames) {
+        if (!ctx_.typeOfValue(il::ValueId{valueIndex}).valid()) {
+          plainTempTypes.emplace(
+              temp, analysis::CType::of(ctx_.function.value(il::ValueId{valueIndex}).type).format());
+        }
+      }
+      cleanupHlTemps(hl, plainTempTypes);
       return ctx_.options.language == EmitLanguage::Objc
                  ? renderObjcBody(*hl.body, 1)
                  : renderCBody(*hl.body, 1);

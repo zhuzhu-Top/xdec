@@ -10,6 +10,7 @@
 
 #include "xdec/analysis/abi.h"
 #include "xdec/il/interp.h"
+#include "xdec/obs/job.h"
 #include "xdec/spec/lift.h"
 
 namespace xdec::analysis {
@@ -26,19 +27,27 @@ constexpr unsigned kMaxCallDepth = 4;
 constexpr std::size_t kMinTableSlots = 4;
 constexpr uint64_t kMaxTableBytes = 64ULL * 1024ULL;
 
-/// Copy-on-write execution memory over `baseReader` + synthetic GOT patches +
-/// a scratch stack, recording every byte written outside the scratch stack.
+using GotOverlayMap = std::unordered_map<uint64_t, std::byte>;
+
+[[nodiscard]] GotOverlayMap buildGotOverlay(
+    std::span<const std::pair<uint64_t, uint64_t>> gotPatches) {
+  GotOverlayMap overlay;
+  overlay.reserve(gotPatches.size() * 8u);
+  for (const auto& [slotVa, targetVa] : gotPatches) {
+    for (unsigned i = 0; i < 8; ++i) {
+      overlay[slotVa + i] = static_cast<std::byte>((targetVa >> (i * 8u)) & 0xffu);
+    }
+  }
+  return overlay;
+}
+
+/// Copy-on-write execution memory over `baseReader` + shared synthetic GOT
+/// patches + a scratch stack, recording every byte written outside the stack.
 class StaticOverlayMemory final : public il::ExecMemoryBackend {
  public:
-  StaticOverlayMemory(const ByteReader& baseReader,
-                      std::span<const std::pair<uint64_t, uint64_t>> gotPatches)
-      : baseReader_(baseReader) {
+  StaticOverlayMemory(const ByteReader& baseReader, const GotOverlayMap& gotOverlay)
+      : baseReader_(baseReader), gotOverlay_(gotOverlay) {
     stack_.assign(static_cast<std::size_t>(kScratchStackSize), std::byte{0});
-    for (const auto& [slotVa, targetVa] : gotPatches) {
-      for (unsigned i = 0; i < 8; ++i) {
-        gotOverlay_[slotVa + i] = static_cast<std::byte>((targetVa >> (i * 8u)) & 0xffu);
-      }
-    }
   }
 
   [[nodiscard]] bool mapped(uint64_t address, uint64_t size) const override {
@@ -112,7 +121,7 @@ class StaticOverlayMemory final : public il::ExecMemoryBackend {
  private:
   const ByteReader& baseReader_;
   std::vector<std::byte> stack_;
-  std::unordered_map<uint64_t, std::byte> gotOverlay_;
+  const GotOverlayMap& gotOverlay_;
   std::map<uint64_t, std::byte> dirty_;
 };
 
@@ -239,6 +248,7 @@ class StaticOverlayMemory final : public il::ExecMemoryBackend {
 
   il::BlockId curEntry = fn.entryBlock();
   for (unsigned hop = 0; hop < 64; ++hop) {
+    obs::checkpoint("lazy-table-eval");
     stepsUsed = 0;
     const il::ExecOutcome out =
         interp.runFunction(curEntry, callHook, kReturnSentinel, remainingSteps);
@@ -280,11 +290,11 @@ class StaticOverlayMemory final : public il::ExecMemoryBackend {
     const spec::SpecEngine& engine,
     const ByteReader& baseReader,
     const MemoryFacts& baseFacts,
-    std::span<const std::pair<uint64_t, uint64_t>> gotPatches,
+    const GotOverlayMap& gotOverlay,
     std::unordered_map<uint64_t, std::unique_ptr<il::Function>>& liftCache,
     uint64_t getterVa,
     uint64_t& tableVaOut) {
-  StaticOverlayMemory probeMem(baseReader, gotPatches);
+  StaticOverlayMemory probeMem(baseReader, gotOverlay);
   std::array<uint64_t, 8> args{};
   uint64_t sp = kScratchStackTop;
   uint64_t ret = 0;
@@ -315,10 +325,15 @@ LazyTableIndex LazyTableIndex::analyze(
     return out;
   }
 
+  obs::checkpoint("lazy-table");
+  obs::reportProgress("lazy-table", "analyzing lazy-initialized dispatch tables", 0,
+                      candidates.size());
+  const GotOverlayMap gotOverlay = buildGotOverlay(gotPatches);
   std::unordered_map<uint64_t, std::unique_ptr<il::Function>> liftCache;
   std::set<uint64_t> seenSlots;
 
   for (const LazySlotCandidate& cand : candidates) {
+    obs::checkpoint("lazy-table");
     if (cand.slotVa == 0 || cand.initVa == 0 || !seenSlots.insert(cand.slotVa).second) {
       continue;
     }
@@ -329,7 +344,7 @@ LazyTableIndex LazyTableIndex::analyze(
       continue;
     }
 
-    StaticOverlayMemory mem(baseReader, gotPatches);
+    StaticOverlayMemory mem(baseReader, gotOverlay);
     std::array<uint64_t, 8> args{};
     uint64_t sp = kScratchStackTop;
     uint64_t retVa = 0;
@@ -352,7 +367,7 @@ LazyTableIndex LazyTableIndex::analyze(
     // Condition 2: `getterVa` must be a pure function returning constant `tableVa`
     // matching `initVa`'s return value `retVa`.
     uint64_t getterRet = 0;
-    if (!verifyPureGetter(engine, baseReader, baseFacts, gotPatches, liftCache, getterVa,
+    if (!verifyPureGetter(engine, baseReader, baseFacts, gotOverlay, liftCache, getterVa,
                           getterRet)) {
       continue;
     }

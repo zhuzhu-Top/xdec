@@ -185,3 +185,95 @@ TEST_CASE("eliminateHlGotos collapses skip-ifs, back-edge loops, relocations, an
   CHECK(c.find("y = 0x42;") != std::string::npos);
   CHECK(c.find("return 0xff;") != std::string::npos);
 }
+
+TEST_CASE("cleanupHlTemps strips dead call results and coalesces disjoint plain temps",
+          "[emit][ast][simplify]") {
+  HlFunction fn;
+  fn.body = HlStmt::makeSequence();
+
+  // Dead call result: `t0 = side_effect();` -> `side_effect();`
+  auto deadCall = HlExpr::makeCall(HlExpr::makeVar("side_effect"), {});
+  deadCall->isDirectCall = true;
+  fn.body->items.push_back(HlStmt::makeAssign(HlExpr::makeVar("t0"), std::move(deadCall)));
+
+  // Two disjoint uint64_t live ranges: `t1 = f(); use(t1); t2 = g(); use(t2);`
+  auto c1 = HlExpr::makeCall(HlExpr::makeVar("f"), {});
+  c1->isDirectCall = true;
+  fn.body->items.push_back(HlStmt::makeAssign(HlExpr::makeVar("t1"), std::move(c1)));
+  std::vector<HlExprPtr> u1Args;
+  u1Args.push_back(HlExpr::makeVar("t1"));
+  auto u1 = HlExpr::makeCall(HlExpr::makeVar("use"), std::move(u1Args));
+  u1->isDirectCall = true;
+  fn.body->items.push_back(HlStmt::makeExprStmt(std::move(u1)));
+
+  auto c2 = HlExpr::makeCall(HlExpr::makeVar("g"), {});
+  c2->isDirectCall = true;
+  fn.body->items.push_back(HlStmt::makeAssign(HlExpr::makeVar("t2"), std::move(c2)));
+  std::vector<HlExprPtr> u2Args;
+  u2Args.push_back(HlExpr::makeVar("t2"));
+  auto u2 = HlExpr::makeCall(HlExpr::makeVar("use"), std::move(u2Args));
+  u2->isDirectCall = true;
+  fn.body->items.push_back(HlStmt::makeExprStmt(std::move(u2)));
+
+  // Different C type (`uint32_t`) must NOT coalesce into `uint64_t`.
+  auto c3 = HlExpr::makeCall(HlExpr::makeVar("h32"), {});
+  c3->isDirectCall = true;
+  fn.body->items.push_back(HlStmt::makeAssign(HlExpr::makeVar("t3"), std::move(c3)));
+  fn.body->items.push_back(HlStmt::makeReturn(HlExpr::makeVar("t3")));
+
+  const std::unordered_map<std::string, std::string> plainTypes = {
+      {"t0", "uint64_t"}, {"t1", "uint64_t"}, {"t2", "uint64_t"}, {"t3", "uint32_t"}};
+  cleanupHlTemps(fn, plainTypes);
+  const std::string c = renderCBody(*fn.body, /*baseIndent=*/1);
+  INFO(c);
+  CHECK(c.find("t0 = side_effect") == std::string::npos);
+  CHECK(c.find("side_effect();") != std::string::npos);
+  CHECK(c.find("t2") == std::string::npos);
+  CHECK(c.find("t1 = f();") != std::string::npos);
+  CHECK(c.find("t1 = g();") != std::string::npos);
+  CHECK(c.find("t3 = h32();") != std::string::npos);
+}
+
+TEST_CASE("eliminateHlGotos converts switch exit gotos to break and recovers switch-in-while",
+          "[emit][ast][goto-elim]") {
+  HlFunction fn;
+  fn.body = HlStmt::makeSequence();
+
+  // `L_top: if (x <= 0x1) { switch (x) { case 0: goto L_after; case 1: goto L_top; } } L_after: return x;`
+  fn.body->items.push_back(HlStmt::makeLabel("L_top"));
+  auto sw = std::make_unique<HlStmt>();
+  sw->kind = HlStmtKind::Switch;
+  sw->cond = HlExpr::makeVar("x");
+  {
+    HlSwitchCase c0;
+    c0.value = 0;
+    c0.body = HlStmt::makeSequence();
+    c0.body->items.push_back(HlStmt::makeGoto("L_after"));
+    sw->cases.push_back(std::move(c0));
+  }
+  {
+    HlSwitchCase c1;
+    c1.value = 1;
+    c1.body = HlStmt::makeSequence();
+    c1.body->items.push_back(HlStmt::makeAssign(
+        HlExpr::makeVar("x"),
+        HlExpr::makeBinary("+", HlExpr::makeVar("x"), HlExpr::makeConst(1))));
+    c1.body->items.push_back(HlStmt::makeGoto("L_top"));
+    sw->cases.push_back(std::move(c1));
+  }
+  auto guardBody = HlStmt::makeSequence();
+  guardBody->items.push_back(std::move(sw));
+  fn.body->items.push_back(HlStmt::makeIf(
+      HlExpr::makeBinary("<=", HlExpr::makeVar("x"), HlExpr::makeConst(1)),
+      std::move(guardBody)));
+  fn.body->items.push_back(HlStmt::makeLabel("L_after"));
+  fn.body->items.push_back(HlStmt::makeReturn(HlExpr::makeVar("x")));
+
+  simplifyHlAst(fn);
+  const std::string c = renderCBody(*fn.body, /*baseIndent=*/1);
+  INFO(c);
+  CHECK(c.find("goto ") == std::string::npos);
+  CHECK(c.find("while (true)") != std::string::npos);
+  CHECK(c.find("break;") != std::string::npos);
+  CHECK(c.find("continue;") != std::string::npos);
+}

@@ -8,6 +8,8 @@
 #include <algorithm>
 #include <iterator>
 
+#include "xdec/obs/job.h"
+
 namespace xdec::emit {
 
 namespace detail {
@@ -399,6 +401,7 @@ void Structurizer::collapseLabeledNaturalLoops(
 
   std::set<std::size_t> consumed;
   for (const auto& [header, loopPtr] : orderedLoops) {
+    obs::checkpoint("structure");
     const auto headerOwner = ownerOf.find(header);
     if (headerOwner == ownerOf.end() || consumed.contains(headerOwner->second)) {
       continue;
@@ -596,6 +599,7 @@ void Structurizer::expandUniqueCaseGotos(std::vector<std::pair<il::BlockId, Stmt
 
   std::set<std::size_t> consumed;
   for (std::size_t index = 0; index < groups.size(); ++index) {
+    if ((index & 255u) == 0) obs::checkpoint("structure");
     if (!consumed.contains(index)) {
       expandGotoTargets(groups[index].second.get(), index, orphanIndex, refCount, consumed, groups);
     }
@@ -763,11 +767,13 @@ void Structurizer::flattenEarlyExitGuards(StmtPtr& node) {
     if (index + 1 == node->items.size()) {
       continue;
     }
-    auto suffix = Stmt::make(StmtKind::Sequence);
-    for (std::size_t tail = index + 1; tail < node->items.size(); ++tail) {
-      suffix->items.push_back(detail::cloneStmt(node->items[tail].get()));
+    if ((index & 255u) == 0) {
+      obs::checkpoint("structure");
     }
-    if (!alwaysLeaves(suffix.get())) {
+    // `alwaysLeaves` on a non-empty Sequence depends solely on its final item:
+    // check in O(1) before touching or moving any suffix statements (avoids an
+    // O(N^2) deep-clone of the entire remaining function at every guard).
+    if (!alwaysLeaves(node->items.back().get())) {
       continue;
     }
 
@@ -787,6 +793,14 @@ void Structurizer::flattenEarlyExitGuards(StmtPtr& node) {
       continue;
     }
     if (continuationLeaves) {
+      // Move the trailing suffix directly into `candidate->thenArm` (zero
+      // deep clones: the old tail is being replaced by `continuation`).
+      auto suffix = Stmt::make(StmtKind::Sequence);
+      suffix->items.reserve(node->items.size() - (index + 1));
+      for (std::size_t tail = index + 1; tail < node->items.size(); ++tail) {
+        suffix->items.push_back(std::move(node->items[tail]));
+      }
+      node->items.resize(index + 1);
       candidate->thenArm = std::move(suffix);
     } else {
       candidate->thenArm = Stmt::make(StmtKind::Goto);
@@ -796,6 +810,7 @@ void Structurizer::flattenEarlyExitGuards(StmtPtr& node) {
 
     std::vector<StmtPtr> promoted;
     if (continuation->kind == StmtKind::Sequence) {
+      promoted.reserve(continuation->items.size());
       for (StmtPtr& item : continuation->items) {
         promoted.push_back(std::move(item));
       }
@@ -805,12 +820,6 @@ void Structurizer::flattenEarlyExitGuards(StmtPtr& node) {
     node->items.insert(node->items.begin() + static_cast<std::ptrdiff_t>(index + 1),
                        std::make_move_iterator(promoted.begin()),
                        std::make_move_iterator(promoted.end()));
-
-    if (continuationLeaves) {
-      const std::size_t suffixStart = index + 1 + promoted.size();
-      node->items.erase(node->items.begin() + static_cast<std::ptrdiff_t>(suffixStart),
-                        node->items.end());
-    }
   }
 }
 

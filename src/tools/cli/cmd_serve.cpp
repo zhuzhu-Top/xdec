@@ -7,11 +7,22 @@
 //   2. `xdec_eval` — execute ES2023 JavaScript in the persistent session with
 //                    full access to `xdec`, `fs`, `zlib`, and persisted variables
 //   3. `xdec_help` — return concise API overview map or topic recipes
+//
+// Uses a dedicated reader thread paired with a single QuickJS execution thread
+// so `notifications/cancelled` and `ping` are processed immediately even while
+// a long C++/JS evaluation is running.
+#include <atomic>
+#include <condition_variable>
 #include <cstdio>
+#include <deque>
+#include <format>
 #include <iostream>
+#include <mutex>
 #include <span>
 #include <string>
 #include <string_view>
+#include <thread>
+#include <unordered_set>
 
 #include "common.h"
 #include "js_engine.h"
@@ -24,12 +35,16 @@ namespace {
 
 using xdec::json::Value;
 
-void writeJsonLine(const Value& msg, bool useContentLength) {
+constexpr uint64_t kDefaultMcpTimeoutMs = 20000;
+
+void writeJsonLine(std::ostream& out, std::mutex& writeMu, const Value& msg,
+                   bool useContentLength) {
   const std::string body = msg.dump(0);
+  std::lock_guard<std::mutex> lock(writeMu);
   if (useContentLength) {
-    std::cout << "Content-Length: " << body.size() << "\r\n\r\n" << body << std::flush;
+    out << "Content-Length: " << body.size() << "\r\n\r\n" << body << std::flush;
   } else {
-    std::cout << body << '\n' << std::flush;
+    out << body << '\n' << std::flush;
   }
 }
 
@@ -90,10 +105,10 @@ Value buildToolList() {
       "Pre-bound globals: `xdec` (open/openImage/openApk/help), `img`, `apk`, `targets`, "
       "`open_target`, `fs` (readText/writeText/readBytes/writeBytes/exists/listDir), "
       "`zlib` (inflate), `hex`, `hexdump`, `_last_out`.\n"
-      "Image (`img`): info, sections, symbols, functions, strings, objc, symbolAt, findSymbol, "
-      "xrefs, callers, callees, disasm, data, coverage, isWriteFreeData, readBytes/U8/U16/U32/"
-      "Ptr/U64/CString, decompile(vaOrSym, opts?) -> {c_text, labeled_blocks, ast, exec(opts?) -> "
-      "{stop, va, ret, regs, readBytes(addr, len)}}.\n"
+      "Image (`img`): info, sections, sectionAt, functionAt, symbols, functions, strings, objc, "
+      "symbolAt, findSymbol, xrefs, callers, callees, disasm, data, coverage, isWriteFreeData, "
+      "buildWriteFreeIndex, readBytes/U8/U16/U32/Ptr/U64/CString, decompile(vaOrSym, opts?) -> "
+      "{entry_va, bounds, c_text, labeled_blocks, ast, exec(opts?)}.\n"
       "Apk (`apk`): info, decodeManifest, nativeLibs, listClasses, listMethods, listStrings, "
       "findXrefs, disasmMethod, decompileClass, decompileMethod, jniBridges, openSo(name)->Image.\n"
       "Do not guess unfamiliar signatures — call `xdec_help(topic)` first.",
@@ -101,7 +116,9 @@ Value buildToolList() {
           {"code",
            propString("ES2023 JavaScript source to evaluate in the persistent QuickJS-ng global "
                       "scope. Use `var` or `globalThis.x = ...` to keep variables across calls.")},
-          {"timeout_ms", propInt("Execution timeout in milliseconds (default: 30000, 0 = none).")},
+          {"timeout_ms",
+           propInt("Execution timeout in milliseconds (default: 20000 to stay safely below 30s "
+                   "MCP client transport timeouts; 0 = unlimited).")},
           {"max_output_bytes",
            propInt("Max returned stdout bytes (default: 32768; full saved in `_last_out`).")},
       }),
@@ -147,7 +164,245 @@ Value makeJsonRpcError(const Value& id, int code, std::string message) {
   return fallback;
 }
 
+[[nodiscard]] std::string idKeyOf(const Value& id) { return id.dump(0); }
+
+struct QueuedRequest {
+  Value req;
+  std::string idKey;
+  bool useContentLength = false;
+};
+
 }  // namespace
+
+void runMcpServeStream(JsEngine& engine, std::istream& in, std::ostream& out) {
+  std::mutex writeMu;
+  std::mutex queueMu;
+  std::condition_variable queueCv;
+  std::deque<QueuedRequest> queue;
+  std::unordered_set<std::string> cancelledIds;
+  std::string activeIdKey;
+  std::atomic<bool> activeCancelled{false};
+  bool readerDone = false;
+
+  std::thread readerThread([&] {
+    bool useContentLength = false;
+    std::string payload;
+    while (true) {
+      const McpReadStatus status = readMcpJsonMessage(in, payload, useContentLength);
+      if (status == McpReadStatus::Eof) {
+        break;
+      }
+      if (status != McpReadStatus::Ok) {
+        const char* reason =
+            status == McpReadStatus::MessageTooLarge
+                ? "Invalid request: Content-Length exceeds maximum message size"
+                : (status == McpReadStatus::InvalidHeader
+                       ? "Invalid request: malformed Content-Length header"
+                       : "Invalid request: truncated message body");
+        writeJsonLine(out, writeMu, makeJsonRpcError(Value(nullptr), -32600, reason),
+                      useContentLength);
+        break;
+      }
+      auto parsed = xdec::json::parse(payload);
+      if (!parsed) {
+        writeJsonLine(out, writeMu, makeJsonRpcError(Value(nullptr), -32700, "Parse error"),
+                      useContentLength);
+        continue;
+      }
+      Value req = std::move(*parsed);
+      const Value* idPtr = req.find("id");
+      const std::string method = getStringArg(&req, "method");
+
+      // JSON-RPC notifications have no `id`. Handle MCP `notifications/cancelled`
+      // immediately on the reader thread so blocked C++/JS work aborts cleanly.
+      if (idPtr == nullptr) {
+        if (method == "notifications/cancelled") {
+          const Value* params = req.find("params");
+          const Value* reqId = params != nullptr ? params->find("requestId") : nullptr;
+          const std::string targetKey = reqId != nullptr ? idKeyOf(*reqId) : std::string{};
+          bool cancelActiveNow = false;
+          {
+            std::lock_guard<std::mutex> lock(queueMu);
+            if (targetKey.empty() || (!activeIdKey.empty() && targetKey == activeIdKey)) {
+              activeCancelled.store(true, std::memory_order_release);
+              cancelActiveNow = true;
+            }
+            if (!targetKey.empty()) {
+              bool removedQueued = false;
+              for (auto it = queue.begin(); it != queue.end();) {
+                if (it->idKey == targetKey) {
+                  it = queue.erase(it);
+                  removedQueued = true;
+                } else {
+                  ++it;
+                }
+              }
+              if (!removedQueued && !cancelActiveNow) {
+                cancelledIds.insert(targetKey);
+              }
+            }
+          }
+          if (cancelActiveNow) {
+            engine.cancelActive();
+          }
+        }
+        continue;
+      }
+
+      // Respond to `ping` immediately even while an eval is running.
+      if (method == "ping") {
+        writeJsonLine(out, writeMu, makeJsonRpcResult(*idPtr, Value::object({})), useContentLength);
+        continue;
+      }
+
+      const std::string idKey = idKeyOf(*idPtr);
+      {
+        std::lock_guard<std::mutex> lock(queueMu);
+        queue.push_back(QueuedRequest{std::move(req), idKey, useContentLength});
+      }
+      queueCv.notify_one();
+    }
+
+    {
+      std::lock_guard<std::mutex> lock(queueMu);
+      readerDone = true;
+    }
+    queueCv.notify_all();
+  });
+
+  while (true) {
+    QueuedRequest item;
+    {
+      std::unique_lock<std::mutex> lock(queueMu);
+      queueCv.wait(lock, [&] { return !queue.empty() || readerDone; });
+      if (queue.empty()) {
+        break;
+      }
+      item = std::move(queue.front());
+      queue.pop_front();
+      if (cancelledIds.erase(item.idKey) > 0) {
+        continue;
+      }
+      activeIdKey = item.idKey;
+      activeCancelled.store(false, std::memory_order_release);
+    }
+
+    struct ActiveClearGuard {
+      std::mutex& mu;
+      std::string& idKey;
+      std::atomic<bool>& cancelled;
+      ~ActiveClearGuard() {
+        std::lock_guard<std::mutex> lock(mu);
+        idKey.clear();
+        cancelled.store(false, std::memory_order_release);
+      }
+    } clearGuard{queueMu, activeIdKey, activeCancelled};
+
+    const Value& req = item.req;
+    const Value& id = *req.find("id");
+    const std::string method = getStringArg(&req, "method");
+    const bool useContentLength = item.useContentLength;
+
+    if (method == "initialize") {
+      Value initRes = Value::object({
+          {"protocolVersion", Value("2024-11-05")},
+          {"serverInfo", Value::object({{"name", Value("xdec")}, {"version", Value(XDEC_VERSION)}})},
+          {"capabilities", Value::object({{"tools", Value::object({})}})},
+          {"instructions", Value(JsEngine::mcpInstructions())},
+      });
+      writeJsonLine(out, writeMu, makeJsonRpcResult(id, std::move(initRes)), useContentLength);
+      continue;
+    }
+
+    if (method == "tools/list") {
+      writeJsonLine(out, writeMu, makeJsonRpcResult(id, buildToolList()), useContentLength);
+      continue;
+    }
+
+    if (method == "tools/call") {
+      const Value* params = req.find("params");
+      const std::string toolName = getStringArg(params, "name");
+      const Value* toolArgs = params != nullptr ? params->find("arguments") : nullptr;
+
+      if (toolName == "xdec_open") {
+        const std::string path = getStringArg(toolArgs, "path");
+        const std::string alias = getStringArg(toolArgs, "alias");
+        if (path.empty()) {
+          writeJsonLine(out, writeMu,
+                        makeJsonRpcResult(id, makeTextToolResult("missing required 'path'", true)),
+                        useContentLength);
+          continue;
+        }
+        const JsOpenResult res = engine.openTarget(path, alias);
+        if (!res.ok) {
+          writeJsonLine(out, writeMu, makeJsonRpcResult(id, makeTextToolResult(res.error, true)),
+                        useContentLength);
+          continue;
+        }
+        const std::string varHint = (res.kind == "image") ? "img" : "apk";
+        const std::string msg =
+            std::format("Opened {} ({}) -> bound to `{}` and `targets['{}']`.\n{}", path, res.kind,
+                        varHint, res.alias, res.summary);
+        writeJsonLine(out, writeMu, makeJsonRpcResult(id, makeTextToolResult(msg)),
+                      useContentLength);
+        continue;
+      }
+
+      if (toolName == "xdec_eval") {
+        const std::string code = getStringArg(toolArgs, "code");
+        const uint64_t timeoutMs = getUintArg(toolArgs, "timeout_ms", kDefaultMcpTimeoutMs);
+        const std::size_t maxOut =
+            static_cast<std::size_t>(getUintArg(toolArgs, "max_output_bytes", 32768));
+        if (code.empty()) {
+          writeJsonLine(out, writeMu,
+                        makeJsonRpcResult(id, makeTextToolResult("missing required 'code'", true)),
+                        useContentLength);
+          continue;
+        }
+        const JsEvalResult res = engine.eval(code, timeoutMs, maxOut, &activeCancelled);
+        if (!res.ok) {
+          std::string combined = res.output;
+          if (!combined.empty() && combined.back() != '\n') combined.push_back('\n');
+          combined += res.error;
+          if (res.error.find("not a function") != std::string::npos ||
+              res.error.find("is not defined") != std::string::npos) {
+            combined +=
+                "\nTip: call `xdec_help('image' | 'decompile' | 'ast' | 'dex' | 'exec' | 'fs')` "
+                "to see exact method names and signatures.";
+          }
+          writeJsonLine(out, writeMu,
+                        makeJsonRpcResult(id, makeTextToolResult(std::move(combined), true)),
+                        useContentLength);
+          continue;
+        }
+        writeJsonLine(
+            out, writeMu,
+            makeJsonRpcResult(id, makeTextToolResult(res.output.empty() ? "(ok)" : res.output)),
+            useContentLength);
+        continue;
+      }
+
+      if (toolName == "xdec_help") {
+        const std::string topic = getStringArg(toolArgs, "topic");
+        writeJsonLine(out, writeMu,
+                      makeJsonRpcResult(id, makeTextToolResult(JsEngine::help(topic))),
+                      useContentLength);
+        continue;
+      }
+
+      writeJsonLine(out, writeMu, makeJsonRpcError(id, -32602, "unknown tool: " + toolName),
+                    useContentLength);
+      continue;
+    }
+
+    writeJsonLine(out, writeMu, makeJsonRpcError(id, -32601, "method not found: " + method),
+                  useContentLength);
+  }
+
+  if (readerThread.joinable()) {
+    readerThread.join();
+  }
+}
 
 int commandServe(std::span<const std::string_view> args) {
   std::string initialTarget;
@@ -175,131 +430,7 @@ int commandServe(std::span<const std::string_view> args) {
     note("serve: opened {} ({}) as targets['{}']", initialTarget, opened.kind, opened.alias);
   }
 
-  bool useContentLength = false;
-  std::string payload;
-  while (true) {
-    const McpReadStatus status = readMcpJsonMessage(std::cin, payload, useContentLength);
-    if (status == McpReadStatus::Eof) {
-      break;
-    }
-    if (status != McpReadStatus::Ok) {
-      const char* reason =
-          status == McpReadStatus::MessageTooLarge
-              ? "Invalid request: Content-Length exceeds maximum message size"
-              : (status == McpReadStatus::InvalidHeader
-                     ? "Invalid request: malformed Content-Length header"
-                     : "Invalid request: truncated message body");
-      writeJsonLine(makeJsonRpcError(Value(nullptr), -32600, reason), useContentLength);
-      break;
-    }
-    auto parsed = xdec::json::parse(payload);
-    if (!parsed) {
-      writeJsonLine(makeJsonRpcError(Value(nullptr), -32700, "Parse error"), useContentLength);
-      continue;
-    }
-    const Value& req = *parsed;
-    const Value* idPtr = req.find("id");
-    const std::string method = getStringArg(&req, "method");
-
-    // JSON-RPC notifications have no `id` and require no response.
-    if (idPtr == nullptr) {
-      continue;
-    }
-    const Value& id = *idPtr;
-
-    if (method == "initialize") {
-      Value initRes = Value::object({
-          {"protocolVersion", Value("2024-11-05")},
-          {"serverInfo", Value::object({{"name", Value("xdec")}, {"version", Value(XDEC_VERSION)}})},
-          {"capabilities", Value::object({{"tools", Value::object({})}})},
-          {"instructions", Value(JsEngine::mcpInstructions())},
-      });
-      writeJsonLine(makeJsonRpcResult(id, std::move(initRes)), useContentLength);
-      continue;
-    }
-
-    if (method == "ping") {
-      writeJsonLine(makeJsonRpcResult(id, Value::object({})), useContentLength);
-      continue;
-    }
-
-    if (method == "tools/list") {
-      writeJsonLine(makeJsonRpcResult(id, buildToolList()), useContentLength);
-      continue;
-    }
-
-    if (method == "tools/call") {
-      const Value* params = req.find("params");
-      const std::string toolName = getStringArg(params, "name");
-      const Value* toolArgs = params != nullptr ? params->find("arguments") : nullptr;
-
-      if (toolName == "xdec_open") {
-        const std::string path = getStringArg(toolArgs, "path");
-        const std::string alias = getStringArg(toolArgs, "alias");
-        if (path.empty()) {
-          writeJsonLine(makeJsonRpcResult(id, makeTextToolResult("missing required 'path'", true)),
-                        useContentLength);
-          continue;
-        }
-        const JsOpenResult res = engine.openTarget(path, alias);
-        if (!res.ok) {
-          writeJsonLine(makeJsonRpcResult(id, makeTextToolResult(res.error, true)),
-                        useContentLength);
-          continue;
-        }
-        const std::string varHint = (res.kind == "image") ? "img" : "apk";
-        const std::string msg =
-            std::format("Opened {} ({}) -> bound to `{}` and `targets['{}']`.\n{}",
-                        path, res.kind, varHint, res.alias, res.summary);
-        writeJsonLine(makeJsonRpcResult(id, makeTextToolResult(msg)), useContentLength);
-        continue;
-      }
-
-      if (toolName == "xdec_eval") {
-        const std::string code = getStringArg(toolArgs, "code");
-        const uint64_t timeoutMs = getUintArg(toolArgs, "timeout_ms", 30000);
-        const std::size_t maxOut =
-            static_cast<std::size_t>(getUintArg(toolArgs, "max_output_bytes", 32768));
-        if (code.empty()) {
-          writeJsonLine(makeJsonRpcResult(id, makeTextToolResult("missing required 'code'", true)),
-                        useContentLength);
-          continue;
-        }
-        const JsEvalResult res = engine.eval(code, timeoutMs, maxOut);
-        if (!res.ok) {
-          std::string combined = res.output;
-          if (!combined.empty() && combined.back() != '\n') combined.push_back('\n');
-          combined += res.error;
-          if (res.error.find("not a function") != std::string::npos ||
-              res.error.find("is not defined") != std::string::npos) {
-            combined +=
-                "\nTip: call `xdec_help('image' | 'decompile' | 'ast' | 'dex' | 'exec' | 'fs')` "
-                "to see exact method names and signatures.";
-          }
-          writeJsonLine(makeJsonRpcResult(id, makeTextToolResult(std::move(combined), true)),
-                        useContentLength);
-          continue;
-        }
-        writeJsonLine(
-            makeJsonRpcResult(id, makeTextToolResult(res.output.empty() ? "(ok)" : res.output)),
-            useContentLength);
-        continue;
-      }
-
-      if (toolName == "xdec_help") {
-        const std::string topic = getStringArg(toolArgs, "topic");
-        writeJsonLine(makeJsonRpcResult(id, makeTextToolResult(JsEngine::help(topic))),
-                      useContentLength);
-        continue;
-      }
-
-      writeJsonLine(makeJsonRpcError(id, -32602, "unknown tool: " + toolName), useContentLength);
-      continue;
-    }
-
-    writeJsonLine(makeJsonRpcError(id, -32601, "method not found: " + method), useContentLength);
-  }
-
+  runMcpServeStream(engine, std::cin, std::cout);
   return 0;
 }
 

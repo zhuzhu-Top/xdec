@@ -11,6 +11,7 @@
 #include <unordered_set>
 
 #include "xdec/analysis/plt_stub.h"
+#include "xdec/obs/job.h"
 #include "xdec/obs/log.h"
 #include "xdec/spec/abstract_eval.h"
 
@@ -20,7 +21,8 @@ XDEC_DEFINE_LOG_CATEGORY(arityLog, "arity")
 
 namespace {
 
-constexpr unsigned kMaxArityCallDepth = 24;
+constexpr unsigned kMaxArityCallDepth = 8;
+constexpr std::size_t kMaxArityVisits = 64;
 constexpr std::size_t kMaxArityBlocks = 128;
 constexpr std::size_t kMaxArityInsns = 1024;
 
@@ -39,7 +41,9 @@ constexpr std::size_t kMaxArityInsns = 1024;
 [[nodiscard]] CalleeArityEntry computeCalleeSummary(
     const spec::SpecEngine& engine, uint64_t calleeVa, const ByteReader& image,
     const MemoryFacts& facts, CalleeArityCache* cache,
-    std::unordered_set<uint64_t>& inProgress, unsigned depth, bool& hitDepthOrCycle) {
+    std::unordered_set<uint64_t>& inProgress, unsigned depth, std::size_t& visitsLeft,
+    bool& hitDepthOrCycle) {
+  obs::checkpoint("callee-arity");
   if (cache != nullptr) {
     if (const auto found = cache->entries.find(calleeVa); found != cache->entries.end()) {
       return found->second;
@@ -49,10 +53,11 @@ constexpr std::size_t kMaxArityInsns = 1024;
     hitDepthOrCycle = true;
     return CalleeArityEntry{0u, false, false};
   }
-  if (depth >= kMaxArityCallDepth) {
+  if (depth >= kMaxArityCallDepth || visitsLeft == 0) {
     hitDepthOrCycle = true;
     return CalleeArityEntry{0xffu, true, false};
   }
+  --visitsLeft;
 
   // An import's arity comes from headers, not from scanning; a stub for one of
   // the image's own functions stands for that function.
@@ -62,7 +67,7 @@ constexpr std::size_t kMaxArityInsns = 1024;
   }
   if (*definition != calleeVa) {
     return computeCalleeSummary(engine, *definition, image, facts, cache, inProgress, depth + 1,
-                                hitDepthOrCycle);
+                                visitsLeft, hitDepthOrCycle);
   }
 
   inProgress.insert(calleeVa);
@@ -206,7 +211,8 @@ constexpr std::size_t kMaxArityInsns = 1024;
       if (flow.calls) {
         if (flow.callTargetKnown && flow.callTarget != 0) {
           const CalleeArityEntry sub = computeCalleeSummary(
-              engine, flow.callTarget, image, facts, cache, inProgress, depth + 1, localUncertain);
+              engine, flow.callTarget, image, facts, cache, inProgress, depth + 1, visitsLeft,
+              localUncertain);
           mayRead |= static_cast<uint8_t>(sub.mayRead & ~written);
           if (!sub.mayReturn) {
             break;
@@ -235,7 +241,8 @@ constexpr std::size_t kMaxArityInsns = 1024;
         if (flow.target != calleeVa && spec::isCallOnlyLandingPad(engine, image, flow.target)) {
           // Tail call to another function entry (`bti c`): analyze as callee!
           const CalleeArityEntry sub = computeCalleeSummary(
-              engine, flow.target, image, facts, cache, inProgress, depth + 1, localUncertain);
+              engine, flow.target, image, facts, cache, inProgress, depth + 1, visitsLeft,
+              localUncertain);
           mayRead |= static_cast<uint8_t>(sub.mayRead & ~written);
           mayReturn |= sub.mayReturn;
         } else {
@@ -271,9 +278,10 @@ std::optional<std::size_t> proveAArch64CalleeRegisterArity(
     return std::nullopt;
   }
   std::unordered_set<uint64_t> inProgress;
+  std::size_t visitsLeft = kMaxArityVisits;
   bool uncertain = false;
-  const CalleeArityEntry summary =
-      computeCalleeSummary(*engine, calleeVa, image, facts, cache, inProgress, 0, uncertain);
+  const CalleeArityEntry summary = computeCalleeSummary(*engine, calleeVa, image, facts, cache,
+                                                        inProgress, 0, visitsLeft, uncertain);
   if (summary.mayRead == 0xffu) {
     return std::nullopt;
   }

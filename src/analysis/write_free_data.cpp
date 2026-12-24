@@ -8,6 +8,7 @@
 #include <utility>
 #include <vector>
 
+#include "xdec/obs/job.h"
 #include "xdec/spec/abstract_eval.h"
 
 namespace xdec::analysis {
@@ -59,7 +60,8 @@ struct ChunkFindings {
 
 void scanChunk(const spec::SpecEngine& engine, uint64_t baseVa,
                std::span<const std::byte> bytes, unsigned insnWidth,
-               std::span<const WritableDataSpan> validSpans, ChunkFindings& out) {
+               std::span<const WritableDataSpan> validSpans, const obs::Job* activeJob,
+               ChunkFindings& out) {
   const std::size_t count = bytes.size() / insnWidth;
   const auto& rf = engine.program().registers;
 
@@ -159,6 +161,10 @@ void scanChunk(const spec::SpecEngine& engine, uint64_t baseVa,
   };
 
   for (std::size_t i = 0; i < count; ++i) {
+    if ((i & 4095u) == 0 && activeJob != nullptr &&
+        activeJob->stopReason() != obs::StopReason::None) {
+      return;
+    }
     const uint64_t pc = baseVa + static_cast<uint64_t>(i) * insnWidth;
     const spec::DecodedInsn insn =
         engine.decode(bytes.subspan(i * insnWidth, insnWidth), pc);
@@ -260,23 +266,28 @@ WriteFreeDataIndex WriteFreeDataIndex::analyze(
     }
   }
 
+  obs::checkpoint("write-free");
+  obs::reportProgress("write-free", "scanning executable code for writes to writable data");
+
+  const obs::Job* activeJob = obs::Job::current();
   std::vector<ChunkFindings> findings(work.size());
   if (work.size() <= 1) {
     if (!work.empty()) {
-      scanChunk(engine, work[0].va, work[0].bytes, insnWidth, validSpans, findings[0]);
+      scanChunk(engine, work[0].va, work[0].bytes, insnWidth, validSpans, activeJob, findings[0]);
     }
   } else {
     std::vector<std::thread> threads;
     threads.reserve(work.size());
     for (std::size_t i = 0; i < work.size(); ++i) {
       threads.emplace_back([&, i]() {
-        scanChunk(engine, work[i].va, work[i].bytes, insnWidth, validSpans, findings[i]);
+        scanChunk(engine, work[i].va, work[i].bytes, insnWidth, validSpans, activeJob, findings[i]);
       });
     }
     for (auto& t : threads) {
       t.join();
     }
   }
+  obs::checkpoint("write-free");
 
   std::vector<uint64_t> anchors;
   std::vector<std::pair<uint64_t, uint64_t>> directWrites;

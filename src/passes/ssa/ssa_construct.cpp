@@ -183,6 +183,11 @@ class SsaBuilder {
         const il::BlockId defsite = worklist.back();
         worklist.pop_back();
         for (const il::BlockId join : dominators_.frontier(defsite)) {
+          // External fence/unmapped stubs have no body or successors; placing
+          // a phi inside one creates a dead non-terminator op that fails verify.
+          if (function_.block(join).external) {
+            continue;
+          }
           if (!placed.insert(join).second) {
             continue;
           }

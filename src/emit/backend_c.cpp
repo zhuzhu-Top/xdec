@@ -9,6 +9,7 @@
 
 #include "c_context.h"
 #include "xdec/analysis/image_literals.h"
+#include "xdec/obs/job.h"
 
 namespace xdec::emit {
 
@@ -439,7 +440,11 @@ void CBackend::emitStmt(const HlStmt& root, std::string& out) {
     }
   };
 
+  std::size_t stmtSteps = 0;
   while (!work.empty()) {
+    if ((stmtSteps++ & 255u) == 0) {
+      obs::checkpoint("print");
+    }
     Task task = std::move(work.back());
     work.pop_back();
 

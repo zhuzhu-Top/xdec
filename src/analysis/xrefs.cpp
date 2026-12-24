@@ -11,6 +11,7 @@
 #include <unordered_set>
 
 #include "xdec/analysis/plt_stub.h"
+#include "xdec/obs/job.h"
 #include "xdec/spec/abstract_eval.h"
 
 namespace xdec::analysis {
@@ -75,11 +76,18 @@ std::string_view toString(XrefKind kind) noexcept {
 
 std::vector<ImageStringHit> scanCStringSections(
     std::span<const StringSectionSpan> sections, const StringScanOptions& options) {
+  obs::checkpoint("strings");
+  obs::reportProgress("strings", "scanning string sections");
   std::vector<ImageStringHit> hits;
+  std::size_t scannedBytes = 0;
   for (const StringSectionSpan& sec : sections) {
     const std::size_t n = sec.bytes.size();
     std::size_t i = 0;
     while (i < n) {
+      if ((scannedBytes & 65535u) == 0) {
+        obs::checkpoint("strings");
+      }
+      ++scannedBytes;
       const auto ch0 = static_cast<unsigned char>(sec.bytes[i]);
       if (ch0 < 0x20 || ch0 > 0x7e) {
         ++i;
@@ -164,8 +172,19 @@ std::vector<XrefHit> scanAarch64Xrefs(std::span<const CodeSpan> code,
   }
   numThreads = std::max(1u, numThreads);
 
+  obs::checkpoint("xrefs");
+  obs::reportProgress("xrefs", "scanning executable code for cross-references", 0, slices.size());
+  const obs::Job* activeJob = obs::Job::current();
   std::vector<std::vector<XrefHit>> perThread(numThreads);
   std::atomic<std::size_t> nextSlice{0};
+  std::atomic<std::size_t> totalHits{0};
+
+  const auto stopRequested = [&]() noexcept -> bool {
+    if (activeJob != nullptr && activeJob->stopReason() != obs::StopReason::None) {
+      return true;
+    }
+    return options.limit != 0 && totalHits.load(std::memory_order_relaxed) >= options.limit;
+  };
 
   const auto worker = [&](unsigned tid) {
     std::unordered_map<uint64_t, StubTargets> stubCache;
@@ -174,7 +193,17 @@ std::vector<XrefHit> scanAarch64Xrefs(std::span<const CodeSpan> code,
     spec::AbstractState state(rf);
     spec::AbstractScratch scratch;
 
+    const auto recordHit = [&](XrefHit hit) {
+      out.push_back(hit);
+      if (options.limit != 0) {
+        totalHits.fetch_add(1, std::memory_order_relaxed);
+      }
+    };
+
     for (;;) {
+      if (stopRequested()) {
+        break;
+      }
       const std::size_t idx = nextSlice.fetch_add(1, std::memory_order_relaxed);
       if (idx >= slices.size()) {
         break;
@@ -193,7 +222,7 @@ std::vector<XrefHit> scanAarch64Xrefs(std::span<const CodeSpan> code,
         if (!emitHit || !addr.isFinite()) return;
         for (const uint64_t va : addr.finiteValues()) {
           if (targetSet.contains(va)) {
-            out.push_back(XrefHit{curPc, va, 0, XrefKind::DataRead});
+            recordHit(XrefHit{curPc, va, 0, XrefKind::DataRead});
           }
         }
       };
@@ -203,7 +232,7 @@ std::vector<XrefHit> scanAarch64Xrefs(std::span<const CodeSpan> code,
         if (!emitHit || !addr.isFinite()) return;
         for (const uint64_t va : addr.finiteValues()) {
           if (targetSet.contains(va)) {
-            out.push_back(XrefHit{curPc, va, 0, XrefKind::DataWrite});
+            recordHit(XrefHit{curPc, va, 0, XrefKind::DataWrite});
           }
         }
       };
@@ -212,14 +241,14 @@ std::vector<XrefHit> scanAarch64Xrefs(std::span<const CodeSpan> code,
         if (!rf.contains(reg) || rf[reg].regClass != il::RegClass::General) return;
         const uint64_t va = val.values[0];
         if (targetSet.contains(va)) {
-          // Do not emit a spurious `Address` hit for bare page loads when the
-          // target itself is page-aligned AND the previous instruction had no
-          // offset — wait: exact page-aligned target matches ARE valid!
-          out.push_back(XrefHit{curPc, va, 0, XrefKind::Address});
+          recordHit(XrefHit{curPc, va, 0, XrefKind::Address});
         }
       };
 
       for (std::size_t i = 0; i < count; ++i) {
+        if ((i & 4095u) == 0 && stopRequested()) {
+          break;
+        }
         curPc = slice.va + static_cast<uint64_t>(i) * width;
         emitHit = curPc >= slice.emitFromVa;
         insnHadMem = false;
@@ -235,7 +264,7 @@ std::vector<XrefHit> scanAarch64Xrefs(std::span<const CodeSpan> code,
           const XrefKind kind = isDirectCall ? XrefKind::Call : XrefKind::Branch;
           if (emitHit) {
             if (targetSet.contains(branchDest)) {
-              out.push_back(XrefHit{curPc, branchDest, 0, kind});
+              recordHit(XrefHit{curPc, branchDest, 0, kind});
             } else if (options.followStubs && reader) {
               auto it = stubCache.find(branchDest);
               if (it == stubCache.end()) {
@@ -247,13 +276,13 @@ std::vector<XrefHit> scanAarch64Xrefs(std::span<const CodeSpan> code,
                 it = stubCache.emplace(branchDest, st).first;
               }
               if (it->second.gotSlot != 0 && targetSet.contains(it->second.gotSlot)) {
-                out.push_back(XrefHit{curPc, it->second.gotSlot, branchDest, kind});
+                recordHit(XrefHit{curPc, it->second.gotSlot, branchDest, kind});
               }
               if (it->second.selSlot != 0 && targetSet.contains(it->second.selSlot)) {
-                out.push_back(XrefHit{curPc, it->second.selSlot, branchDest, kind});
+                recordHit(XrefHit{curPc, it->second.selSlot, branchDest, kind});
               }
               if (it->second.branchFinal != 0 && targetSet.contains(it->second.branchFinal)) {
-                out.push_back(XrefHit{curPc, it->second.branchFinal, branchDest, kind});
+                recordHit(XrefHit{curPc, it->second.branchFinal, branchDest, kind});
               }
             }
           }
@@ -280,6 +309,7 @@ std::vector<XrefHit> scanAarch64Xrefs(std::span<const CodeSpan> code,
       th.join();
     }
   }
+  obs::checkpoint("xrefs");
 
   std::vector<XrefHit> hits;
   for (auto& vec : perThread) {

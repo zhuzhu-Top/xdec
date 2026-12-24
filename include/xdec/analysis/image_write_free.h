@@ -22,6 +22,7 @@
 #include "xdec/analysis/plt_stub.h"
 #include "xdec/analysis/write_free_data.h"
 #include "xdec/binary/image.h"
+#include "xdec/obs/job.h"
 
 namespace xdec::analysis {
 
@@ -124,7 +125,11 @@ namespace xdec::analysis {
   }
 
   std::vector<uint64_t> dataPointerTargets;
+  std::size_t relIdx = 0;
   for (const auto& rel : image.relocations()) {
+    if ((relIdx++ & 65535u) == 0) {
+      obs::checkpoint("write-free-relocs");
+    }
     if (!rel.hasValue) {
       preExcluded.push_back(MutableRange{rel.va, rel.va + 8u});
     } else if (rel.value != 0 && image.isImmutable(rel.va, 8u)) {
@@ -208,11 +213,16 @@ struct SymbolicImportBindings {
   std::vector<LazySlotCandidate> candidates;
   std::vector<uint64_t> dataRelocVas;
   dataRelocVas.reserve(image.relocations().size());
+  std::size_t relPass1 = 0;
   for (const auto& rel : image.relocations()) {
+    if ((relPass1++ & 65535u) == 0) {
+      obs::checkpoint("lazy-table-relocs");
+    }
     if (rel.hasValue && rel.value != 0 && !baseFacts.isImmutable(rel.va, 8u)) {
       dataRelocVas.push_back(rel.va);
     }
   }
+  obs::checkpoint("lazy-table-relocs");
   std::sort(dataRelocVas.begin(), dataRelocVas.end());
   auto isInsideDenseRelocTable = [&](uint64_t va) noexcept -> bool {
     const auto it = std::lower_bound(dataRelocVas.begin(), dataRelocVas.end(), va);
@@ -230,7 +240,11 @@ struct SymbolicImportBindings {
     }
     return run >= 4;
   };
+  std::size_t relPass2 = 0;
   for (const auto& rel : image.relocations()) {
+    if ((relPass2++ & 65535u) == 0) {
+      obs::checkpoint("lazy-table-candidates");
+    }
     if (!rel.hasValue || rel.value == 0 || (rel.value & 3u) != 0) {
       continue;
     }

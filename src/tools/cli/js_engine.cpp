@@ -222,10 +222,12 @@ Opening:
 
 Inspection & Memory:
   img.info()                                // { path, format, kind, arch, entry, section_count, ... }
-  img.sections()                            // [{ name, va, size, file_offset, readable, writable, executable }]
+  img.sections()                            // [{ name, va, size, file_offset, readable, writable, executable, code }]
+  img.sectionAt(va)                         // { name, va, end_va, size, ... } or null
+  img.functionAt(va)                        // { start, end, size, name, source, section } via symbols/__unwind_info/LC_FUNCTION_STARTS
   img.symbols(grep="", kind="", limit=200)  // kind: ""|"func"|"data"|"import"|"export"
   img.functions(grep="", limit=200)         // defined funcs + Mach-O ObjC methods + LC_FUNCTION_STARTS
-  img.strings(grep="", minLen=4, limit=200) // CStrings (__cstring / .rodata)
+  img.strings(grep="", optsOrMinLen?, limit?) // CStrings (zero-copy RO string sections; opts: {min_len, limit, section, start, end, include_data})
   img.objc(cls="", sel="", limit=200)       // Mach-O ObjC classes, super, ivars, methods
   img.symbolAt(va) / img.findSymbol(name)
   img.readBytes(va, size) -> Uint8Array     // use DataView(bytes.buffer) for struct unpacking
@@ -236,11 +238,12 @@ Inspection & Memory:
 
 Navigation & Disassembly:
   img.disasm(va, count=20)                  // [{ va, word, text }]
-  img.xrefs(targetVa, limit=200)            // [{ from_va, target_va, via_stub_va, kind, func_va, func_name }]
-  img.callers(targetVa, depth=1, limit=100) // recursive callers up to depth N
+  img.xrefs(targetVa, optsOrLimit?)         // opts: { limit, section, start, end, follow_stubs, allow_large }
+  img.callers(targetVa, depthOrOpts?, limit?) // recursive callers; opts: { depth, limit, section, start, end, allow_large }
   img.callees(funcVa)                       // [{ call_va, target_va, name }]
-  img.coverage(limit=20)                    // { covered, total, pct, top_rules }
+  img.coverage(limitOrOpts?)                // { covered, total, pct, top_rules }; opts: { limit, section, start, end, allow_large }
   img.isWriteFreeData(va, size=8) -> bool
+  img.buildWriteFreeIndex()                 // explicitly build whole-image write-free & lazy-table indices
 )";
 
   static constexpr const char* kDecompile = R"(# Topic: decompile (Native C / Objective-C & Dual-View AST)
@@ -249,12 +252,16 @@ Navigation & Disassembly:
     lang: "c",                  // "c" or "objc"
     allow_unresolved: true,     // seal unresolved indirect branches
     max_rounds: 8,
-    max_span: 0,
-    fold_write_free_data: true,
+    max_span: 0,                // 0 = auto-bound via symbol / __unwind_info / LC_FUNCTION_STARTS
+    resolve_enclosing: false,   // true = snap mid-function VA to functionAt(va).start
+    fold_write_free_data: false,// true = run whole-image write-free & lazy-table analysis (slow on huge binaries)
+    return_sites: false,        // true = build whole-image call-site return index for callee demand
     capture_ast: true,
   });
   // `entry` accepts a Number VA, BigInt VA, "0x..." string, symbol name, or ObjC "-[Cls sel:]".
 
+  out.entry_va                  // resolved function entry VA
+  out.bounds                    // { start, end, size } if bounded, else null
   out.c_text                    // string: Hex-Rays-style C or ObjC
   out.labeled_blocks            // number: remaining goto labels
   out.ast                       // structured HlFunction AST ({ name, params, body, switches })
@@ -570,6 +577,8 @@ struct JsEngine::Impl {
   JSRuntime* rt = nullptr;
   JSContext* ctx = nullptr;
   EngineState state;
+  std::mutex activeJobMu;
+  obs::Job* activeJob = nullptr;
 
   ~Impl() {
     if (ctx != nullptr) JS_FreeContext(ctx);
@@ -687,19 +696,58 @@ JsOpenResult JsEngine::openTarget(std::string_view path, std::string_view alias)
   return res;
 }
 
+void JsEngine::cancelActive() noexcept {
+  std::lock_guard<std::mutex> lock(impl_->activeJobMu);
+  impl_->state.interrupted.store(true, std::memory_order_release);
+  if (impl_->activeJob != nullptr) {
+    impl_->activeJob->requestCancel();
+  }
+}
+
 namespace {
 
-[[nodiscard]] JSValue evalAndDrainJobs(JSRuntime* rt, JSContext* ctx, EngineState& state,
-                                       std::string_view code, const char* filename,
-                                       uint64_t timeoutMs) {
+struct EvalRunOutcome {
+  JSValue value = JS_UNDEFINED;
+  bool timedOut = false;
+  bool cancelled = false;
+  uint64_t elapsedMs = 0;
+  std::string stage;
+  std::string detail;
+};
+
+[[nodiscard]] EvalRunOutcome evalAndDrainJobs(JSRuntime* rt, JSContext* ctx, EngineState& state,
+                                              std::mutex& activeJobMu, obs::Job*& activeJobSlot,
+                                              std::string_view code, const char* filename,
+                                              uint64_t timeoutMs,
+                                              const std::atomic<bool>* externalCancel) {
   JS_UpdateStackTop(rt);
-  state.interrupted.store(false, std::memory_order_relaxed);
+  const auto startTime = std::chrono::steady_clock::now();
 
   obs::Job job{"xdec_eval"};
   if (timeoutMs > 0) {
     job.setHardDeadline(std::chrono::milliseconds{timeoutMs});
   }
   obs::JobScope jobScope{job};
+
+  std::atomic<bool> timedOut{false};
+  {
+    std::lock_guard<std::mutex> lock(activeJobMu);
+    state.interrupted.store(false, std::memory_order_relaxed);
+    activeJobSlot = &job;
+    if (externalCancel != nullptr && externalCancel->load(std::memory_order_acquire)) {
+      job.requestCancel();
+      state.interrupted.store(true, std::memory_order_release);
+    }
+  }
+
+  struct ActiveJobGuard {
+    std::mutex& mu;
+    obs::Job*& slot;
+    ~ActiveJobGuard() {
+      std::lock_guard<std::mutex> lock(mu);
+      slot = nullptr;
+    }
+  } activeGuard{activeJobMu, activeJobSlot};
 
   std::mutex stopMu;
   std::condition_variable stopCv;
@@ -709,8 +757,9 @@ namespace {
     watchdog = std::thread([&] {
       std::unique_lock<std::mutex> lock(stopMu);
       if (!stopCv.wait_for(lock, std::chrono::milliseconds{timeoutMs}, [&] { return finished; })) {
+        timedOut.store(true, std::memory_order_release);
         job.requestCancel();
-        state.interrupted.store(true, std::memory_order_relaxed);
+        state.interrupted.store(true, std::memory_order_release);
       }
     });
   }
@@ -721,7 +770,8 @@ namespace {
   if (!JS_IsException(val)) {
     JSContext* pctx = nullptr;
     while (true) {
-      if (state.interrupted.load(std::memory_order_relaxed)) {
+      if (state.interrupted.load(std::memory_order_acquire) ||
+          job.stopReason() != obs::StopReason::None) {
         JS_FreeValue(ctx, val);
         val = JS_EXCEPTION;
         break;
@@ -746,39 +796,82 @@ namespace {
     stopCv.notify_all();
     watchdog.join();
   }
-  return val;
+
+  EvalRunOutcome outcome;
+  outcome.value = val;
+  outcome.elapsedMs = static_cast<uint64_t>(
+      std::chrono::duration_cast<std::chrono::milliseconds>(
+          std::chrono::steady_clock::now() - startTime)
+          .count());
+  const obs::StopReason stop = job.stopReason();
+  outcome.timedOut = timedOut.load(std::memory_order_acquire) || stop == obs::StopReason::Timeout;
+  outcome.cancelled = !outcome.timedOut &&
+                      (state.interrupted.load(std::memory_order_acquire) ||
+                       stop == obs::StopReason::Cancelled);
+  const obs::ProgressEvent last = job.lastProgress();
+  outcome.stage = last.phase;
+  outcome.detail = last.detail;
+  // Clear interrupt flag before post-eval JS calls (e.g. `_last_out`, formatting).
+  state.interrupted.store(false, std::memory_order_release);
+  return outcome;
+}
+
+[[nodiscard]] std::string formatStopError(const EvalRunOutcome& outcome, uint64_t timeoutMs,
+                                          std::string_view innerError) {
+  std::string msg = outcome.timedOut
+                        ? std::format("TimeoutError: xdec_eval timed out after {} ms (limit {} ms)",
+                                      outcome.elapsedMs, timeoutMs)
+                        : std::format("CancelledError: xdec_eval cancelled after {} ms",
+                                      outcome.elapsedMs);
+  if (!outcome.stage.empty()) {
+    msg += std::format(" during stage '{}'", outcome.stage);
+    if (!outcome.detail.empty()) {
+      msg += std::format(" ({})", outcome.detail);
+    }
+  }
+  if (!innerError.empty() && innerError.find("interrupted") == std::string_view::npos) {
+    msg += std::format(" [{}]", innerError);
+  }
+  return msg;
 }
 
 }  // namespace
 
 JsEvalResult JsEngine::eval(std::string_view code, uint64_t timeoutMs,
-                            std::size_t maxOutputBytes) {
+                            std::size_t maxOutputBytes,
+                            const std::atomic<bool>* externalCancel) {
   JsEvalResult res;
   std::string captured;
   impl_->state.activeOut = &captured;
 
   JSContext* ctx = impl_->ctx;
-  JSValue val = evalAndDrainJobs(impl_->rt, ctx, impl_->state, code, "<xdec_eval>", timeoutMs);
+  EvalRunOutcome run =
+      evalAndDrainJobs(impl_->rt, ctx, impl_->state, impl_->activeJobMu, impl_->activeJob, code,
+                       "<xdec_eval>", timeoutMs, externalCancel);
   impl_->state.activeOut = nullptr;
+  res.timedOut = run.timedOut;
+  res.cancelled = run.cancelled;
+  res.elapsedMs = run.elapsedMs;
+  res.stage = run.stage;
 
-  if (JS_IsException(val)) {
+  if (JS_IsException(run.value)) {
     res.ok = false;
-    if (impl_->state.interrupted.load(std::memory_order_relaxed)) {
-      JS_FreeValue(ctx, JS_GetException(ctx));
-      res.error = "TimeoutError: xdec_eval interrupted after timeout_ms";
+    const std::string exText = extractExceptionText(ctx);
+    if (run.timedOut || run.cancelled) {
+      res.error = formatStopError(run, timeoutMs, exText);
     } else {
-      res.error = extractExceptionText(ctx);
+      res.error = exText;
     }
   } else {
     res.ok = true;
-    if (!JS_IsUndefined(val)) {
-      const std::string repr = js::formatJsValue(ctx, val);
+    if (!JS_IsUndefined(run.value)) {
+      const std::string repr = js::formatJsValue(ctx, run.value);
       if (!repr.empty()) {
         if (!captured.empty() && captured.back() != '\n') captured.push_back('\n');
         captured += repr + "\n";
       }
     }
-    JS_FreeValue(ctx, val);
+    JS_FreeValue(ctx, run.value);
   }
 
   // Persist untruncated output in global `_last_out`.
@@ -824,18 +917,20 @@ int JsEngine::runFile(std::string_view scriptPath,
   JS_FreeValue(ctx, global);
 
   const std::string fileStr{scriptPath};
-  JSValue val = evalAndDrainJobs(impl_->rt, ctx, impl_->state, src, fileStr.c_str(), timeoutMs);
-  if (JS_IsException(val)) {
-    if (impl_->state.interrupted.load(std::memory_order_relaxed)) {
-      JS_FreeValue(ctx, JS_GetException(ctx));
-      std::fprintf(stderr, "TimeoutError: script interrupted after timeout_ms\n");
+  EvalRunOutcome run =
+      evalAndDrainJobs(impl_->rt, ctx, impl_->state, impl_->activeJobMu, impl_->activeJob, src,
+                       fileStr.c_str(), timeoutMs, nullptr);
+  if (JS_IsException(run.value)) {
+    const std::string err = extractExceptionText(ctx);
+    if (run.timedOut || run.cancelled) {
+      const std::string msg = formatStopError(run, timeoutMs, err);
+      std::fprintf(stderr, "%s\n", msg.c_str());
       return 124;
     }
-    const std::string err = extractExceptionText(ctx);
     std::fprintf(stderr, "%s\n", err.c_str());
     return 1;
   }
-  JS_FreeValue(ctx, val);
+  JS_FreeValue(ctx, run.value);
   return 0;
 }
 
@@ -879,15 +974,16 @@ Pre-bound Globals:
 
 Exact API Surface:
   Image (ELF/Mach-O/dyld):
-    info(), sections(), symbols(grep?, kind?, limit?), functions(grep?, limit?),
-    strings(grep?, minLen?, limit?), objc(cls?, sel?, limit?), symbolAt(va), findSymbol(name),
-    xrefs(targetVa, limit?), callers(targetVa, depth?, limit?), callees(funcVa),
-    disasm(va, count?), data(va, count?), coverage(limit?), isWriteFreeData(va, size?),
+    info(), sections(), sectionAt(va), functionAt(va), symbols(grep?, kind?, limit?),
+    functions(grep?, limit?), strings(grep?, optsOrMinLen?, limit?), objc(cls?, sel?, limit?),
+    symbolAt(va), findSymbol(name), xrefs(targetVa, optsOrLimit?),
+    callers(targetVa, depthOrOpts?, limit?), callees(funcVa), disasm(va, count?),
+    data(va, count?), coverage(limitOrOpts?), isWriteFreeData(va, size?), buildWriteFreeIndex(),
     readBytes(va, size)->Uint8Array, readU8/readU16/readU32/readPtr(va)->Number, readU64(va)->BigInt,
     readCString(va, maxLen?),
-    decompile(vaOrSym, {lang?, allow_unresolved?, max_rounds?, max_span?, fold_write_free_data?, capture_ast?}?)
+    decompile(vaOrSym, {lang?, allow_unresolved?, max_rounds?, max_span?, resolve_enclosing?, fold_write_free_data?, return_sites?, capture_ast?}?)
   DecompileResult (`out = img.decompile(...)`):
-    out.c_text, out.labeled_blocks, out.ast ({name, body, switches}),
+    out.entry_va, out.bounds, out.c_text, out.labeled_blocks, out.ast ({name, body, switches}),
     out.exec({args?, regs?, mem?, max_steps?}?) -> {stop, va, detail?, ret:BigInt, regs, readBytes(addr, len)}
   Apk / DexWorkspace (.apk / .dex):
     info(), decodeManifest(), nativeLibs(),

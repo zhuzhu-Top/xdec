@@ -9,13 +9,16 @@
 #include <utility>
 #include <vector>
 
+#include "xdec/obs/job.h"
+
 namespace xdec::emit {
 
 namespace {
 
 constexpr unsigned kMaxDepth = 256;
 constexpr unsigned kMaxFixpointIters = 10;
-constexpr std::size_t kMaxTailDupWeight = 6;
+constexpr std::size_t kMaxTailDupWeight = 10;
+constexpr std::size_t kMaxCanaryTailDupWeight = 14;
 constexpr std::size_t kMaxTailDupSites = 32;
 
 [[nodiscard]] HlExprPtr cloneHlExpr(const HlExpr* e, unsigned depth = 0) {
@@ -126,12 +129,31 @@ constexpr std::size_t kMaxTailDupSites = 32;
   }
 }
 
+[[nodiscard]] bool stmtContainsStackCanaryTrap(const HlStmt* s, unsigned depth = 0) noexcept {
+  if (s == nullptr || depth >= kMaxDepth) return false;
+  auto exprHasCanary = [](const HlExpr* e) noexcept -> bool {
+    if (e == nullptr) return false;
+    if (e->kind == HlExprKind::Call && e->lhs && e->lhs->kind == HlExprKind::Var) {
+      return e->lhs->text.find("stack_chk_fail") != std::string::npos;
+    }
+    return false;
+  };
+  if (exprHasCanary(s->lhs.get()) || exprHasCanary(s->rhs.get())) return true;
+  const unsigned next = depth + 1;
+  for (const HlStmtPtr& item : s->items) {
+    if (stmtContainsStackCanaryTrap(item.get(), next)) return true;
+  }
+  return stmtContainsStackCanaryTrap(s->thenArm.get(), next) ||
+         stmtContainsStackCanaryTrap(s->elseArm.get(), next);
+}
+
 [[nodiscard]] bool isPureExitCloneable(const HlStmt* s, std::size_t& weight,
+                                       std::size_t maxWeight,
                                        unsigned depth = 0) noexcept {
   if (s == nullptr) {
     return true;
   }
-  if (depth >= kMaxDepth || weight > kMaxTailDupWeight) {
+  if (depth >= kMaxDepth || weight > maxWeight) {
     return false;
   }
   switch (s->kind) {
@@ -151,19 +173,19 @@ constexpr std::size_t kMaxTailDupSites = 32;
     case HlStmtKind::Sequence:
     case HlStmtKind::Scope:
       for (const HlStmtPtr& item : s->items) {
-        if (!isPureExitCloneable(item.get(), weight, depth + 1)) {
+        if (!isPureExitCloneable(item.get(), weight, maxWeight, depth + 1)) {
           return false;
         }
       }
-      return weight <= kMaxTailDupWeight;
+      return weight <= maxWeight;
     case HlStmtKind::If:
       ++weight;
-      return isPureExitCloneable(s->thenArm.get(), weight, depth + 1) &&
-             isPureExitCloneable(s->elseArm.get(), weight, depth + 1) &&
-             weight <= kMaxTailDupWeight;
+      return isPureExitCloneable(s->thenArm.get(), weight, maxWeight, depth + 1) &&
+             isPureExitCloneable(s->elseArm.get(), weight, maxWeight, depth + 1) &&
+             weight <= maxWeight;
     default:
       ++weight;
-      return weight <= kMaxTailDupWeight;
+      return weight <= maxWeight;
   }
 }
 
@@ -252,12 +274,15 @@ bool duplicateOnePureExitTail(HlStmt& root,
         std::size_t weight = 0;
         std::size_t j = i + 1;
         bool endsWithExit = false;
+        bool hasCanary = false;
         while (j < items.size()) {
           if (!items[j]) {
             ++j;
             continue;
           }
-          if (!isPureExitCloneable(items[j].get(), weight)) {
+          hasCanary |= stmtContainsStackCanaryTrap(items[j].get());
+          const std::size_t limit = hasCanary ? kMaxCanaryTailDupWeight : kMaxTailDupWeight;
+          if (!isPureExitCloneable(items[j].get(), weight, limit)) {
             break;
           }
           if (stmtAlwaysExitsHl(items[j].get())) {
@@ -267,7 +292,8 @@ bool duplicateOnePureExitTail(HlStmt& root,
           }
           ++j;
         }
-        if (!endsWithExit || weight == 0 || weight > kMaxTailDupWeight) {
+        const std::size_t finalLimit = hasCanary ? kMaxCanaryTailDupWeight : kMaxTailDupWeight;
+        if (!endsWithExit || weight == 0 || weight > finalLimit) {
           continue;
         }
         // Check if preceding statement unconditionally exits (so the tail block
@@ -1094,20 +1120,43 @@ bool eliminateInSequence(std::vector<HlStmtPtr>& items,
     }
   }
 
-  // Pass A: Rewrite loop-exit `goto L_after;` inside existing While/DoWhile
-  // into `break;` when `L_after:` immediately follows the loop, and polish
-  // `while (true)` forms.
+  // Pass A: Rewrite exit `goto L_after;` inside existing While/DoWhile/Switch
+  // (and range-guarded `if (c) { switch (...) }` with no `else`) into `break;`
+  // when `L_after:` immediately follows, and polish `while (true)` forms.
+  auto findDirectSwitchInIf = [](HlStmt* ifStmt) noexcept -> HlStmt* {
+    if (ifStmt == nullptr || ifStmt->kind != HlStmtKind::If || ifStmt->elseArm ||
+        !ifStmt->thenArm) {
+      return nullptr;
+    }
+    if (ifStmt->thenArm->kind == HlStmtKind::Switch) {
+      return ifStmt->thenArm.get();
+    }
+    if (ifStmt->thenArm->kind == HlStmtKind::Sequence) {
+      HlStmt* sw = nullptr;
+      for (const HlStmtPtr& sub : ifStmt->thenArm->items) {
+        if (!sub || sub->kind == HlStmtKind::Comment) continue;
+        if (sub->kind == HlStmtKind::Switch && sw == nullptr) {
+          sw = sub.get();
+        } else {
+          return nullptr;
+        }
+      }
+      return sw;
+    }
+    return nullptr;
+  };
   for (std::size_t i = 0; i < items.size(); ++i) {
     if (!items[i]) {
       continue;
     }
+    std::size_t nextIdx = i + 1;
+    while (nextIdx < items.size() &&
+           (!items[nextIdx] || items[nextIdx]->kind == HlStmtKind::Comment)) {
+      ++nextIdx;
+    }
+    const bool hasAfterLabel = nextIdx < items.size() && items[nextIdx]->kind == HlStmtKind::Label;
     if (items[i]->kind == HlStmtKind::While || items[i]->kind == HlStmtKind::DoWhile) {
-      std::size_t nextIdx = i + 1;
-      while (nextIdx < items.size() &&
-             (!items[nextIdx] || items[nextIdx]->kind == HlStmtKind::Comment)) {
-        ++nextIdx;
-      }
-      if (nextIdx < items.size() && items[nextIdx]->kind == HlStmtKind::Label) {
+      if (hasAfterLabel) {
         const std::string& afterLabel = items[nextIdx]->text;
         if (rewriteGotosToBreak(items[i]->thenArm.get(), afterLabel)) {
           strippedGotoTargets.insert(afterLabel);
@@ -1116,6 +1165,20 @@ bool eliminateInSequence(std::vector<HlStmtPtr>& items,
       }
       if (items[i]->kind == HlStmtKind::While && !items[i]->cond) {
         changed |= polishWhileTrue(*items[i]);
+      }
+    } else if (hasAfterLabel) {
+      HlStmt* sw = items[i]->kind == HlStmtKind::Switch ? items[i].get()
+                                                        : findDirectSwitchInIf(items[i].get());
+      if (sw != nullptr) {
+        const std::string& afterLabel = items[nextIdx]->text;
+        bool swChanged = false;
+        for (HlSwitchCase& c : sw->cases) {
+          swChanged |= rewriteGotosToBreak(c.body.get(), afterLabel);
+        }
+        if (swChanged) {
+          strippedGotoTargets.insert(afterLabel);
+          changed = true;
+        }
       }
     }
   }
@@ -1289,6 +1352,31 @@ bool eliminateInSequence(std::vector<HlStmtPtr>& items,
                     items.begin() + static_cast<std::ptrdiff_t>(end + 1));
         return true;
       }
+
+      // Form 4: Multi-branch / `switch`-within-`while` back-edge: all jumps to
+      // `L` are inside `items[start+1..end]` at loop-depth 0 (including inside
+      // `if`/`else`/`switch` cases). Wrapping in `while (true)` and rewriting
+      // depth-0 `goto L;` -> `continue;` (appending `break;` if `items[end]`
+      // can fall through) is 100% semantically exact.
+      {
+        const bool endAlwaysExits = stmtAlwaysExitsHl(items[end].get());
+        auto body = HlStmt::makeSequence();
+        body->items.reserve(end - start + (endAlwaysExits ? 0 : 1));
+        for (std::size_t k = start + 1; k <= end; ++k) {
+          rewriteGotosToContinue(items[k].get(), label);
+          body->items.push_back(std::move(items[k]));
+        }
+        if (!endAlwaysExits) {
+          body->items.push_back(HlStmt::makeSimple(HlStmtKind::Break));
+        }
+        HlStmtPtr loop = HlStmt::makeWhile(nullptr, std::move(body));
+        polishWhileTrue(*loop);
+        strippedGotoTargets.insert(label);
+        items[start] = std::move(loop);
+        items.erase(items.begin() + static_cast<std::ptrdiff_t>(start + 1),
+                    items.begin() + static_cast<std::ptrdiff_t>(end + 1));
+        return true;
+      }
     }
   }
 
@@ -1339,10 +1427,11 @@ bool eliminateInSequence(std::vector<HlStmtPtr>& items,
     return true;
   }
 
-  // Pass D: Fallthrough `goto L;` immediately before `Label(L)` (re-run after
-  // passes A/B/C expose newly adjacent label targets).
+  // Pass D: Fallthrough `goto L;` immediately before `Label(L)` (batched in
+  // one sweep to avoid O(gotos * AST) rescans on large functions).
+  bool removedFallthrough = false;
   for (std::size_t i = 0; i < items.size(); ++i) {
-    if (!items[i]) {
+    if (!items[i] || items[i]->kind != HlStmtKind::Goto) {
       continue;
     }
     std::size_t nextIdx = i + 1;
@@ -1354,11 +1443,17 @@ bool eliminateInSequence(std::vector<HlStmtPtr>& items,
       continue;
     }
     const std::string& targetLabel = items[nextIdx]->text;
-    if (items[i]->kind == HlStmtKind::Goto && items[i]->text == targetLabel) {
+    if (items[i]->text == targetLabel) {
       strippedGotoTargets.insert(targetLabel);
-      items.erase(items.begin() + static_cast<std::ptrdiff_t>(i));
-      return true;
+      items[i].reset();
+      removedFallthrough = true;
     }
+  }
+  if (removedFallthrough) {
+    items.erase(std::remove_if(items.begin(), items.end(),
+                               [](const HlStmtPtr& p) { return !p; }),
+                items.end());
+    return true;
   }
 
   return false;
@@ -1463,6 +1558,7 @@ void eliminateHlGotos(HlFunction& fn) {
       static_cast<unsigned>(4'000'000u / stmts), 16u, kMaxFixpointIters * 128u);
   std::unordered_set<std::string> strippedGotoTargets;
   for (unsigned iter = 0; iter < maxIters; ++iter) {
+    obs::checkpoint("hl-goto-elim");
     std::unordered_map<std::string, std::size_t> globalGotos;
     countGotos(fn.body.get(), globalGotos);
     if (!strippedGotoTargets.empty()) {

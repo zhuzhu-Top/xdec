@@ -119,10 +119,14 @@ TEST_CASE("a syscall result declares at the callee's typed return, not the raw "
   Fixture f;
   const TypeDatabase database;  // "int" is a builtin; no header needed.
   const SyscallTable syscalls = gettimeofdayTable(database);
-  f.gettimeofday();
-  // Returns something unrelated to the syscall result, so only the temp
-  // declaration is under test here -- the function's own return type is
-  // Phase 4.2's concern, covered separately below.
+  const il::OpId call = f.gettimeofday();
+  // Use the syscall result in a side-effecting store so `t0` is live and
+  // declared, while returning something unrelated so the function's own return
+  // type remains separate (Phase 4.2, covered below).
+  const il::ExprId callVal = f.function.valueRef(f.function.op(call).result);
+  (void)f.function.appendStore(
+      f.entry, 0x1002, Type::integer(32), f.entryReg("x2"),
+      f.function.cast(il::ExprOp::Trunc, Type::integer(32), callVal));
   const il::OpId ret = f.function.appendReturn(f.entry, 0x1004);
   f.function.setOperands(ret, std::vector<ExprId>{f.entryReg("x2")});
   const StackFrame frame = StackFrame::compute(f.function);

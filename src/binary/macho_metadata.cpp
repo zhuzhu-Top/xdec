@@ -8,6 +8,8 @@
 #include <unordered_set>
 #include <vector>
 
+#include "xdec/obs/job.h"
+
 namespace xdec::binary {
 
 namespace {
@@ -491,8 +493,13 @@ const std::vector<ObjcClassSummary>& MachOMetadata::objcClasses(const BinaryImag
 
     const uint64_t count =
         fileBackedSize(image, sections_.objcClasslist.va, sections_.objcClasslist.size) / 8;
-    objcClasses_.reserve(static_cast<std::size_t>(std::min<uint64_t>(count, 100000)));
+    obs::reportProgress("macho-objc", "indexing ObjC class metadata", 0, count);
+    std::vector<ObjcClassSummary> builtClasses;
+    builtClasses.reserve(static_cast<std::size_t>(std::min<uint64_t>(count, 100000)));
     for (uint64_t i = 0; i < count; ++i) {
+      if ((i & 255u) == 0) {
+        obs::checkpoint("macho-objc-classes");
+      }
       const auto clsPtr = readU64(image, sections_.objcClasslist.va + i * 8);
       if (!clsPtr || *clsPtr == 0) {
         continue;
@@ -575,8 +582,9 @@ const std::vector<ObjcClassSummary>& MachOMetadata::objcClasses(const BinaryImag
           }
         }
       }
-      objcClasses_.push_back(std::move(cls));
+      builtClasses.push_back(std::move(cls));
     }
+    objcClasses_ = std::move(builtClasses);
   });
   return objcClasses_;
 }
@@ -617,6 +625,10 @@ std::optional<std::pair<uint64_t, ObjcMethodInfo>> MachOMetadata::nearestObjcMet
 
 void MachOMetadata::ensureObjcIndexed(const BinaryImage& image) const {
   std::call_once(objcOnce_, [&] {
+    obs::checkpoint("macho-objc");
+    obs::reportProgress("macho-objc", "indexing ObjC methods and ivars");
+    std::unordered_map<uint64_t, ObjcMethodInfo> builtMethods;
+    std::unordered_map<uint64_t, std::string> builtIvars;
     const auto indexMethods = [&](uint64_t listVa, std::string_view className, char kindChar) {
       if (listVa == 0 || !image.isMapped(listVa)) {
         return;
@@ -687,7 +699,7 @@ void MachOMetadata::ensureObjcIndexed(const BinaryImage& image) const {
                                  sanitizeIdentifier(className, 40),
                                  sanitizeIdentifier(*selName, 48));
         info.typeEncoding = std::move(typesStr);
-        objcMethods_.try_emplace(impVa, std::move(info));
+        builtMethods.try_emplace(impVa, std::move(info));
       }
     };
 
@@ -711,7 +723,7 @@ void MachOMetadata::ensureObjcIndexed(const BinaryImage& image) const {
           continue;
         }
         if (const auto ivarName = readAsciiCString(image, *namePtr, 128)) {
-          objcIvars_.try_emplace(
+          builtIvars.try_emplace(
               *offsetPtr, std::format("ivar_{}_{}", sanitizeIdentifier(className, 36),
                                       sanitizeIdentifier(*ivarName, 36)));
         }
@@ -722,6 +734,9 @@ void MachOMetadata::ensureObjcIndexed(const BinaryImage& image) const {
       const uint64_t count =
           fileBackedSize(image, sections_.objcClasslist.va, sections_.objcClasslist.size) / 8;
       for (uint64_t i = 0; i < count; ++i) {
+        if ((i & 255u) == 0) {
+          obs::checkpoint("macho-objc-index");
+        }
         const auto clsPtr = readU64(image, sections_.objcClasslist.va + i * 8);
         if (!clsPtr || *clsPtr == 0) {
           continue;
@@ -766,6 +781,9 @@ void MachOMetadata::ensureObjcIndexed(const BinaryImage& image) const {
       const uint64_t count =
           fileBackedSize(image, sections_.objcCatlist.va, sections_.objcCatlist.size) / 8;
       for (uint64_t i = 0; i < count; ++i) {
+        if ((i & 255u) == 0) {
+          obs::checkpoint("macho-objc-cats");
+        }
         const auto catPtr = readU64(image, sections_.objcCatlist.va + i * 8);
         if (!catPtr || *catPtr == 0) {
           continue;
@@ -797,12 +815,16 @@ void MachOMetadata::ensureObjcIndexed(const BinaryImage& image) const {
       }
     }
 
-    sortedObjcMethodVas_.reserve(objcMethods_.size());
-    for (const auto& [impVa, info] : objcMethods_) {
+    std::vector<uint64_t> builtSorted;
+    builtSorted.reserve(builtMethods.size());
+    for (const auto& [impVa, info] : builtMethods) {
       (void)info;
-      sortedObjcMethodVas_.push_back(impVa);
+      builtSorted.push_back(impVa);
     }
-    std::sort(sortedObjcMethodVas_.begin(), sortedObjcMethodVas_.end());
+    std::sort(builtSorted.begin(), builtSorted.end());
+    objcMethods_ = std::move(builtMethods);
+    objcIvars_ = std::move(builtIvars);
+    sortedObjcMethodVas_ = std::move(builtSorted);
   });
 }
 
