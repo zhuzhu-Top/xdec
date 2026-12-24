@@ -84,6 +84,7 @@ StackEscapeMap StackEscapeMap::compute(const il::Function& function, const Stack
   std::vector<int64_t> pointEscapes;
   std::unordered_set<int64_t> seenPoint;
   std::vector<StoreSpan> storeSpans;
+  bool hasUnboundedSpEscape = false;
 
   for (const il::BlockId blockId : function.blockHandles()) {
     for (const il::OpId opId : function.block(blockId).ops) {
@@ -92,6 +93,23 @@ StackEscapeMap StackEscapeMap::compute(const il::Function& function, const Stack
       for (std::size_t index = 0; index < operands.size(); ++index) {
         const AddressInfo info = frame.classify(operands[index]);
         if (info.kind != AddressKind::StackSlot) {
+          if (info.kind == AddressKind::Other) {
+            if (const auto lb = frame.lowerBoundedStackDelta(operands[index])) {
+              if (seenPoint.insert(*lb).second) {
+                pointEscapes.push_back(*lb);
+              }
+            } else if (const auto phiDeltas = frame.exactStackPhiDeltas(operands[index]);
+                       !phiDeltas.empty()) {
+              for (const int64_t d : phiDeltas) {
+                if (seenPoint.insert(d).second) {
+                  pointEscapes.push_back(d);
+                }
+              }
+            } else if (!(op.code == il::OpCode::Store && index == 0) &&
+                       frame.mayDeriveSpPointer(operands[index])) {
+              hasUnboundedSpEscape = true;
+            }
+          }
           continue;
         }
         if (op.code == il::OpCode::Store && index == 0) {
@@ -108,6 +126,13 @@ StackEscapeMap StackEscapeMap::compute(const il::Function& function, const Stack
         if (seenPoint.insert(info.delta).second) {
           pointEscapes.push_back(info.delta);
         }
+      }
+    }
+  }
+  if (hasUnboundedSpEscape) {
+    for (const StoreSpan& span : storeSpans) {
+      if (seenPoint.insert(span.delta).second) {
+        pointEscapes.push_back(span.delta);
       }
     }
   }

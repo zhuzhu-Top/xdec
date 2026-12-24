@@ -860,21 +860,7 @@ class StackProp {
   /// expression, then removes the loads themselves.
   bool applySubstAndRemove(ValueSubst& subst,
                            std::vector<std::pair<il::BlockId, il::OpId>>& toRemove) {
-    if (toRemove.empty()) {
-      return false;
-    }
-    breakSubstitutionCycles(function_, subst, toRemove);
-    if (toRemove.empty()) {
-      return false;
-    }
-    // Single-pass cycle-safe transitive substitution so chains forwarded in
-    // arbitrary block-ID order resolve completely without risking exponential
-    // blowup on self-referential Phi cycles.
-    TransitiveSubst transitive;
-    for (const auto& [vid, repl] : subst.entries()) {
-      transitive.set(vid, repl);
-    }
-    return applySubstAndRemoveOps(function_, transitive, toRemove);
+    return applySafeSubstAndRemoveOps(function_, subst, toRemove);
   }
 
   struct IndexedSlotStore {

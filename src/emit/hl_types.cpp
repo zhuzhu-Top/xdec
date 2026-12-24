@@ -94,8 +94,15 @@ void HlTypeEnv::declareVariables() {
   }
   for (const analysis::Variable& local : ctx_.variables.locals()) {
     if (!local.aliasBase.has_value()) {
-      declare(local.name, local.importedType.has_value() ? fromImported(*local.importedType)
-                                                         : fromInferred(local.type));
+      if (local.importedType.has_value()) {
+        declare(local.name, fromImported(*local.importedType));
+      } else if (local.arrayBytes > 0) {
+        HlType arr = parse("uint8_t*");
+        arr.isArray = true;
+        declare(local.name, std::move(arr));
+      } else {
+        declare(local.name, fromInferred(local.type));
+      }
     }
   }
   for (const analysis::Variable& temp : ctx_.variables.temps()) {

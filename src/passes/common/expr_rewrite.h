@@ -286,4 +286,23 @@ bool applySubstAndRemoveOps(il::Function& function, SubstT& subst,
   return !removed.empty();
 }
 
+/// Atomic cycle-safe transitive substitution + op removal. Breaks any value
+/// forwarding cycles before rewriting so removed ops can never leave dangling
+/// Value references anywhere in the function.
+inline bool applySafeSubstAndRemoveOps(il::Function& function, ValueSubst& subst,
+                                       std::vector<std::pair<il::BlockId, il::OpId>>& toRemove) {
+  if (toRemove.empty()) {
+    return false;
+  }
+  breakSubstitutionCycles(function, subst, toRemove);
+  if (toRemove.empty()) {
+    return false;
+  }
+  TransitiveSubst transitive;
+  for (const auto& [vid, repl] : subst.entries()) {
+    transitive.set(vid, repl);
+  }
+  return applySubstAndRemoveOps(function, transitive, toRemove);
+}
+
 }  // namespace xdec::passes

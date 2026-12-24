@@ -3,6 +3,7 @@
 #include "xdec/decompile/driver.h"
 
 #include <algorithm>
+#include <cstdlib>
 #include <format>
 #include <map>
 #include <set>
@@ -12,6 +13,7 @@
 
 #include "xdec/analysis/execution_coverage.h"
 #include "xdec/analysis/reachability.h"
+#include "xdec/il/verify.h"
 #include "xdec/obs/context.h"
 #include "xdec/obs/job.h"
 #include "xdec/obs/log.h"
@@ -187,9 +189,38 @@ struct Probe {
   /// DriverOptions::maxDiscoveryPerBranch), counted so the round can say so.
   std::size_t declined = 0;
 
+  static bool envTruthy(const char* name) noexcept {
+    const char* val = std::getenv(name);
+    return val != nullptr && val[0] != '\0' && val[0] != '0';
+  }
+
+  static bool shouldVerifyProbes(const DriverOptions& options) noexcept {
+#ifndef NDEBUG
+    (void)options;
+    return true;
+#else
+    return options.verifyProbes || envTruthy("XDEC_VERIFY_EXACT");
+#endif
+  }
+
+  static Result<void> verifyProbeStep(const il::Function& function, std::string_view step,
+                                      bool enabled) {
+    if (!enabled) {
+      return ok();
+    }
+    const il::VerifyReport vr = il::verify(function, il::Maturity::Ssa);
+    if (!vr.ok()) {
+      return err(DiagCode::VerifyFailure,
+                 "probe step '{}' produced IL that fails verification at ssa:\n{}", step,
+                 vr.format());
+    }
+    return ok();
+  }
+
   Result<bool> run(il::Function& function, const spec::SpecEngine& engine,
                    const ByteReader& reader, pass::Registry& registry,
                    const DriverOptions& options, LeafHelperCache& leafCache) {
+    const bool checkVerify = shouldVerifyProbes(options);
     std::unique_ptr<pass::Pass> pass = passes::makeResolveIndirectPass();
     pass::Context context(function);
     context.setImage(reader);
@@ -251,6 +282,9 @@ struct Probe {
       return ok();
     };
     XDEC_TRY_VOID(runFoldBurst());
+    if (foldedAny) {
+      XDEC_TRY_VOID(verifyProbeStep(function, "fold-resolved-branch", checkVerify));
+    }
 
     // 1b. Now that SCCP / const-fold-memory inside fold-resolved-branch may
     //     have folded indirect call targets to constants (even when no branch
@@ -263,6 +297,7 @@ struct Probe {
       configure(ssaMgr, reader, options);
       XDEC_TRY_VOID(ssaMgr.runTo(function, registry, il::Maturity::Ssa));
       XDEC_TRY_VOID(runFoldBurst());
+      XDEC_TRY_VOID(verifyProbeStep(function, "post-inline-fold", checkVerify));
     }
     if (foldedAny) {
       for (const il::BlockId bid : function.blockHandles()) {
@@ -293,6 +328,9 @@ struct Probe {
     }
     // 2. Now probe unresolved indirect branches once on the cleaned IL.
     XDEC_TRY(const bool resolvedAny, pass->run(context));
+    if (resolvedAny) {
+      XDEC_TRY_VOID(verifyProbeStep(function, "resolve-indirect", checkVerify));
+    }
     return foldedAny || resolvedAny;
   }
 };
@@ -487,6 +525,10 @@ Result<DriverResult> decompileImpl(const spec::SpecEngine& engine, const ByteRea
 
   LeafHelperCache leafCache;
 
+  const bool disableFast = options.disableFastShortcuts ||
+                           Probe::envTruthy("XDEC_DISABLE_FAST_SHORTCUTS") ||
+                           Probe::envTruthy("XDEC_VERIFY_EXACT");
+
   // Fast/Deep adaptive settle split:
   //   - `isSettleFastSkipped`: skipped on the initial fast settle probe
   //     (`stack-prop`, `const-fold-memory-post`, `ssa-post-stack` + post-discovery
@@ -525,7 +567,7 @@ Result<DriverResult> decompileImpl(const spec::SpecEngine& engine, const ByteRea
       manager.setSealUnresolvedBranches(true);
     }
     std::unique_ptr<il::Function> finalFn;
-    if (cachedSsa.function != nullptr &&
+    if (!disableFast && cachedSsa.function != nullptr &&
         cachedSsa.entryCount == entries.size() &&
         cachedSsa.resolvedEdgeCount == resolvedEdges &&
         options.observer == nullptr) {
@@ -730,7 +772,7 @@ Result<DriverResult> decompileImpl(const spec::SpecEngine& engine, const ByteRea
                           report.rounds, budget,
                           obs::kv("round", report.rounds, "settle", settle + 1, "blocks",
                                   lifted->function->blockCount(), "entries", entries.size()));
-      bool ranDeepThisSettle = false;
+      bool ranDeepThisSettle = disableFast;
       {
         pass::Manager manager(options.discoveryObserver);
         configure(manager, reader, options);
@@ -753,10 +795,10 @@ Result<DriverResult> decompileImpl(const spec::SpecEngine& engine, const ByteRea
           XDEC_TRY_VOID(manager.run(*lifted->function, filtered));
           return ok();
         };
-        XDEC_TRY_VOID(runSettleSsa(/*includeDeep=*/false));
+        XDEC_TRY_VOID(runSettleSsa(/*includeDeep=*/disableFast));
         if (hasUnresolvedIndirectBranch(*lifted->function) &&
             tryInlineLeafHelpers(*lifted->function, engine, reader, registry, options, leafCache)) {
-          XDEC_TRY_VOID(runSettleSsa(/*includeDeep=*/false));
+          XDEC_TRY_VOID(runSettleSsa(/*includeDeep=*/disableFast));
         }
       }
 
@@ -777,7 +819,7 @@ Result<DriverResult> decompileImpl(const spec::SpecEngine& engine, const ByteRea
       // leaving unreachable blocks outside `Manager`), re-lift a clean CFG
       // before running `Manager` passes so `stack-prop` never runs on an
       // unverified, partially folded CFG.
-      if (probe.discoveries.empty() && probe.pending.empty() &&
+      if (!disableFast && probe.discoveries.empty() && probe.pending.empty() &&
           hasUnresolvedIndirectBranch(*lifted->function)) {
         ranDeepThisSettle = true;
         pass::Manager manager(options.discoveryObserver);

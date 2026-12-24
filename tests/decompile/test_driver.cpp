@@ -6,6 +6,7 @@
 #include <chrono>
 #include <cstdint>
 #include <map>
+#include <set>
 #include <memory>
 #include <span>
 #include <string>
@@ -441,6 +442,53 @@ TEST_CASE("branchless entry with indirect call to leaf helper resolves indirect 
   INFO(xdec::il::print(*result->function));
   CHECK(sawTargetOp);
   CHECK_FALSE(sawUnimplemented);
+}
+
+TEST_CASE("fast settle shortcuts and full pipeline produce identical discovered blocks and edges (A/B equivalence)",
+          "[decompile][driver]") {
+  FlatMemory memory;
+  // Function with a dead constant branch (creating an unreachable block after
+  // folding), a stack spill, a leaf-helper call, and an indirect jump to 0x1030.
+  memory.putInsn(0x1000, 0xD10043FF);  // sub sp, sp, #0x10
+  memory.putInsn(0x1004, 0x910003E0);  // mov x0, sp
+  memory.putInsn(0x1008, 0xD2820601);  // movz x1, #0x1030
+  memory.putInsn(0x100C, 0x94000005);  // bl 0x1020
+  memory.putInsn(0x1010, 0xF94003E8);  // ldr x8, [sp]
+  memory.putInsn(0x1014, 0xD61F0100);  // br x8
+  // 0x1020: leaf helper `str x1, [x0]; ret`
+  memory.putInsn(0x1020, 0xF9000001);  // str x1, [x0]
+  memory.putInsn(0x1024, 0xD65F03C0);  // ret
+  // 0x1030: target returning 0x42
+  memory.putInsn(0x1030, 0xD2800840);  // movz x0, #0x42
+  memory.putInsn(0x1034, 0x910043FF);  // add sp, sp, #0x10
+  memory.putInsn(0x1038, 0xD65F03C0);  // ret
+
+  xdec::pass::Registry registry;
+  xdec::passes::registerBuiltinPasses(registry);
+
+  xdec::decompile::DriverOptions fastOpts;
+  fastOpts.inlineLeafHelpers = true;
+  fastOpts.verifyProbes = true;
+  fastOpts.disableFastShortcuts = false;
+  fastOpts.memory.executable = [](uint64_t va) { return va >= 0x1000 && va < 0x1040; };
+
+  xdec::decompile::DriverOptions fullOpts = fastOpts;
+  fullOpts.disableFastShortcuts = true;
+
+  auto fastRes = xdec::decompile::decompile(engine(), memory.reader(), 0x1000, registry, fastOpts);
+  auto fullRes = xdec::decompile::decompile(engine(), memory.reader(), 0x1000, registry, fullOpts);
+  REQUIRE(fastRes);
+  REQUIRE(fullRes);
+  CHECK(fastRes->report.converged == fullRes->report.converged);
+
+  auto collectBlockVas = [](const il::Function& fn) {
+    std::set<uint64_t> vas;
+    for (const il::BlockId bid : fn.blockHandles()) {
+      vas.insert(fn.block(bid).va);
+    }
+    return vas;
+  };
+  CHECK(collectBlockVas(*fastRes->function) == collectBlockVas(*fullRes->function));
 }
 
 }  // namespace

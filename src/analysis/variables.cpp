@@ -11,6 +11,7 @@
 #include "xdec/analysis/dominators.h"
 #include "xdec/analysis/live_register_frame.h"
 #include "xdec/analysis/pointer_use.h"
+#include "xdec/analysis/stack_escape.h"
 #include "xdec/analysis/stack_load_fold.h"
 #include "xdec/analysis/typed_variables.h"
 #include "xdec/types/database.h"
@@ -1017,6 +1018,94 @@ VariableTable VariableTable::recover(const il::Function& function,
     var.type.width = std::max(width, 8u);
     table.localByDelta_[delta] = static_cast<uint32_t>(table.locals_.size());
     table.locals_.push_back(std::move(var));
+  }
+
+  // If a wide local (e.g. a 16-byte `uint128_t` slot at `sp-16`) strictly
+  // covers narrower sibling locals (`sp-12`, `sp-8`, `sp-4`), alias those
+  // narrower locals into the covering base so C emission accesses the same
+  // backing object rather than declaring disjoint variables.
+  for (std::size_t i = 0; i < table.locals_.size(); ++i) {
+    const Variable& base = table.locals_[i];
+    if (base.isStackParam || base.aliasBase.has_value()) {
+      continue;
+    }
+    const int64_t baseEnd = base.stackDelta + static_cast<int64_t>(base.type.width / 8);
+    for (std::size_t j = i + 1; j < table.locals_.size(); ++j) {
+      Variable& sibling = table.locals_[j];
+      if (sibling.stackDelta >= baseEnd) {
+        break;
+      }
+      if (sibling.isStackParam || sibling.aliasBase.has_value()) {
+        continue;
+      }
+      const int64_t sibEnd = sibling.stackDelta + static_cast<int64_t>(sibling.type.width / 8);
+      if (sibEnd <= baseEnd) {
+        sibling.aliasBase = base.stackDelta;
+      }
+    }
+  }
+
+  // If an escaped contiguous stack region (e.g. a dynamically indexed local
+  // array `keys[4]` initialized by scalar stores at `sp-16..sp-4`) spans
+  // multiple locals, back it with a single contiguous byte array so `&var_X +
+  // dyn_offset` remains valid, contiguous C on every host compiler.
+  const StackEscapeMap escapedStack = StackEscapeMap::compute(function, frame);
+  for (const StackEscapeRegion& region : escapedStack.regions()) {
+    if (region.reason != StackEscapeReason::StoreFootprint || region.sizeBytes <= 8 ||
+        region.sizeBytes > 4096) {
+      continue;
+    }
+    const auto baseIt = table.localByDelta_.find(region.baseDelta);
+    if (baseIt == table.localByDelta_.end()) {
+      continue;
+    }
+    Variable& base = table.locals_[baseIt->second];
+    if (base.isStackParam || base.aliasBase.has_value() ||
+        region.sizeBytes <= base.type.width / 8) {
+      continue;
+    }
+    const int64_t regEnd = region.baseDelta + static_cast<int64_t>(region.sizeBytes);
+    std::vector<std::size_t> covered;
+    for (std::size_t j = baseIt->second + 1; j < table.locals_.size(); ++j) {
+      const Variable& sib = table.locals_[j];
+      if (sib.stackDelta >= regEnd) {
+        break;
+      }
+      if (sib.isStackParam || sib.aliasBase.has_value()) {
+        continue;
+      }
+      const int64_t sibEnd = sib.stackDelta + static_cast<int64_t>(sib.type.width / 8);
+      if (sibEnd <= regEnd) {
+        covered.push_back(j);
+      }
+    }
+    if (!covered.empty()) {
+      base.arrayBytes = static_cast<uint32_t>(region.sizeBytes);
+      for (const std::size_t idx : covered) {
+        table.locals_[idx].aliasBase = base.stackDelta;
+        table.locals_[idx].aliasField.clear();
+      }
+    }
+  }
+
+  // Path-compress alias chains so every aliased local points directly to a
+  // root (declared) local variable, never to an intermediate aliased local.
+  for (Variable& local : table.locals_) {
+    if (!local.aliasBase.has_value()) {
+      continue;
+    }
+    int64_t root = *local.aliasBase;
+    for (unsigned hop = 0; hop < 16; ++hop) {
+      const auto it = table.localByDelta_.find(root);
+      if (it == table.localByDelta_.end() || !table.locals_[it->second].aliasBase.has_value()) {
+        break;
+      }
+      root = *table.locals_[it->second].aliasBase;
+    }
+    if (root != *local.aliasBase) {
+      local.aliasBase = root;
+      local.aliasField.clear();
+    }
   }
 
   // Temps: one per phi, in block order. A scatter dispatcher's own state lives

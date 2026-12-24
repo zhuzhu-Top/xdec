@@ -406,6 +406,13 @@ class CContext {
   /// declared as that struct, but a needless trip through arithmetic and a
   /// cast for what is now just one named local's address.
   [[nodiscard]] HlExprPtr addressOfLocalHl(il::ExprId address);
+  /// Byte-accurate pointer offset `base +/- |byteOffset|`, adding `(uint8_t*)`
+  /// only when `byteOffset != 0` and `base` is a non-byte-stride pointer.
+  [[nodiscard]] HlExprPtr offsetPointerHl(HlExprPtr base, int64_t byteOffset) const;
+  /// Address expression for `delta` inside a local (resolving any `aliasBase`
+  /// chain to the declared root local and avoiding redundant `(uint8_t*)&` on
+  /// `uint8_t[]` backing arrays).
+  [[nodiscard]] HlExprPtr stackLocalAddressHl(int64_t delta) const;
 
   /// `var_50.tv_sec` for a `width`-bit access to the stack slot at `delta`,
   /// when that slot is (or aliases into) a struct TypedVariables typed and the

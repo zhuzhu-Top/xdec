@@ -682,7 +682,7 @@ TEST_CASE("full-width SIMD constants reach the upper half", "[spec][engine][simd
   // disassembles and reads correctly, and is wrong only in the half nobody
   // looks at -- which is why each of these is pinned by the value it computes
   // rather than by the rule it selects.
-  const auto run = [](uint32_t word, xdec::il::ConcreteValue input) {
+  const auto run = [](uint32_t word, xdec::il::ConcreteValue input, std::string_view outReg) {
     xdec::il::Function function{engine().program().arch,
                                 engine().program().registers, 0x1000};
     const xdec::il::BlockId block = function.createBlock(0x1000);
@@ -701,63 +701,51 @@ TEST_CASE("full-width SIMD constants reach the upper half", "[spec][engine][simd
     REQUIRE(q1.valid());
     interpreter.writeRegister(q1, input);
     REQUIRE(interpreter.runBlock(block).stop == xdec::il::ExecStop::Return);
-    return interpreter;
+    const xdec::il::RegId dst = function.registers().find(outReg);
+    REQUIRE(dst.valid());
+    return interpreter.readRegister(dst);
   };
 
   SECTION("movi replicates the byte across all sixteen") {
     // The word a shipping arm64 binary uses to build an all-0x93 multiplier.
     // Leaving the upper half zero turns the multiply that follows into a
     // silent zeroing of half its result.
-    xdec::il::Interpreter interpreter = run(0x4f04e665, {0, 0});
-    const xdec::il::RegId q5 = interpreter.function().registers().find("q5");
-    REQUIRE(q5.valid());
-    const xdec::il::ConcreteValue result = interpreter.readRegister(q5);
+    const xdec::il::ConcreteValue result = run(0x4f04e665, {0, 0}, "q5");
     CHECK(result.lo == 0x9393939393939393);
     CHECK(result.hi == 0x9393939393939393);
   }
 
   SECTION("the narrow movi still clears the upper half") {
-    xdec::il::Interpreter interpreter = run(0x0f04e665, {0, 0});
-    const xdec::il::RegId q5 = interpreter.function().registers().find("q5");
-    REQUIRE(q5.valid());
-    const xdec::il::ConcreteValue result = interpreter.readRegister(q5);
+    const xdec::il::ConcreteValue result = run(0x0f04e665, {0, 0}, "q5");
     CHECK(result.lo == 0x9393939393939393);
     CHECK(result.hi == 0);
   }
 
   SECTION("fabs clears the sign of every lane, not just the low two") {
     // -1.0f in all four lanes.
-    xdec::il::Interpreter interpreter =
-        run(0x4ea0f820, {0xbf800000bf800000, 0xbf800000bf800000});
-    const xdec::il::RegId q0 = interpreter.function().registers().find("q0");
-    REQUIRE(q0.valid());
-    const xdec::il::ConcreteValue result = interpreter.readRegister(q0);
+    const xdec::il::ConcreteValue result =
+        run(0x4ea0f820, {0xbf800000bf800000, 0xbf800000bf800000}, "q0");
     CHECK(result.lo == 0x3f8000003f800000);
     CHECK(result.hi == 0x3f8000003f800000);
   }
 
   SECTION("fneg flips the sign of every lane, not just the low two") {
-    xdec::il::Interpreter interpreter =
-        run(0x6ea0f820, {0x3f8000003f800000, 0x3f8000003f800000});
-    const xdec::il::RegId q0 = interpreter.function().registers().find("q0");
-    REQUIRE(q0.valid());
-    const xdec::il::ConcreteValue result = interpreter.readRegister(q0);
+    const xdec::il::ConcreteValue result =
+        run(0x6ea0f820, {0x3f8000003f800000, 0x3f8000003f800000}, "q0");
     CHECK(result.lo == 0xbf800000bf800000);
     CHECK(result.hi == 0xbf800000bf800000);
   }
 
   SECTION("the narrow fabs and fneg forms still clear the upper half") {
-    xdec::il::Interpreter fabs =
-        run(0x0ea0f820, {0xbf800000bf800000, 0xbf800000bf800000});
-    const xdec::il::RegId q0 = fabs.function().registers().find("q0");
-    REQUIRE(q0.valid());
-    CHECK(fabs.readRegister(q0).lo == 0x3f8000003f800000);
-    CHECK(fabs.readRegister(q0).hi == 0);
+    const xdec::il::ConcreteValue fabs =
+        run(0x0ea0f820, {0xbf800000bf800000, 0xbf800000bf800000}, "q0");
+    CHECK(fabs.lo == 0x3f8000003f800000);
+    CHECK(fabs.hi == 0);
 
-    xdec::il::Interpreter fneg =
-        run(0x2ea0f820, {0x3f8000003f800000, 0x3f8000003f800000});
-    CHECK(fneg.readRegister(q0).lo == 0xbf800000bf800000);
-    CHECK(fneg.readRegister(q0).hi == 0);
+    const xdec::il::ConcreteValue fneg =
+        run(0x2ea0f820, {0x3f8000003f800000, 0x3f8000003f800000}, "q0");
+    CHECK(fneg.lo == 0xbf800000bf800000);
+    CHECK(fneg.hi == 0);
   }
 }
 

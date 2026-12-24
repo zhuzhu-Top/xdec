@@ -511,6 +511,12 @@ class Assembler {
                                local->stackDelta));
         continue;
       }
+      if (local->arrayBytes > 0) {
+        appendLine(out, 1,
+                   std::format("uint8_t {}[{:#x}]; // sp{:+}", local->name, local->arrayBytes,
+                               local->stackDelta));
+        continue;
+      }
       appendLine(out, 1, std::format("{} {}; // sp{:+}", local->type.format(),
                                      local->name, local->stackDelta));
     }

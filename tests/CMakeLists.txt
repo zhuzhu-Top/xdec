@@ -118,6 +118,7 @@ add_executable(xdec_tests
     passes/test_cfg_finalize.cpp
     passes/test_const_fold_memory.cpp
     passes/test_fold_resolved_branch.cpp
+    passes/test_property_cfg.cpp
     passes/test_local_simplify.cpp
     passes/test_apply_types.cpp
     passes/test_recover_syscall.cpp

@@ -33,11 +33,11 @@ std::optional<AddressRenderResult> AddressRenderer::renderStackSlot(int64_t delt
     }
     return AddressRenderResult{std::move(lvalue), false};
   }
-  const analysis::Variable* local = ctx_.variables.localAt(delta);
-  if (local == nullptr) {
+  HlExprPtr addr = ctx_.stackLocalAddressHl(delta);
+  if (!addr) {
     return std::nullopt;
   }
-  return AddressRenderResult{HlExpr::makeAddressOf(HlExpr::makeVar(local->name)), true};
+  return AddressRenderResult{std::move(addr), true};
 }
 
 std::optional<AddressRenderResult> AddressRenderer::renderGlobal(uint64_t va, AddressRole role,
@@ -87,17 +87,7 @@ std::optional<AddressRenderResult> AddressRenderer::renderPointerOffset(
     return std::nullopt;
   }
 
-  HlExprPtr pointer = HlExpr::makeVar(std::move(base));
-  if (address.byteOffset != 0) {
-    const uint64_t mag = address.byteOffset > 0
-                             ? static_cast<uint64_t>(address.byteOffset)
-                             : static_cast<uint64_t>(-address.byteOffset);
-    if (const HlType type = ctx_.hlTypes.of(*pointer); type.isPointer() && !type.countsBytes()) {
-      pointer = HlExpr::makeCast("uint8_t*", std::move(pointer));
-    }
-    pointer = HlExpr::makeBinary(address.byteOffset > 0 ? "+" : "-",
-                                 std::move(pointer), HlExpr::makeConst(mag));
-  }
+  HlExprPtr pointer = ctx_.offsetPointerHl(HlExpr::makeVar(std::move(base)), address.byteOffset);
   if (role == AddressRole::MemoryLvalue) {
     return AddressRenderResult{HlExpr::makeDeref(intType(width), std::move(pointer)), false};
   }

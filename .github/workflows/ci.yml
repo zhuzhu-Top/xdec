@@ -476,6 +476,11 @@ jobs:
           python3 eval/run_gates.py --xdec build/bin/xdec --clang clang \
             --ndk "${ANDROID_HOME}/ndk/${NDK_VERSION}"
 
+      - name: Run Obfuscation & A/B Equivalence Gate
+        run: |
+          python3 eval/obf_gate.py --xdec build/bin/xdec --clang clang \
+            --ndk "${ANDROID_HOME}/ndk/${NDK_VERSION}"
+
       - name: Run Real-Library Gate
         run: |
           python3 eval/library_gate.py --xdec build/bin/xdec --clang clang \

@@ -93,6 +93,9 @@ struct Variable {
   /// declarations) and every access to it resolves through the base instead.
   std::optional<int64_t> aliasBase;
   std::string aliasField;
+  /// When non-zero, this local backs a contiguous escaped stack region (e.g.
+  /// an indexed local array) of `arrayBytes` bytes declared as `uint8_t name[N]`.
+  uint32_t arrayBytes = 0;
 };
 
 class VariableTable {

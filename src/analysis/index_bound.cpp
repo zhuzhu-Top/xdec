@@ -3,6 +3,7 @@
 #include "xdec/analysis/known_bits.h"
 
 #include <algorithm>
+#include <bit>
 #include <cstdint>
 #include <vector>
 
@@ -1021,6 +1022,49 @@ void flattenChain(const il::Function& function, il::ExprOp op, il::ExprId id,
       // enumerate exactly: armBound already covers the guard-bound case,
       // this covers the value-set one.
       if (onTrue.has_value() != onFalse.has_value()) {
+        // Guarded range clamp inside Select: e.g. `select(w8 < 3, w8 + 2, 5)`
+        // (Clang's `cmp w8, #3; add w19, w8, #2; csel x20, x19, #5, lo`).
+        // If the condition proves an unsigned upper bound on the unknown arm's
+        // base variable (optionally shifted by a constant), enumerate that arm
+        // directly and union it with the known arm.
+        const bool unknownIsTrue = !onTrue.has_value();
+        const il::ExprId guardedArm = unknownIsTrue ? trueArm : falseArm;
+        const std::vector<uint64_t>& knownVals = unknownIsTrue ? *onFalse : *onTrue;
+        const il::ExprId strippedUnknown = stripWidening(function, guardedArm);
+        const il::Expr& uExpr = function.expr(strippedUnknown);
+        il::ExprId base = strippedUnknown;
+        uint64_t addOffset = 0;
+        const unsigned armWidth = uExpr.type.isScalarInteger() ? uExpr.type.bits() : width;
+        const uint64_t armMask = armWidth >= 64 ? ~uint64_t{0} : (uint64_t{1} << armWidth) - 1;
+        if (uExpr.op == il::ExprOp::Add && uExpr.operandCount == 2) {
+          uint64_t c = 0;
+          if (function.asConstant(uExpr.operands[1], c)) {
+            base = stripWidening(function, uExpr.operands[0]);
+            addOffset = c;
+          } else if (function.asConstant(uExpr.operands[0], c)) {
+            base = stripWidening(function, uExpr.operands[1]);
+            addOffset = c;
+          }
+        } else if (uExpr.op == il::ExprOp::Sub && uExpr.operandCount == 2) {
+          uint64_t c = 0;
+          if (function.asConstant(uExpr.operands[1], c)) {
+            base = stripWidening(function, uExpr.operands[0]);
+            addOffset = (uint64_t{0} - c) & armMask;
+          }
+        }
+        if (const std::optional<Comparison> cmp =
+                readComparison(function, expr.operands[0], base)) {
+          if (const std::optional<uint64_t> hi = upperBound(*cmp, unknownIsTrue);
+              hi.has_value() && *hi < kSetCap) {
+            std::vector<uint64_t> out = knownVals;
+            for (uint64_t v = 0; v <= *hi; ++v) {
+              insertUnique(out, (v + addOffset) & armMask);
+            }
+            if (out.size() <= kSetCap) {
+              return out;
+            }
+          }
+        }
         const il::ExprId knownArm = onTrue.has_value() ? trueArm : falseArm;
         const std::vector<uint64_t>& knownValues = onTrue.has_value() ? *onTrue : *onFalse;
         const il::ExprId unknownArm = onTrue.has_value() ? falseArm : trueArm;
@@ -1065,7 +1109,32 @@ std::optional<std::vector<uint64_t>> preciseIndexSet(
     values = enumerateSmallDomainValues(function, index, /*maxVaryingBits=*/8, /*maxNodes=*/96,
                                         kSetCap);
     if (!values.has_value() || values->empty() || values->size() > kSetCap) {
-      return std::nullopt;
+      // Finally, consult KnownBits for a loop-carried Phi whose incoming arms
+      // are all masked to a dense `[0 .. 2^k - 1]` range (e.g. `Phi(a & 3, b & 3)`).
+      const il::Expr& idxExpr = function.expr(index);
+      const il::Type ty = idxExpr.type;
+      if (idxExpr.op == il::ExprOp::Value && ty.isScalarInteger() && ty.bits() > 0 &&
+          ty.bits() <= 64) {
+        const KnownBits kb = computeKnownBits(function, index);
+        const uint64_t mask = ty.bits() == 64 ? ~uint64_t{0} : (uint64_t{1} << ty.bits()) - 1;
+        const uint64_t fixedOne = kb.one & mask;
+        const uint64_t unknown = (~(kb.zero | kb.one)) & mask;
+        const bool denseLowRange =
+            fixedOne == 0 && unknown != 0 && (unknown & (unknown + 1)) == 0;
+        const unsigned varying = static_cast<unsigned>(std::popcount(unknown));
+        if (denseLowRange && varying <= 6 && (uint64_t{1} << varying) <= kSetCap) {
+          std::vector<uint64_t> out;
+          const uint64_t total = uint64_t{1} << varying;
+          out.reserve(static_cast<std::size_t>(total));
+          for (uint64_t v = 0; v < total; ++v) {
+            out.push_back(v);
+          }
+          values = std::move(out);
+        }
+      }
+      if (!values.has_value() || values->empty() || values->size() > kSetCap) {
+        return std::nullopt;
+      }
     }
   }
   std::sort(values->begin(), values->end());

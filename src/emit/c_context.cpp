@@ -602,7 +602,7 @@ HlExprPtr CContext::localFieldAccessHl(int64_t delta, uint32_t width) const {
     return nullptr;
   }
   if (local->aliasBase.has_value()) {
-    if (local->type.width != width) {
+    if (local->aliasField.empty() || local->type.width != width) {
       return nullptr;
     }
     const analysis::Variable* base = variables.localAt(*local->aliasBase);
@@ -647,6 +647,40 @@ HlType CContext::globalType(uint64_t va) const {
   return hlTypes.parse("uint8_t*");
 }
 
+HlExprPtr CContext::offsetPointerHl(HlExprPtr base, int64_t byteOffset) const {
+  if (!base || byteOffset == 0) {
+    return base;
+  }
+  const uint64_t mag = byteOffset > 0 ? static_cast<uint64_t>(byteOffset)
+                                      : (uint64_t{0} - static_cast<uint64_t>(byteOffset));
+  if (const HlType type = hlTypes.of(*base); type.isPointer() && !type.countsBytes()) {
+    base = HlExpr::makeCast("uint8_t*", std::move(base));
+  }
+  return HlExpr::makeBinary(byteOffset > 0 ? "+" : "-", std::move(base), HlExpr::makeConst(mag));
+}
+
+HlExprPtr CContext::stackLocalAddressHl(int64_t delta) const {
+  const analysis::Variable* local = variables.localAt(delta);
+  if (local == nullptr) {
+    return nullptr;
+  }
+  const analysis::Variable* root = local;
+  int64_t baseDelta = local->stackDelta;
+  for (unsigned hop = 0; hop < 16 && root->aliasBase.has_value(); ++hop) {
+    const analysis::Variable* parent = variables.localAt(*root->aliasBase);
+    if (parent == nullptr) {
+      break;
+    }
+    baseDelta = *root->aliasBase;
+    root = parent;
+  }
+  const int64_t off = delta - baseDelta;
+  const bool isByteArray = root->arrayBytes > 0 && !root->importedType.has_value();
+  HlExprPtr basePtr = isByteArray ? HlExpr::makeVar(root->name)
+                                  : HlExpr::makeAddressOf(HlExpr::makeVar(root->name));
+  return offsetPointerHl(std::move(basePtr), off);
+}
+
 HlExprPtr CContext::stackSlotLvalueHl(int64_t delta, uint32_t width) const {
   if (HlExprPtr field = localFieldAccessHl(delta, width)) {
     return field;
@@ -655,19 +689,9 @@ HlExprPtr CContext::stackSlotLvalueHl(int64_t delta, uint32_t width) const {
   if (local == nullptr) {
     return nullptr;
   }
-  if (local->aliasBase.has_value()) {
-    const analysis::Variable* base = variables.localAt(*local->aliasBase);
-    if (base == nullptr) {
-      return nullptr;
-    }
-    const int64_t off = delta - *local->aliasBase;
-    HlExprPtr basePtr =
-        HlExpr::makeCast("uint8_t*", HlExpr::makeAddressOf(HlExpr::makeVar(base->name)));
-    HlExprPtr addr =
-        off == 0 ? std::move(basePtr)
-                 : HlExpr::makeBinary(off > 0 ? "+" : "-", std::move(basePtr),
-                                      HlExpr::makeConst(static_cast<uint64_t>(off > 0 ? off : -off)));
-    return HlExpr::makeDeref(intType(width), std::move(addr));
+  if (local->aliasBase.has_value() || local->arrayBytes > 0) {
+    HlExprPtr addr = stackLocalAddressHl(delta);
+    return addr ? HlExpr::makeDeref(intType(width), std::move(addr)) : nullptr;
   }
   // A slot declared as an aggregate is not assignable from a scalar, whatever
   // its size, and no field matched above: the access is a view of its bytes.

@@ -238,6 +238,14 @@ struct DriverOptions {
   /// outlined compare-and-select dispatch gadgets) that dominate an unresolved
   /// branch are lifted once and beta-reduced inline before SSA simplification.
   bool inlineLeafHelpers = true;
+  /// When true (or when `XDEC_VERIFY_EXACT=1` / Debug builds), run `il::verify`
+  /// after every out-of-Manager IL mutation inside `Probe::run()` so invariant
+  /// violations fail at their exact point of origin.
+  bool verifyProbes = false;
+  /// When true (or when `XDEC_DISABLE_FAST_SHORTCUTS=1` / `XDEC_VERIFY_EXACT=1`),
+  /// disable Fast/Deep settle skipping and `cachedSsa` reuse so A/B tests can
+  /// prove full equivalence between fast shortcuts and the full pipeline.
+  bool disableFastShortcuts = false;
 };
 
 /// Why the discovery loop ended. Every value but the last two still produced a

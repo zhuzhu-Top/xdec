@@ -1,0 +1,91 @@
+{
+  "cases": 10,
+  "counts": {
+    "compiled": 10,
+    "behaviour": 10,
+    "ab_exact": 10,
+    "unresolved_total": 0
+  },
+  "per_case": {
+    "obf_cff_fnv1a": {
+      "compiled": true,
+      "behaviour": true,
+      "ab_exact": true,
+      "unresolved": 0,
+      "blocks": 6,
+      "gotos": 0
+    },
+    "obf_cff_crc32": {
+      "compiled": true,
+      "behaviour": true,
+      "ab_exact": true,
+      "unresolved": 0,
+      "blocks": 7,
+      "gotos": 0
+    },
+    "obf_cff_xtea": {
+      "compiled": true,
+      "behaviour": true,
+      "ab_exact": true,
+      "unresolved": 0,
+      "blocks": 6,
+      "gotos": 0
+    },
+    "obf_cff_sha1_step": {
+      "compiled": true,
+      "behaviour": true,
+      "ab_exact": true,
+      "unresolved": 0,
+      "blocks": 7,
+      "gotos": 0
+    },
+    "obf_cff_large_24": {
+      "compiled": true,
+      "behaviour": true,
+      "ab_exact": true,
+      "unresolved": 0,
+      "blocks": 20,
+      "gotos": 3
+    },
+    "obf_cff_nested": {
+      "compiled": true,
+      "behaviour": true,
+      "ab_exact": true,
+      "unresolved": 0,
+      "blocks": 8,
+      "gotos": 2
+    },
+    "obf_cff_dup_arms": {
+      "compiled": true,
+      "behaviour": true,
+      "ab_exact": true,
+      "unresolved": 0,
+      "blocks": 4,
+      "gotos": 0
+    },
+    "obf_mba_identities": {
+      "compiled": true,
+      "behaviour": true,
+      "ab_exact": true,
+      "unresolved": 0,
+      "blocks": 1,
+      "gotos": 0
+    },
+    "obf_opaque_dead_traps": {
+      "compiled": true,
+      "behaviour": true,
+      "ab_exact": true,
+      "unresolved": 0,
+      "blocks": 1,
+      "gotos": 0
+    },
+    "obf_indirect_dispatch_helper": {
+      "compiled": true,
+      "behaviour": true,
+      "ab_exact": true,
+      "unresolved": 0,
+      "blocks": 7,
+      "gotos": 0
+    }
+  }
+}

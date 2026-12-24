@@ -602,8 +602,7 @@ ExprPrinter::HlNode ExprPrinter::hlValue(il::ExprId id) {
       };
       decompose(decompose, id, +1, 0);
       if (ok && spCount == 1 && dynIndex.valid() && constDelta < 0) {
-        if (const analysis::Variable* local = ctx_.variables.localAt(constDelta)) {
-          HlExprPtr base = HlExpr::makeAddressOf(HlExpr::makeVar(local->name));
+        if (HlExprPtr base = ctx_.stackLocalAddressHl(constDelta)) {
           if (!ctx_.hlTypes.of(*base).countsBytes()) {
             base = HlExpr::makeCast("uint8_t*", std::move(base));
           }
@@ -813,13 +812,9 @@ HlExprPtr ExprPrinter::hlCompare(il::ExprId id, std::string_view op, bool sign) 
           const il::RegId reg{static_cast<uint32_t>(re.immediate)};
           if (ctx_.function.registers().contains(reg) &&
               ctx_.function.registers().rootOf(reg) == spRoot) {
-            if (const analysis::Variable* local =
-                    ctx_.variables.localAt(-static_cast<int64_t>(c))) {
+            if (HlExprPtr addr = ctx_.stackLocalAddressHl(-static_cast<int64_t>(c))) {
               return hlStamp(
-                  id, HlExpr::makeBinary(
-                          std::string{op},
-                          HlExpr::makeAddressOf(HlExpr::makeVar(local->name)),
-                          HlExpr::makeConst(0)));
+                  id, HlExpr::makeBinary(std::string{op}, std::move(addr), HlExpr::makeConst(0)));
             }
           }
         }
