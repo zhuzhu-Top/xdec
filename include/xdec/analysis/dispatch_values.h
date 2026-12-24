@@ -29,9 +29,14 @@
 #include <cstddef>
 #include <cstdint>
 #include <optional>
+#include <span>
 #include <vector>
 
+#include "xdec/analysis/dominators.h"
+#include "xdec/analysis/image_eval.h"
+#include "xdec/analysis/jump_table.h"
 #include "xdec/il/function.h"
+#include "xdec/support/reader.h"
 
 namespace xdec::analysis {
 
@@ -66,6 +71,27 @@ struct DispatchValues {
 /// the caller's existing per-target handling stays the honest fallback.
 [[nodiscard]] std::optional<DispatchValues> matchDispatchValues(const il::Function& function,
                                                                  il::ExprId index,
-                                                                 std::size_t targetCount);
+                                                                 std::size_t targetCount,
+                                                                 ImageEval* cachedEval = nullptr);
+
+/// The index values that select each target of a resolved table dispatch.
+struct TableCases {
+  /// `values[i]` are the ones that reach `targets[i]`, ascending, never empty.
+  std::vector<std::vector<uint64_t>> values;
+};
+
+/// Reads the table back to find which index values reach which of `targets`.
+///
+/// An IndirectBranch's target list is a set: two entries that land in the same
+/// block are one target, so a position in the list says nothing about an index
+/// as soon as a switch has two labels on one body. The table still knows.
+///
+/// Nullopt unless the index's whole domain is proved (by its own structure or
+/// by a dominating guard), every entry in it reads back as one of `targets`,
+/// and every target is reached.
+[[nodiscard]] std::optional<TableCases> matchTableCases(
+    const il::Function& function, const Dominators& dominators, il::BlockId dispatch,
+    const JumpTable& table, std::span<const il::BlockId> targets, const ByteReader& image,
+    ImageEval* cachedEval = nullptr);
 
 }  // namespace xdec::analysis

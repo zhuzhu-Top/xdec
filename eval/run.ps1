@@ -8,7 +8,7 @@
 # in, so a case about type import does not count as a baseline failure for
 # testing something baseline cannot do.
 param(
-  [string]$Xdec = (Join-Path (Split-Path $PSScriptRoot -Parent) "build\dev\bin\xdec.exe"),
+  [string]$Xdec = (Join-Path (Split-Path $PSScriptRoot -Parent) "build\bin\xdec.exe"),
   [int]$Rounds = 8,
   # Import headers and name syscalls, and score the cases that ask for it.
   [switch]$Typed,
@@ -46,7 +46,7 @@ if (-not (Test-Path $So)) {
 }
 
 if (-not (Test-Path $Xdec)) {
-  throw "xdec not found: $Xdec`nBuild xdec first (cmake --build build/dev)."
+  throw "xdec not found: $Xdec`nBuild xdec first (cmake --build build)."
 }
 
 New-Item -ItemType Directory -Force -Path $Out | Out-Null

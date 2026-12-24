@@ -54,10 +54,15 @@ constexpr std::size_t kMaxArityInsns = 1024;
     return CalleeArityEntry{0xffu, true, false};
   }
 
-  // Known PLT/import stubs are external functions whose arity comes from headers,
-  // not local instruction scanning.
-  if (pltGotSlot(image, calleeVa).has_value()) {
+  // An import's arity comes from headers, not from scanning; a stub for one of
+  // the image's own functions stands for that function.
+  const std::optional<uint64_t> definition = definitionBehind(calleeVa, image, facts);
+  if (!definition.has_value()) {
     return CalleeArityEntry{0xffu, true, false};
+  }
+  if (*definition != calleeVa) {
+    return computeCalleeSummary(engine, *definition, image, facts, cache, inProgress, depth + 1,
+                                hitDepthOrCycle);
   }
 
   inProgress.insert(calleeVa);

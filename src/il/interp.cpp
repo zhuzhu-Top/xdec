@@ -390,8 +390,9 @@ Result<ConcreteValue> Interpreter::evalImpl(
         return ConcreteValue{};
       }
       // INT_MIN / -1 wraps rather than trapping, which is the ARM result too.
-      const int64_t quotient = divisor == -1 ? -dividend : dividend / divisor;
-      return pack(mask(U128{static_cast<uint64_t>(quotient), 0}, width));
+      const uint64_t quotient = divisor == -1 ? 0 - static_cast<uint64_t>(dividend)
+                                              : static_cast<uint64_t>(dividend / divisor);
+      return pack(mask(U128{quotient, 0}, width));
     }
     case ExprOp::RemU: {
       if (width > 64) {
@@ -534,6 +535,18 @@ Result<ConcreteValue> Interpreter::evalImpl(
       else r = std::sqrt(x);
       return ConcreteValue{std::bit_cast<uint64_t>(r), 0};
     }
+    case ExprOp::FMulAdd:
+      if (width == 32) {
+        const auto lane = [&args](unsigned index) {
+          return std::bit_cast<float>(static_cast<uint32_t>(args[index].lo));
+        };
+        return ConcreteValue{std::bit_cast<uint32_t>(std::fma(lane(0), lane(1), lane(2))), 0};
+      }
+      return ConcreteValue{
+          std::bit_cast<uint64_t>(std::fma(std::bit_cast<double>(args[0].lo),
+                                           std::bit_cast<double>(args[1].lo),
+                                           std::bit_cast<double>(args[2].lo))),
+          0};
     case ExprOp::FNeg:
       // Sign flip is exact even on NaN, which a subtract would canonicalise.
       if (width == 32) {
@@ -625,17 +638,16 @@ Result<ConcreteValue> Interpreter::evalImpl(
     case ExprOp::IntToFpS:
     case ExprOp::IntToFpU: {
       const unsigned fromWidth = function_->expr(expr.operands[0]).type.bits();
-      double value;
-      if (expr.op == ExprOp::IntToFpS) {
-        value = static_cast<double>(
-            static_cast<int64_t>(sext(a, fromWidth, 64).lo));
-      } else {
-        value = static_cast<double>(zext(a, fromWidth, 64).lo);
-      }
-      if (width == 32) {
-        return ConcreteValue{std::bit_cast<uint32_t>(static_cast<float>(value)), 0};
-      }
-      return ConcreteValue{std::bit_cast<uint64_t>(value), 0};
+      // Straight to the destination type: going through double would round a
+      // 64-bit integer twice on its way to float.
+      const auto convert = [width](auto integer) {
+        return width == 32
+                   ? ConcreteValue{std::bit_cast<uint32_t>(static_cast<float>(integer)), 0}
+                   : ConcreteValue{std::bit_cast<uint64_t>(static_cast<double>(integer)), 0};
+      };
+      return expr.op == ExprOp::IntToFpS
+                 ? convert(static_cast<int64_t>(sext(a, fromWidth, 64).lo))
+                 : convert(zext(a, fromWidth, 64).lo);
     }
 
     case ExprOp::Count:
@@ -1048,12 +1060,17 @@ ExecOutcome Interpreter::runFunction(BlockId entry, CallHook callHook,
           ExecOutcome outcome;
           outcome.stop = ExecStop::Return;
           outcome.va = op.va;
-          if (!operands.empty()) {
-            auto retVal = eval(operands[0], 0);
+          for (const ExprId operand : operands) {
+            auto retVal = eval(operand, 0);
             if (!retVal) {
               return fail(retVal.error().format(), op.va);
             }
-            outcome.returnValue = *retVal;
+            if (!outcome.returnValue.has_value()) {
+              outcome.returnValue = *retVal;
+            }
+            if (operands.size() > 1) {
+              outcome.returnMembers.push_back(*retVal);
+            }
           }
           return outcome;
         }

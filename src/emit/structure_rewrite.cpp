@@ -34,6 +34,7 @@ StmtPtr cloneStmt(const Stmt* node) {
     copy->caseBodies.push_back(cloneStmt(body.get()));
   }
   copy->caseValues = node->caseValues;
+  copy->caseAliases = node->caseAliases;
   copy->casePreds = node->casePreds;
   copy->defaultCase = node->defaultCase;
   copy->defaultPred = node->defaultPred;

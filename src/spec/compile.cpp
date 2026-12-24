@@ -62,6 +62,7 @@ const std::unordered_map<std::string_view, BuiltinLowering>& loweringTable() {
       {"fsub", {Opcode::ExprBinary, static_cast<uint8_t>(ExprOp::FSub), false}},
       {"fmul", {Opcode::ExprBinary, static_cast<uint8_t>(ExprOp::FMul), false}},
       {"fdiv", {Opcode::ExprBinary, static_cast<uint8_t>(ExprOp::FDiv), false}},
+      {"fmuladd", {Opcode::ExprTernary, static_cast<uint8_t>(ExprOp::FMulAdd), false}},
       {"fneg", {Opcode::ExprUnary, static_cast<uint8_t>(ExprOp::FNeg), false}},
       {"fabs", {Opcode::ExprUnary, static_cast<uint8_t>(ExprOp::FAbs), false}},
       {"fsqrt", {Opcode::ExprUnary, static_cast<uint8_t>(ExprOp::FSqrt), false}},

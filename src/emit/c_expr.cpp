@@ -11,6 +11,89 @@
 
 namespace xdec::emit {
 
+namespace {
+
+[[nodiscard]] const char* floatType(uint32_t bits) noexcept {
+  return bits == 32 ? "float" : "double";
+}
+
+/// The <math.h> function that computes `op` exactly as the instruction does.
+[[nodiscard]] std::string mathFunction(il::ExprOp op, uint32_t bits) {
+  std::string name = op == il::ExprOp::FAbs    ? "fabs"
+                     : op == il::ExprOp::FSqrt ? "sqrt"
+                     : op == il::ExprOp::FCeil ? "ceil"
+                                               : "fma";
+  if (bits == 32) {
+    name += 'f';
+  }
+  return name;
+}
+
+}  // namespace
+
+const analysis::Variable* ExprPrinter::floatParameter(const il::Expr& expr) const {
+  if (expr.op != il::ExprOp::Bitcast || !expr.type.isFloat()) {
+    return nullptr;
+  }
+  const il::Expr& low = ctx_.function.expr(expr.operand(0));
+  if (low.op != il::ExprOp::Extract || low.immediate != 0) {
+    return nullptr;
+  }
+  const il::Expr& base = ctx_.function.expr(low.operand(0));
+  if (base.op != il::ExprOp::EntryReg) {
+    return nullptr;
+  }
+  const analysis::Variable* arg =
+      ctx_.variables.argumentFor(il::RegId{static_cast<uint32_t>(base.immediate)});
+  const bool matches = arg != nullptr && arg->isFpArg && arg->type.isFloat &&
+                       arg->type.width == expr.type.bits();
+  return matches ? arg : nullptr;
+}
+
+bool ExprPrinter::isTrivialLeaf(const il::Expr& expr) const {
+  const auto isPureAtom = [&](il::ExprId id) -> bool {
+    const il::Expr& e = ctx_.function.expr(id);
+    if (e.operandCount != 0) {
+      return false;
+    }
+    if (e.op == il::ExprOp::Value &&
+        ctx_.inlinedMemoryLoads.contains(static_cast<uint32_t>(e.immediate))) {
+      return false;
+    }
+    return true;
+  };
+  const auto isPureSimple = [&](il::ExprId id) -> bool {
+    if (isPureAtom(id)) {
+      return true;
+    }
+    const il::Expr& e = ctx_.function.expr(id);
+    if ((e.op == il::ExprOp::Trunc || e.op == il::ExprOp::ZExt || e.op == il::ExprOp::SExt ||
+         e.op == il::ExprOp::Bitcast || e.op == il::ExprOp::Extract) &&
+        e.operandCount == 1) {
+      return isPureAtom(e.operand(0));
+    }
+    return false;
+  };
+  switch (expr.op) {
+    case il::ExprOp::Trunc:
+    case il::ExprOp::ZExt:
+    case il::ExprOp::SExt:
+    case il::ExprOp::Bitcast:
+      return isPureSimple(expr.operand(0)) || floatParameter(expr) != nullptr;
+    case il::ExprOp::Extract:
+      return expr.type.isFloat() || isPureAtom(expr.operand(0));
+    case il::ExprOp::CmpEq:
+    case il::ExprOp::CmpNe:
+    case il::ExprOp::CmpLtU:
+    case il::ExprOp::CmpLeU:
+    case il::ExprOp::CmpLtS:
+    case il::ExprOp::CmpLeS:
+      return isPureSimple(expr.operand(0)) && isPureSimple(expr.operand(1));
+    default:
+      return expr.operandCount == 0;
+  }
+}
+
 bool ExprPrinter::isRedundantRootZext(const il::Expr& expr) const {
   if (expr.op != il::ExprOp::ZExt) {
     return false;
@@ -43,25 +126,42 @@ std::vector<PendingCseDecl> ExprPrinter::takePendingHlDecls() {
 
 void ExprPrinter::countReferences(il::ExprId root) {
   // Two-pass iterative traversal:
-  //   1. Count DAG references and build post-order of newly seen subtrees.
-  //   2. Compute bottom-up inline AST node cost and hoist any oversized pure
-  //      scalar-integer subexpression (`cost >= kMaxInlineExprCost`) into a
-  //      `_cseN` temporary so wide NEON/SIMD expressions never explode into
-  //      multi-kilobyte single lines.
-  std::vector<il::ExprId> stack{root};
-  std::vector<il::ExprId> order;
+  //   1. Count DAG references and build topological post-order of newly seen
+  //      subtrees (using explicit post-order frames so every child precedes its
+  //      parent even on general DAGs).
+  //   2. Compute bottom-up inline AST node cost and nesting depth, and hoist
+  //      any oversized or overly deep pure scalar/float subexpression into a
+  //      `_cseN` temporary so deep arithmetic chains (e.g. 400-round obfuscated
+  //      code) split cleanly into sequential temporaries instead of blowing up
+  //      compiler bracket depth or the C++ call stack.
+  struct Frame {
+    il::ExprId id;
+    bool expanded = false;
+  };
+  std::vector<Frame> stack;
+  std::vector<il::ExprId> postOrder;
+  const bool rootFirst = referenceCounts_.find(root.index()) == referenceCounts_.end();
   ++referenceCounts_[root.index()];
-  const auto visit = [&](il::ExprId child) {
+  if (rootFirst) {
+    stack.push_back({root, false});
+  }
+
+  const auto pushChild = [&](il::ExprId child) {
     const bool first = referenceCounts_.find(child.index()) == referenceCounts_.end();
     ++referenceCounts_[child.index()];
     if (first) {
-      stack.push_back(child);
+      stack.push_back({child, false});
     }
   };
   while (!stack.empty()) {
-    const il::ExprId id = stack.back();
-    stack.pop_back();
-    order.push_back(id);
+    Frame& top = stack.back();
+    if (top.expanded) {
+      postOrder.push_back(top.id);
+      stack.pop_back();
+      continue;
+    }
+    top.expanded = true;
+    const il::ExprId id = top.id;
     if (ctx_.dynamicAllocs.lookup(id) != nullptr) {
       continue;
     }
@@ -70,58 +170,147 @@ void ExprPrinter::countReferences(il::ExprId root) {
       if (const auto inlined =
               ctx_.inlinedMemoryLoads.find(static_cast<uint32_t>(expr.immediate));
           inlined != ctx_.inlinedMemoryLoads.end()) {
-        visit(inlined->second.address);
+        pushChild(inlined->second.address);
       }
       continue;
     }
     for (unsigned index = 0; index < expr.operandCount; ++index) {
-      visit(expr.operand(index));
+      pushChild(expr.operand(index));
     }
   }
 
   std::unordered_map<uint32_t, unsigned> cost;
-  cost.reserve(order.size());
-  for (auto it = order.rbegin(); it != order.rend(); ++it) {
-    const il::ExprId id = *it;
+  std::unordered_map<uint32_t, unsigned> depth;
+  cost.reserve(postOrder.size());
+  depth.reserve(postOrder.size());
+  for (const il::ExprId id : postOrder) {
     const il::Expr& expr = ctx_.function.expr(id);
     if (ctx_.dynamicAllocs.lookup(id) != nullptr || expr.operandCount == 0) {
       cost[id.index()] = 1;
+      depth[id.index()] = 1;
       continue;
     }
-    unsigned total = 1;
+    unsigned totalCost = 1;
+    unsigned maxChildDepth = 0;
     for (unsigned index = 0; index < expr.operandCount; ++index) {
       const il::ExprId child = expr.operand(index);
       const auto cit = cost.find(child.index());
-      total += (cit != cost.end()) ? cit->second : 1;
+      totalCost += (cit != cost.end()) ? cit->second : 1;
+      const auto dit = depth.find(child.index());
+      maxChildDepth = std::max(maxChildDepth, (dit != depth.end()) ? dit->second : 1u);
     }
-    const bool isTrivialLeafCast =
-        (expr.op == il::ExprOp::Trunc || expr.op == il::ExprOp::ZExt ||
-         expr.op == il::ExprOp::SExt || expr.op == il::ExprOp::Bitcast) &&
-        expr.operandCount == 1 && ctx_.function.expr(expr.operand(0)).operandCount == 0;
+    const unsigned nodeDepth = maxChildDepth + 1;
     const auto rc = referenceCounts_.find(id.index());
     const bool alreadyShared = rc != referenceCounts_.end() && rc->second >= 2;
-    if (id != root && !isTrivialLeafCast && expr.type.isScalarInteger() &&
-        (alreadyShared || total >= kMaxInlineExprCost)) {
-      if (total >= kMaxInlineExprCost) {
+    const bool hoistableType = expr.type.isScalarInteger() || expr.type.isFloat();
+    const bool exceedsBudget =
+        totalCost >= kMaxInlineExprCost || nodeDepth >= kMaxInlineExprDepth;
+    if (id != root && !isTrivialLeaf(expr) && hoistableType &&
+        (alreadyShared || exceedsBudget)) {
+      if (exceedsBudget) {
         heavyHoist_.insert(id.index());
       }
       cost[id.index()] = 1;
+      depth[id.index()] = 1;
     } else {
-      cost[id.index()] = total;
+      cost[id.index()] = totalCost;
+      depth[id.index()] = nodeDepth;
     }
   }
 }
 
-bool ExprPrinter::isShared(il::ExprId id, const il::Expr& expr) const {
-  if (expr.operandCount == 0 || !expr.type.isScalarInteger()) {
-    return false;
+void ExprPrinter::materializeHoistedDescendants(il::ExprId root) {
+  // Iteratively collect unmaterialized hoisted descendants reachable along
+  // unconditionally evaluated paths from `root` in bottom-up post-order, and
+  // materialize each one into its own `_cseN` temporary before lowering `root`.
+  // This bounds C++ recursion depth to O(kMaxInlineExprDepth) even for
+  // arbitrarily deep (e.g. 10,000-round) expression chains.
+  struct Frame {
+    il::ExprId id;
+    bool expanded = false;
+  };
+  std::vector<Frame> stack;
+  std::unordered_set<uint32_t> visited;
+  std::vector<il::ExprId> order;
+
+  stack.push_back({root, false});
+  visited.insert(root.index());
+  while (!stack.empty()) {
+    Frame& top = stack.back();
+    if (top.expanded) {
+      if (top.id != root && !materialized_.contains(top.id.index()) &&
+          heavyHoist_.contains(top.id.index())) {
+        order.push_back(top.id);
+      }
+      stack.pop_back();
+      continue;
+    }
+    top.expanded = true;
+    const il::ExprId id = top.id;
+    if (id != root && materialized_.contains(id.index())) {
+      continue;
+    }
+    if (ctx_.dynamicAllocs.lookup(id) != nullptr) {
+      continue;
+    }
+    const il::Expr& expr = ctx_.function.expr(id);
+    // Do not unconditionally hoist subexpressions out of short-circuiting arms
+    // (`Select` taken/untaken arms or boolean `&&` / `||` RHS) because those
+    // arms may guard a division or dereference.
+    unsigned limit = expr.operandCount;
+    if (expr.op == il::ExprOp::Select) {
+      limit = 1;  // only the condition is unconditionally evaluated
+    } else if ((expr.op == il::ExprOp::And || expr.op == il::ExprOp::Or) &&
+               expr.type.isScalarInteger() && expr.type.bits() == 1) {
+      limit = 1;  // only LHS of short-circuit && / || is unconditional
+    }
+    for (unsigned index = 0; index < limit; ++index) {
+      const il::ExprId child = expr.operand(index);
+      if (!materialized_.contains(child.index()) && visited.insert(child.index()).second) {
+        stack.push_back({child, false});
+      }
+    }
   }
-  // A single cast of a leaf (e.g. `(uint32_t)t3`) is clearer repeated inline
-  // than hoisted into a synthetic `_cseN` temporary.
-  if ((expr.op == il::ExprOp::Trunc || expr.op == il::ExprOp::ZExt ||
-       expr.op == il::ExprOp::SExt || expr.op == il::ExprOp::Bitcast) &&
-      expr.operandCount == 1 &&
-      ctx_.function.expr(expr.operand(0)).operandCount == 0) {
+
+  for (const il::ExprId node : order) {
+    if (!materialized_.contains(node.index())) {
+      materializeOne(node);
+    }
+  }
+}
+
+void ExprPrinter::materializeOne(il::ExprId id) {
+  const il::Expr& expr = ctx_.function.expr(id);
+  const std::string name = std::format("_cse{}", cseCounter_++);
+  bool pointer = false;
+  const bool isFloat = expr.type.isFloat();
+  HlExprPtr initAst;
+  if (!isFloat) {
+    if (auto rendered =
+            AddressRenderer(ctx_).render(id, AddressRole::PointerValue, 8);
+        rendered.has_value() && rendered->pointer) {
+      pointer = true;
+      initAst = hlStamp(id, std::move(rendered->expr));
+    }
+  }
+  if (!initAst) {
+    initAst = isRedundantRootZext(expr) ? unsignedToHlExpr(expr.operand(0)) : hlInner(id);
+  }
+  const uint32_t bits = expr.type.bits();
+  if (pointer) {
+    ctx_.hlTypes.declare(name, ctx_.hlTypes.parse("uint8_t*"));
+  } else if (isFloat) {
+    ctx_.hlTypes.declare(name, ctx_.hlTypes.parse(bits == 32 ? "float" : "double"));
+  } else {
+    ctx_.hlTypes.declare(name, HlType::integer(bits, false));
+  }
+  ctx_.cseTemps.push_back(CseTemp{name, bits, pointer, isFloat});
+  pendingDecls_.push_back(PendingCseDecl{name, std::move(initAst)});
+  materialized_.emplace(id.index(), MaterializedEntry{name, pointer});
+}
+
+bool ExprPrinter::isShared(il::ExprId id, const il::Expr& expr) const {
+  if (isTrivialLeaf(expr) || (!expr.type.isScalarInteger() && !expr.type.isFloat())) {
     return false;
   }
   if (heavyHoist_.contains(id.index())) {
@@ -139,8 +328,11 @@ HlExprPtr ExprPrinter::materializeAsHl(il::ExprId id, const std::string& preferr
   if (!isShared(id, expr)) {
     return nullptr;
   }
+  if (!heavyHoist_.empty()) {
+    materializeHoistedDescendants(id);
+  }
   HlExprPtr init =
-      isRedundantRootZext(expr) ? integerToHlExpr(expr.operand(0)) : hlInner(id);
+      isRedundantRootZext(expr) ? unsignedToHlExpr(expr.operand(0)) : hlInner(id);
   materialized_.emplace(id.index(), MaterializedEntry{preferredName, false});
   return init;
 }
@@ -163,6 +355,15 @@ HlExprPtr ExprPrinter::hlStamp(il::ExprId id, HlExprPtr node) const {
 
 HlExprPtr ExprPrinter::toHlExpr(il::ExprId id) { return hlValue(id).expr; }
 
+HlExprPtr ExprPrinter::unsignedToHlExpr(il::ExprId id) {
+  const il::Type type = ctx_.function.expr(id).type;
+  HlExprPtr node = integerToHlExpr(id);
+  if (!type.isScalarInteger() || type.bits() < 8 || ctx_.hlTypes.widensAsUnsigned(*node)) {
+    return node;
+  }
+  return hlStamp(id, HlExpr::makeCast(intType(type.bits()), std::move(node)));
+}
+
 HlExprPtr ExprPrinter::integerToHlExpr(il::ExprId id) {
   HlNode operand = hlValue(id);
   if (operand.pointer) {
@@ -172,49 +373,6 @@ HlExprPtr ExprPrinter::integerToHlExpr(il::ExprId id) {
 }
 
 HlExprPtr ExprPrinter::pointerToHlExpr(il::ExprId id, uint32_t width) {
-  // IDA-style clean byte-offset pointer expression (`base + 0x50`) when the
-  // address classifies as a base register/temp +/- constant byte displacement.
-  if (ctx_.frame.classify(id).kind == analysis::AddressKind::Other) {
-    if (const std::optional<analysis::AddressExpr> address =
-            ctx_.addressExpressions.classify(id);
-        address.has_value() &&
-        (address->kind == analysis::AddressBaseKind::Argument ||
-         address->kind == analysis::AddressBaseKind::Value)) {
-      const il::Expr& baseExpr = ctx_.function.expr(address->base);
-      std::string baseName;
-      if (baseExpr.op == il::ExprOp::EntryReg) {
-        if (const analysis::Variable* arg = ctx_.variables.argumentFor(
-                il::RegId{static_cast<uint32_t>(baseExpr.immediate)})) {
-          baseName = ctx_.argumentName(*arg);
-        }
-      } else if (baseExpr.op == il::ExprOp::Value) {
-        const il::ValueId val{static_cast<uint32_t>(baseExpr.immediate)};
-        if (const std::string* tmp = ctx_.tempFor(val)) {
-          baseName = *tmp;
-        } else if (const analysis::Variable* v = ctx_.variables.tempFor(val)) {
-          baseName = v->name;
-        }
-      }
-      if (!baseName.empty()) {
-        HlExprPtr ptr = HlExpr::makeVar(std::move(baseName));
-        if (address->byteOffset != 0) {
-          if (address->byteOffset > 0) {
-            ptr = HlExpr::makeBinary(
-                "+", std::move(ptr),
-                HlExpr::makeConst(static_cast<uint64_t>(address->byteOffset)));
-          } else {
-            ptr = HlExpr::makeBinary(
-                "-", std::move(ptr),
-                HlExpr::makeConst(static_cast<uint64_t>(-address->byteOffset)));
-          }
-          if (width != 0 && width != 8) {
-            ptr = HlExpr::makeCast(intType(width) + "*", std::move(ptr));
-          }
-        }
-        return hlStamp(id, std::move(ptr));
-      }
-    }
-  }
   if (auto rendered =
           AddressRenderer(ctx_).render(id, AddressRole::PointerValue, width)) {
     if (rendered->pointer) {
@@ -237,7 +395,7 @@ HlExprPtr ExprPrinter::rootToHlExpr(il::ExprId id) {
   }
   const il::Expr& expr = ctx_.function.expr(id);
   if (!isShared(id, expr) && isRedundantRootZext(expr)) {
-    return integerToHlExpr(expr.operand(0));
+    return unsignedToHlExpr(expr.operand(0));
   }
   return toHlExpr(id);
 }
@@ -252,7 +410,7 @@ HlExprPtr ExprPrinter::rootIntegerToHlExpr(il::ExprId id) {
   }
   const il::Expr& expr = ctx_.function.expr(id);
   if (!isShared(id, expr) && isRedundantRootZext(expr)) {
-    return integerToHlExpr(expr.operand(0));
+    return unsignedToHlExpr(expr.operand(0));
   }
   return integerToHlExpr(id);
 }
@@ -445,9 +603,11 @@ ExprPrinter::HlNode ExprPrinter::hlValue(il::ExprId id) {
       decompose(decompose, id, +1, 0);
       if (ok && spCount == 1 && dynIndex.valid() && constDelta < 0) {
         if (const analysis::Variable* local = ctx_.variables.localAt(constDelta)) {
-          return {hlStamp(id, HlExpr::makeBinary("+",
-                                                 HlExpr::makeAddressOf(HlExpr::makeVar(local->name)),
-                                                 integerToHlExpr(dynIndex))),
+          HlExprPtr base = HlExpr::makeAddressOf(HlExpr::makeVar(local->name));
+          if (!ctx_.hlTypes.of(*base).countsBytes()) {
+            base = HlExpr::makeCast("uint8_t*", std::move(base));
+          }
+          return {hlStamp(id, HlExpr::makeBinary("+", std::move(base), integerToHlExpr(dynIndex))),
                   true};
         }
       }
@@ -464,24 +624,36 @@ ExprPrinter::HlNode ExprPrinter::hlMaterialized(il::ExprId id) {
   if (expr.operandCount != 0 && !referenceCounts_.contains(id.index())) {
     countReferences(id);
   }
+  if (!heavyHoist_.empty()) {
+    materializeHoistedDescendants(id);
+  }
+  if (const auto cached = materialized_.find(id.index()); cached != materialized_.end()) {
+    return {hlStamp(id, HlExpr::makeVar(cached->second.name)), cached->second.pointer};
+  }
   if (!isShared(id, expr)) {
     return {hlInner(id), false};
   }
-  const std::string name = std::format("_cse{}", cseCounter_++);
-  bool pointer = false;
-  HlExprPtr initAst;
-  if (auto rendered =
-          AddressRenderer(ctx_).render(id, AddressRole::PointerValue, 8);
-      rendered.has_value() && rendered->pointer) {
-    pointer = true;
-    initAst = hlStamp(id, std::move(rendered->expr));
-  } else {
-    initAst = isRedundantRootZext(expr) ? integerToHlExpr(expr.operand(0)) : hlInner(id);
-  }
-  ctx_.cseTemps.push_back(CseTemp{name, expr.type.bits(), pointer});
-  pendingDecls_.push_back(PendingCseDecl{name, std::move(initAst)});
-  materialized_.emplace(id.index(), MaterializedEntry{name, pointer});
-  return {hlStamp(id, HlExpr::makeVar(name)), pointer};
+  materializeOne(id);
+  const MaterializedEntry& entry = materialized_.at(id.index());
+  return {hlStamp(id, HlExpr::makeVar(entry.name)), entry.pointer};
+}
+
+HlExprPtr ExprPrinter::reinterpretBits(const std::string& helper, HlType result,
+                                       HlExprPtr operand) {
+  ctx_.helpers.insert(helper);
+  ctx_.hlTypes.declare("xdec_" + helper, std::move(result));
+  std::vector<HlExprPtr> args;
+  args.push_back(std::move(operand));
+  auto call = HlExpr::makeCall(HlExpr::makeVar("xdec_" + helper), std::move(args));
+  call->isDirectCall = true;
+  return call;
+}
+
+HlExprPtr ExprPrinter::floatBinary(std::string op, const il::Expr& expr) {
+  auto node = HlExpr::makeBinary(std::move(op), toHlExpr(expr.operand(0)),
+                                 toHlExpr(expr.operand(1)));
+  node->keepsGrouping = true;
+  return node;
 }
 
 HlExprPtr ExprPrinter::hlWidthWrap(const il::Expr& expr, HlExprPtr node, bool sign) {
@@ -535,8 +707,14 @@ HlExprPtr ExprPrinter::hlSignedOperand(il::ExprId id, uint32_t width) {
 HlExprPtr ExprPrinter::hlInfix(il::ExprId id, std::string_view op, bool sign) {
   const il::Expr& e = ctx_.function.expr(id);
   const uint32_t width = e.type.bits();
-  HlExprPtr left =
-      sign ? hlSignedOperand(e.operand(0), width) : integerToHlExpr(e.operand(0));
+  // Division is the one operator here whose low bits depend on the sign.
+  const bool divides = op == "/" || op == "%";
+  const auto operand = [&](unsigned index) {
+    return sign      ? hlSignedOperand(e.operand(index), width)
+           : divides ? unsignedToHlExpr(e.operand(index))
+                     : integerToHlExpr(e.operand(index));
+  };
+  HlExprPtr left = operand(0);
   if (op == "+" && !sign) {
     uint64_t rhsConst = 0;
     if (ctx_.function.asConstant(e.operand(1), rhsConst)) {
@@ -557,8 +735,7 @@ HlExprPtr ExprPrinter::hlInfix(il::ExprId id, std::string_view op, bool sign) {
       }
     }
   }
-  HlExprPtr right =
-      sign ? hlSignedOperand(e.operand(1), width) : integerToHlExpr(e.operand(1));
+  HlExprPtr right = operand(1);
   return hlStamp(
       id, hlWidthWrap(e, HlExpr::makeBinary(std::string{op}, std::move(left), std::move(right)),
                       sign));
@@ -568,9 +745,15 @@ HlExprPtr ExprPrinter::hlShift(il::ExprId id, std::string_view op) {
   const il::Expr& e = ctx_.function.expr(id);
   const uint32_t width = e.type.bits();
   const il::Expr& source = ctx_.function.expr(e.operand(0));
+  uint64_t shifted = 0;
+  uint64_t amount = 0;
+  // A literal is an `int` until something says otherwise: `0x1 << n` stops at
+  // bit 31.
+  const bool literal = ctx_.function.asConstant(e.operand(0), shifted) &&
+                       !ctx_.function.asConstant(e.operand(1), amount);
   HlExprPtr left =
-      (source.type.isScalarInteger() && source.type.bits() == width)
-          ? integerToHlExpr(e.operand(0))
+      (source.type.isScalarInteger() && source.type.bits() == width && !literal)
+          ? unsignedToHlExpr(e.operand(0))
           : hlStamp(e.operand(0), HlExpr::makeCast(intType(width), integerToHlExpr(e.operand(0))));
   return hlStamp(id, hlWidthWrap(e,
                                  HlExpr::makeBinary(std::string{op}, std::move(left),
@@ -586,19 +769,20 @@ HlExprPtr ExprPrinter::hlEqualityOperand(
     const uint32_t bits = source.type.isScalarInteger() ? source.type.bits() : 0;
     const bool fits = bits >= 64 || (bits != 0 && *comparedConstant < (uint64_t{1} << bits));
     if (fits) {
-      return integerToHlExpr(expr.operand(0));
+      return hlEqualityOperand(expr.operand(0), comparedConstant);
     }
   }
   // Comparing a pointer directly against 0 (NULL) is valid C without casting
   // the pointer to `uint64_t`: emit `arg2 != 0x0`, not `(uint64_t)arg2 != 0x0`.
   if (comparedConstant.has_value() && *comparedConstant == 0) {
-    HlNode node = hlValue(id);
-    if (node.pointer) {
-      return std::move(node.expr);
-    }
-    return std::move(node.expr);
+    return toHlExpr(id);
   }
-  return integerToHlExpr(id);
+  // Below `int` both sides promote with their sign, so a negative `int16_t`
+  // would never equal the 0xffff the machine compared it with.
+  const uint32_t width = expr.type.isScalarInteger() ? expr.type.bits() : 64;
+  const bool constantIsPositive =
+      comparedConstant.has_value() && *comparedConstant < (uint64_t{1} << (width - 1));
+  return width < 32 && !constantIsPositive ? unsignedToHlExpr(id) : integerToHlExpr(id);
 }
 
 HlExprPtr ExprPrinter::hlCompare(il::ExprId id, std::string_view op, bool sign) {
@@ -651,8 +835,8 @@ HlExprPtr ExprPrinter::hlCompare(il::ExprId id, std::string_view op, bool sign) 
                                 leftIsConstant ? std::optional<uint64_t>{leftConstant}
                                                : std::nullopt)));
     }
-    return hlStamp(id, HlExpr::makeBinary(std::string{op}, integerToHlExpr(e.operand(0)),
-                                          integerToHlExpr(e.operand(1))));
+    return hlStamp(id, HlExpr::makeBinary(std::string{op}, unsignedToHlExpr(e.operand(0)),
+                                          unsignedToHlExpr(e.operand(1))));
   }
   return hlStamp(id, HlExpr::makeBinary(std::string{op}, hlSignedOperand(e.operand(0), width),
                                         hlSignedOperand(e.operand(1), width)));
@@ -701,18 +885,37 @@ HlExprPtr ExprPrinter::hlSignExtend(il::ExprId id) {
 }
 
 HlExprPtr ExprPrinter::hlInner(il::ExprId id) {
-  if (exprDepth_ >= kMaxExprDepth) {
-    return hlStamp(id, HlExpr::makeRaw("/*expr-depth-limit*/0x0"));
-  }
-  struct DepthScope {
-    unsigned& d;
-    explicit DepthScope(unsigned& depth) noexcept : d(depth) { ++d; }
-    ~DepthScope() noexcept { --d; }
-  };
-  const DepthScope guard(exprDepth_);
   const il::Expr& e = ctx_.function.expr(id);
   switch (e.op) {
     case il::ExprOp::Const:
+      if (e.type.isFloat()) {
+        if (e.type.bits() == 64) {
+          const double d = std::bit_cast<double>(e.immediate);
+          if (std::isfinite(d)) {
+            std::string s = std::format("{}", d);
+            if (s.find('.') == std::string::npos && s.find('e') == std::string::npos &&
+                s.find('E') == std::string::npos) {
+              s += ".0";
+            }
+            return hlStamp(id, HlExpr::makeFloatLit(std::move(s), d, 64));
+          }
+          return hlStamp(id, reinterpretBits("f64_from_bits", ctx_.hlTypes.parse("double"),
+                                             HlExpr::makeConst(e.immediate)));
+        }
+        if (e.type.bits() == 32) {
+          const float f = std::bit_cast<float>(static_cast<uint32_t>(e.immediate));
+          if (std::isfinite(f)) {
+            std::string s = std::format("{}", f);
+            if (s.find('.') == std::string::npos && s.find('e') == std::string::npos &&
+                s.find('E') == std::string::npos) {
+              s += ".0";
+            }
+            return hlStamp(id, HlExpr::makeFloatLit(s + "f", static_cast<double>(f), 32));
+          }
+          return hlStamp(id, reinterpretBits("f32_from_bits", ctx_.hlTypes.parse("float"),
+                                             HlExpr::makeConst(e.immediate & 0xffffffffu)));
+        }
+      }
       if (e.type.bits() == 64 && e.immediate >= 0x10000 && ctx_.options.addresses) {
         const AddressFacts facts = ctx_.options.addresses(e.immediate);
         if (facts.cstringSection) {
@@ -748,12 +951,14 @@ HlExprPtr ExprPrinter::hlInner(il::ExprId id) {
         return hlStamp(id, HlExpr::makeVar(ctx_.argumentName(*arg)));
       }
       const il::RegisterInfo& info = ctx_.function.registers()[root];
-      if (info.name == "x8") {
+      if (ctx_.abi.isIndirectResult(root)) {
         ctx_.hasSret = true;
         return hlStamp(id, HlExpr::makeVar("_sret"));
       }
       const std::string name = std::format("__entry_{}", info.name);
-      ctx_.entryLeaves.emplace(name, info.bits == 0 ? 64 : info.bits);
+      const uint32_t width = info.bits == 0 ? 64 : info.bits;
+      ctx_.entryLeaves.emplace(name, width);
+      ctx_.hlTypes.declare(name, HlType::integer(width, false));
       if (ctx_.options.entryRegs != nullptr) {
         if (const std::optional<uint64_t> resolved =
                 ctx_.options.entryRegs->resolve(info.name)) {
@@ -830,7 +1035,29 @@ HlExprPtr ExprPrinter::hlInner(il::ExprId id) {
       return hlStamp(id, std::move(call));
     }
     case il::ExprOp::Bitcast: {
+      if (const analysis::Variable* arg = floatParameter(e)) {
+        return hlStamp(id, HlExpr::makeVar(ctx_.argumentName(*arg)));
+      }
       if (e.type.isFloat()) {
+        // Round-trip `Bitcast:fN(Extract:iN(ZExt:i128(Bitcast:iN(x:fN)), 0))`:
+        // emit the float directly without an integer-bits detour.
+        il::ExprId inner = e.operand(0);
+        if (ctx_.function.expr(inner).op == il::ExprOp::Extract &&
+            ctx_.function.expr(inner).immediate == 0 &&
+            ctx_.function.expr(inner).operandCount == 1) {
+          const il::ExprId extSrc = ctx_.function.expr(inner).operand(0);
+          if (ctx_.function.expr(extSrc).op == il::ExprOp::ZExt &&
+              ctx_.function.expr(extSrc).operandCount == 1 &&
+              ctx_.function.expr(ctx_.function.expr(extSrc).operand(0)).type ==
+                  ctx_.function.expr(inner).type) {
+            inner = ctx_.function.expr(extSrc).operand(0);
+          }
+        }
+        const il::Expr& src = ctx_.function.expr(inner);
+        if (src.op == il::ExprOp::Bitcast && src.operandCount == 1 &&
+            ctx_.function.expr(src.operand(0)).type == e.type) {
+          return toHlExpr(src.operand(0));
+        }
         uint64_t bits = 0;
         if (ctx_.function.asConstant(e.operand(0), bits)) {
           if (e.type.bits() == 64) {
@@ -855,8 +1082,14 @@ HlExprPtr ExprPrinter::hlInner(il::ExprId id) {
             }
           }
         }
-        return hlStamp(id, HlExpr::makeCast(e.type.bits() == 32 ? "float" : "double",
-                                            integerToHlExpr(e.operand(0))));
+        return hlStamp(id, reinterpretBits(std::format("f{}_from_bits", e.type.bits()),
+                                           ctx_.hlTypes.parse(floatType(e.type.bits())),
+                                           integerToHlExpr(e.operand(0))));
+      }
+      if (ctx_.function.expr(e.operand(0)).type.isFloat()) {
+        return hlStamp(id, reinterpretBits(std::format("bits_from_f{}", e.type.bits()),
+                                           HlType::integer(e.type.bits(), false),
+                                           toHlExpr(e.operand(0))));
       }
       return hlStamp(id, HlExpr::makeCast(intType(e.type.bits()), integerToHlExpr(e.operand(0))));
     }
@@ -866,7 +1099,7 @@ HlExprPtr ExprPrinter::hlInner(il::ExprId id) {
       auto hi = HlExpr::makeBinary(
           "<<", HlExpr::makeCast(tname, integerToHlExpr(e.operand(0))),
           HlExpr::makeConst(lowWidth));
-      auto lo = HlExpr::makeCast(tname, integerToHlExpr(e.operand(1)));
+      auto lo = HlExpr::makeCast(tname, unsignedToHlExpr(e.operand(1)));
       return hlStamp(id, HlExpr::makeBinary("|", std::move(hi), std::move(lo)));
     }
     case il::ExprOp::Neg:
@@ -906,7 +1139,10 @@ HlExprPtr ExprPrinter::hlInner(il::ExprId id) {
                                        HlExpr::makeConst(1)),
                     HlExpr::makeConst(0)));
       }
-      return hlStamp(id, HlExpr::makeCast(intType(e.type.bits()), integerToHlExpr(e.operand(0))));
+      return hlStamp(id, HlExpr::makeCast(intType(e.type.bits()),
+                                          e.op == il::ExprOp::ZExt
+                                              ? unsignedToHlExpr(e.operand(0))
+                                              : integerToHlExpr(e.operand(0))));
     }
     case il::ExprOp::SExt:
       return hlSignExtend(id);
@@ -915,6 +1151,11 @@ HlExprPtr ExprPrinter::hlInner(il::ExprId id) {
                                             toHlExpr(e.operand(2))));
     case il::ExprOp::Extract: {
       const uint32_t width = e.type.bits();
+      if (e.type.isFloat()) {
+        // One member of a struct of floats.
+        return hlStamp(id, HlExpr::makeIndex(HlExpr::makeMember(toHlExpr(e.operand(0)), "v"),
+                                             HlExpr::makeConst(e.immediate / width)));
+      }
       if (width == 1) {
         if (e.immediate < 64) {
           return hlStamp(
@@ -935,6 +1176,21 @@ HlExprPtr ExprPrinter::hlInner(il::ExprId id) {
                     HlExpr::makeConst(0)));
       }
       if (e.immediate == 0) {
+        const il::Expr& base = ctx_.function.expr(e.operand(0));
+        if (base.op == il::ExprOp::ZExt && base.operandCount == 1 &&
+            ctx_.function.expr(base.operand(0)).type == e.type) {
+          return integerToHlExpr(base.operand(0));
+        }
+        if (base.op == il::ExprOp::EntryReg) {
+          const il::RegId root{static_cast<uint32_t>(base.immediate)};
+          if (const analysis::Variable* arg = ctx_.variables.argumentFor(root);
+              arg != nullptr && arg->isFpArg && arg->type.isFloat &&
+              arg->type.width == width) {
+            return hlStamp(id, reinterpretBits(std::format("bits_from_f{}", width),
+                                               HlType::integer(width, false),
+                                               HlExpr::makeVar(ctx_.argumentName(*arg))));
+          }
+        }
         return hlStamp(id, HlExpr::makeCast(intType(width), integerToHlExpr(e.operand(0))));
       }
       return hlStamp(
@@ -983,22 +1239,28 @@ HlExprPtr ExprPrinter::hlInner(il::ExprId id) {
     case il::ExprOp::FlagDef:
       return hlStamp(id, HlExpr::makeRaw("/*flagdef*/0x0"));
     case il::ExprOp::FAdd:
+      return hlStamp(id, floatBinary("+", e));
     case il::ExprOp::FSub:
+      return hlStamp(id, floatBinary("-", e));
     case il::ExprOp::FMul:
+      return hlStamp(id, floatBinary("*", e));
     case il::ExprOp::FDiv:
+      return hlStamp(id, floatBinary("/", e));
     case il::ExprOp::FNeg:
+      return hlStamp(id, HlExpr::makeUnary("-", toHlExpr(e.operand(0))));
     case il::ExprOp::FAbs:
     case il::ExprOp::FSqrt:
-    case il::ExprOp::FCeil: {
-      const std::string name = std::format("{}{}", il::toString(e.op), e.type.bits());
+    case il::ExprOp::FCeil:
+    case il::ExprOp::FMulAdd: {
+      const std::string name = mathFunction(e.op, e.type.bits());
       ctx_.helpers.insert(name);
       std::vector<HlExprPtr> args;
       args.reserve(e.operandCount);
       for (unsigned index = 0; index < e.operandCount; ++index) {
         args.push_back(toHlExpr(e.operand(index)));
       }
-      auto call =
-          HlExpr::makeCall(HlExpr::makeVar(std::format("xdec_{}", name)), std::move(args));
+      ctx_.hlTypes.declare(name, ctx_.hlTypes.parse(floatType(e.type.bits())));
+      auto call = HlExpr::makeCall(HlExpr::makeVar(name), std::move(args));
       call->isDirectCall = true;
       return hlStamp(id, std::move(call));
     }
@@ -1020,7 +1282,7 @@ HlExprPtr ExprPrinter::hlInner(il::ExprId id) {
       return hlStamp(id, std::move(call));
     }
     case il::ExprOp::FpConvert:
-      return hlStamp(id, HlExpr::makeCast(e.type.bits() == 32 ? "float" : "double",
+      return hlStamp(id, HlExpr::makeCast(floatType(e.type.bits()),
                                           toHlExpr(e.operand(0))));
     case il::ExprOp::FpToIntS:
     case il::ExprOp::FpToIntU:
@@ -1031,8 +1293,8 @@ HlExprPtr ExprPrinter::hlInner(il::ExprId id) {
       const uint32_t srcBits = ctx_.function.expr(e.operand(0)).type.bits();
       HlExprPtr src = (e.op == il::ExprOp::IntToFpS)
                           ? hlSignedOperand(e.operand(0), srcBits)
-                          : integerToHlExpr(e.operand(0));
-      return hlStamp(id, HlExpr::makeCast(e.type.bits() == 32 ? "float" : "double",
+                          : unsignedToHlExpr(e.operand(0));
+      return hlStamp(id, HlExpr::makeCast(floatType(e.type.bits()),
                                           std::move(src)));
     }
     case il::ExprOp::Count:

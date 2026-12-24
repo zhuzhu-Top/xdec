@@ -192,6 +192,7 @@ class PyImage {
   mutable std::unique_ptr<xdec::spec::SpecEngine> engine_;
   mutable std::shared_ptr<const xdec::analysis::WriteFreeDataIndex> writeFreeData_;
   mutable std::shared_ptr<const xdec::analysis::LazyTableIndex> lazyTables_;
+  mutable xdec::ReturnSitesQuery returnSites_;
 };
 
 // Domain module registration entry points.

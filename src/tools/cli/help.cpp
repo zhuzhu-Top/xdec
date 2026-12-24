@@ -35,6 +35,7 @@ constexpr auto kCommands = std::to_array<CommandHelp>({
         "  --lang c|objc                output language (default: c)\n"
         "  --allow-unresolved           seal unresolved indirect branches instead of failing\n"
         "  --rounds <n>                 max discovery rounds (default: 8)\n"
+        "  --forward-decls              declare callees and globals so the output compiles on its own\n"
         "  --ipa --ipa-root <va>        propagate interprocedural caller constants\n"
         "  --profile                    print per-stage timings\n"
         "examples:\n"

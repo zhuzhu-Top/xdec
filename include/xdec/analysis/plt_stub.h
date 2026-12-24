@@ -47,4 +47,14 @@ namespace xdec::analysis {
                                                                const ByteReader& reader,
                                                                const MemoryFacts& facts);
 
+/// The function in this image a call to `target` names: the definition behind
+/// `target` when it is a PLT stub, `target` itself when it is not a stub.
+/// Nullopt for a stub whose function is defined elsewhere.
+///
+/// A library calls its own exported functions through stubs, and another module
+/// may interpose one. Take from the definition only what a replacement has to
+/// honour too, its signature and whether it returns, and not what its body does.
+[[nodiscard]] std::optional<uint64_t> definitionBehind(uint64_t target, const ByteReader& reader,
+                                                       const MemoryFacts& facts);
+
 }  // namespace xdec::analysis

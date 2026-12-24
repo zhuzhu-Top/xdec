@@ -8,9 +8,12 @@
 #include <algorithm>
 #include <cctype>
 #include <format>
+#include <map>
 #include <optional>
+#include <set>
 #include <unordered_map>
 #include <unordered_set>
+#include <utility>
 #include <vector>
 
 #include "ast_lower.h"
@@ -34,6 +37,7 @@ class Assembler {
 
   PrintResult run() {
     nameResultTemps();
+    ctx_.hlTypes.declareVariables();
     HlFunction hl;
     const std::string body = [&] {
       XDEC_SPAN(span, "emit", "statements");
@@ -59,7 +63,7 @@ class Assembler {
     const std::string locals = declarations(usedIdents);
     const std::string head = signature();
 
-    std::string out = preamble(usedIdents, locals, head);
+    std::string out = preamble(hl, usedIdents, body, locals, head);
     declSpan.end();
     out += location();
     out += head;
@@ -83,8 +87,8 @@ class Assembler {
     return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '_';
   }
 
-  /// Extracts code identifiers from a `HlExprKind::Raw` fragment while
-  /// skipping C comments (`/* ... */`) and string literals (`"..."`).
+  /// Extracts code identifiers from C text while skipping comments and string
+  /// literals.
   static void collectRawIdentifiers(std::string_view raw,
                                     std::unordered_set<std::string_view>& out) {
     const std::size_t n = raw.size();
@@ -97,6 +101,12 @@ class Assembler {
           ++i;
         }
         i = (i + 1 < n) ? i + 2 : n;
+        continue;
+      }
+      if (ch == '/' && i + 1 < n && raw[i + 1] == '/') {
+        while (i < n && raw[i] != '\n') {
+          ++i;
+        }
         continue;
       }
       if (ch == '"') {
@@ -122,91 +132,75 @@ class Assembler {
     }
   }
 
-  /// Iterative AST traversal collecting every identifier actually referenced
-  /// by the simplified `HlFunction` body (ignoring comments and string literals).
+  /// Visits every statement and every expression below `root`, iteratively.
+  template <typename OnStmt, typename OnExpr>
+  static void walkAst(const HlStmt* root, OnStmt&& onStmt, OnExpr&& onExpr) {
+    std::vector<const HlStmt*> stmts;
+    std::vector<const HlExpr*> exprs;
+    const auto pushStmt = [&stmts](const HlStmtPtr& stmt) {
+      if (stmt) {
+        stmts.push_back(stmt.get());
+      }
+    };
+    const auto pushExpr = [&exprs](const HlExprPtr& expr) {
+      if (expr) {
+        exprs.push_back(expr.get());
+      }
+    };
+    if (root != nullptr) {
+      stmts.push_back(root);
+    }
+    while (!stmts.empty()) {
+      const HlStmt& stmt = *stmts.back();
+      stmts.pop_back();
+      onStmt(stmt);
+      pushExpr(stmt.cond);
+      pushExpr(stmt.lhs);
+      pushExpr(stmt.rhs);
+      while (!exprs.empty()) {
+        const HlExpr& expr = *exprs.back();
+        exprs.pop_back();
+        onExpr(expr);
+        pushExpr(expr.cond);
+        pushExpr(expr.lhs);
+        pushExpr(expr.rhs);
+        std::for_each(expr.args.begin(), expr.args.end(), pushExpr);
+      }
+      std::for_each(stmt.items.begin(), stmt.items.end(), pushStmt);
+      pushStmt(stmt.thenArm);
+      pushStmt(stmt.elseArm);
+      for (const HlSwitchCase& arm : stmt.cases) {
+        pushStmt(arm.body);
+      }
+    }
+  }
+
+  /// Every identifier the simplified body actually references.
   [[nodiscard]] static std::unordered_set<std::string_view> collectUsedIdentifiers(
       const HlStmt* root, EmitLanguage language) {
     std::unordered_set<std::string_view> out;
-    if (root == nullptr) {
-      return out;
-    }
-    std::vector<const HlStmt*> stmtStack;
-    std::vector<const HlExpr*> exprStack;
-    stmtStack.push_back(root);
-
-    const auto pushExpr = [&](const HlExpr* expr) {
-      if (expr != nullptr) {
-        exprStack.push_back(expr);
-      }
-    };
-
-    while (!stmtStack.empty()) {
-      const HlStmt* stmt = stmtStack.back();
-      stmtStack.pop_back();
-      if (stmt == nullptr) {
-        continue;
-      }
-      if (stmt->kind == HlStmtKind::MultiAssign) {
-        for (const std::string& name : stmt->names) {
-          out.emplace(name);
-        }
-      } else if (stmt->kind == HlStmtKind::VarDecl && !stmt->text.empty()) {
-        out.emplace(stmt->text);
-      }
-      pushExpr(stmt->cond.get());
-      pushExpr(stmt->lhs.get());
-      pushExpr(stmt->rhs.get());
-
-      while (!exprStack.empty()) {
-        const HlExpr* expr = exprStack.back();
-        exprStack.pop_back();
-        if (expr == nullptr) {
-          continue;
-        }
-        switch (expr->kind) {
-          case HlExprKind::Var:
-            if (!expr->text.empty()) {
-              out.emplace(expr->text);
-            }
-            break;
-          case HlExprKind::CFStringLit:
-            if (language == EmitLanguage::C && !expr->extra.empty()) {
-              out.emplace(expr->extra);
-            }
-            break;
-          case HlExprKind::Raw:
-            collectRawIdentifiers(expr->text, out);
-            break;
-          default:
-            break;
-        }
-        pushExpr(expr->cond.get());
-        pushExpr(expr->lhs.get());
-        pushExpr(expr->rhs.get());
-        for (const HlExprPtr& arg : expr->args) {
-          pushExpr(arg.get());
-        }
-      }
-
-      for (const HlStmtPtr& item : stmt->items) {
-        if (item) {
-          stmtStack.push_back(item.get());
-        }
-      }
-      if (stmt->thenArm) {
-        stmtStack.push_back(stmt->thenArm.get());
-      }
-      if (stmt->elseArm) {
-        stmtStack.push_back(stmt->elseArm.get());
-      }
-      for (const HlSwitchCase& sc : stmt->cases) {
-        if (sc.body) {
-          stmtStack.push_back(sc.body.get());
-        }
-      }
-    }
+    walkAst(
+        root,
+        [&out](const HlStmt& stmt) {
+          if (stmt.kind == HlStmtKind::MultiAssign) {
+            out.insert(stmt.names.begin(), stmt.names.end());
+          } else if (stmt.kind == HlStmtKind::VarDecl && !stmt.text.empty()) {
+            out.emplace(stmt.text);
+          }
+        },
+        [&out, language](const HlExpr& expr) {
+          if (expr.kind == HlExprKind::Var && !expr.text.empty()) {
+            out.emplace(expr.text);
+          } else if (expr.kind == HlExprKind::CFStringLit && language == EmitLanguage::C &&
+                     !expr.extra.empty()) {
+            out.emplace(expr.extra);
+          } else if (expr.kind == HlExprKind::Raw) {
+            collectRawIdentifiers(expr.text, out);
+          }
+        });
     return out;
   }
+
   /// Every op result that must not be re-evaluated at its uses gets a name.
   /// For a load this is semantics, not style: SSA fixed the value at the
   /// definition, so re-printing the dereference at a later use would re-read
@@ -243,11 +237,11 @@ class Assembler {
 
   [[nodiscard]] std::string name() const {
     if (!ctx_.options.name.empty()) {
-      return ctx_.options.name;
+      return sanitizeCIdent(ctx_.options.name);
     }
     const SymbolRef symbol = ctx_.symbolAt(entryVa());
     if (symbol.exact() && symbol.isFunction) {
-      return symbol.name;
+      return sanitizeCIdent(symbol.name);
     }
     return std::format("sub_{:x}", entryVa());
   }
@@ -280,7 +274,16 @@ class Assembler {
   /// never reads is declared and left unused rather than skipped.
   [[nodiscard]] std::string signature() {
     std::vector<const analysis::Variable*> byIndex;
+    std::vector<const analysis::Variable*> fpByIndex;
     for (const analysis::Variable& variable : ctx_.variables.arguments()) {
+      if (variable.isFpArg) {
+        const int fpIdx = CContext::fpArgumentPosition(variable);
+        if (fpIdx >= 0) {
+          fpByIndex.resize(std::max(fpByIndex.size(), static_cast<std::size_t>(fpIdx) + 1));
+          fpByIndex[static_cast<std::size_t>(fpIdx)] = &variable;
+        }
+        continue;
+      }
       const int index = CContext::argumentPosition(variable);
       if (index < 0) {
         continue;
@@ -296,7 +299,7 @@ class Assembler {
     // whatever the body happened to read, and its count is a lower bound.
     const types::TypeEntry* proto = ctx_.prototype();
     if (proto != nullptr) {
-      return importedSignature(*proto, byIndex);
+      return importedSignature(*proto, byIndex, fpByIndex);
     }
 
     const std::optional<analysis::CType>& returned = ctx_.variables.returnType();
@@ -306,9 +309,10 @@ class Assembler {
         entrySym.exact() && !entrySym.typeEncoding.empty() &&
         entrySym.typeEncoding.front() == 'v';
     const std::string returnSpelling =
-        objcVoid ? std::string{"void"}
-                 : (typedReturn.valid() ? ctx_.spell(typedReturn)
-                                        : (returned ? returned->format() : "void"));
+        (objcVoid || ctx_.hasSret)
+            ? std::string{"void"}
+            : (typedReturn.valid() ? ctx_.spell(typedReturn)
+                                   : (returned ? returned->format() : "void"));
     if (ctx_.options.language == EmitLanguage::Objc) {
       if (entrySym.exact() && !entrySym.displayName.empty()) {
         std::vector<std::pair<std::string, std::string>> paramList;
@@ -354,6 +358,16 @@ class Assembler {
       out += std::format("{} {}", byIndex[index]->type.format(),
                          ctx_.argumentName(*byIndex[index]));
     }
+    for (std::size_t index = 0; index < fpByIndex.size(); ++index) {
+      out += printedParams++ == 0 ? "" : ", ";
+      if (fpByIndex[index] == nullptr) {
+        out += std::format("double {} /* unused */",
+                           ctx_.positionalFpArgumentName(static_cast<int>(index)));
+        continue;
+      }
+      out += std::format("{} {}", fpByIndex[index]->type.format(),
+                         ctx_.argumentName(*fpByIndex[index]));
+    }
     for (const analysis::Variable* sp : stackParams) {
       out += printedParams++ == 0 ? "" : ", ";
       if (sp->importedType.has_value()) {
@@ -384,19 +398,37 @@ class Assembler {
   /// leave the body referring to a parameter the signature never introduced.
   [[nodiscard]] std::string importedSignature(
       const types::TypeEntry& proto,
-      const std::vector<const analysis::Variable*>& byIndex) {
+      const std::vector<const analysis::Variable*>& byIndex,
+      const std::vector<const analysis::Variable*>& fpByIndex) {
     const std::optional<analysis::CType>& returned = ctx_.variables.returnType();
-    const std::string inferredReturn = returned ? returned->format() : "void";
+    const std::string inferredReturn =
+        ctx_.hasSret ? std::string{"void"} : (returned ? returned->format() : "void");
     std::string out =
         std::format("{} {}(", declaredOr(proto.returnType, inferredReturn), name());
     std::size_t printed = 0;
+    std::size_t intParamIdx = 0;
+    std::size_t fpParamIdx = 0;
     for (std::size_t index = 0; index < proto.params.size(); ++index) {
       const types::FunctionParam& param = proto.params[index];
+      const types::TypeEntry* pEntry =
+          ctx_.options.types->get(ctx_.options.types->resolveTypedef(param.type));
+      const bool isFloatParam = pEntry != nullptr && pEntry->kind == types::TypeKind::Float;
       std::string paramName = param.name;
       if (paramName.empty()) {
-        paramName = index < byIndex.size() && byIndex[index] != nullptr
-                        ? ctx_.argumentName(*byIndex[index])
-                        : ctx_.positionalArgumentName(static_cast<int>(index));
+        if (isFloatParam) {
+          paramName = fpParamIdx < fpByIndex.size() && fpByIndex[fpParamIdx] != nullptr
+                          ? ctx_.argumentName(*fpByIndex[fpParamIdx])
+                          : ctx_.positionalFpArgumentName(static_cast<int>(fpParamIdx));
+        } else {
+          paramName = intParamIdx < byIndex.size() && byIndex[intParamIdx] != nullptr
+                          ? ctx_.argumentName(*byIndex[intParamIdx])
+                          : ctx_.positionalArgumentName(static_cast<int>(intParamIdx));
+        }
+      }
+      if (isFloatParam) {
+        ++fpParamIdx;
+      } else {
+        ++intParamIdx;
       }
       out += printed++ == 0 ? "" : ", ";
       const bool inRegisters = ctx_.binder()->registerShaped(param.type);
@@ -405,7 +437,7 @@ class Assembler {
                  : std::format("uint64_t {} /* {} by value */", paramName,
                                ctx_.options.types->format(param.type));
     }
-    for (std::size_t index = proto.params.size(); index < byIndex.size(); ++index) {
+    for (std::size_t index = intParamIdx; index < byIndex.size(); ++index) {
       out += printed++ == 0 ? "" : ", ";
       if (byIndex[index] == nullptr) {
         out += std::format("uint64_t {} /* unused */",
@@ -415,6 +447,21 @@ class Assembler {
       out += std::format("{} {} /* beyond the prototype */",
                          byIndex[index]->type.format(),
                          ctx_.argumentName(*byIndex[index]));
+    }
+    for (std::size_t index = fpParamIdx; index < fpByIndex.size(); ++index) {
+      out += printed++ == 0 ? "" : ", ";
+      if (fpByIndex[index] == nullptr) {
+        out += std::format("double {} /* unused */",
+                           ctx_.positionalFpArgumentName(static_cast<int>(index)));
+        continue;
+      }
+      out += std::format("{} {} /* beyond the prototype */",
+                         fpByIndex[index]->type.format(),
+                         ctx_.argumentName(*fpByIndex[index]));
+    }
+    if (ctx_.hasSret) {
+      out += printed++ == 0 ? "void* _sret /* x8 sret */"
+                            : ", void* _sret /* x8 sret */";
     }
     if (proto.variadic) {
       out += printed == 0 ? "..." : ", ...";
@@ -449,7 +496,8 @@ class Assembler {
       // Every write to this slot is a dead spill (see
       // analysis::findDeadStackStores): nothing in the body assigns or reads
       // it, so there is nothing left for a declaration to name.
-      if (ctx_.deadLocalStackDeltas.contains(local->stackDelta)) {
+      if (ctx_.deadLocalStackDeltas.contains(local->stackDelta) &&
+          !usedIdents.contains(local->name)) {
         continue;
       }
       // A local a call or syscall site typed outranks the CType inference
@@ -520,8 +568,8 @@ class Assembler {
         appendLine(typedDecls, 1, std::format("{};", ctx_.spellDeclaration(declared, temp)));
         continue;
       }
-      const uint32_t width = ctx_.function.value(il::ValueId{valueIndex}).type.bits();
-      addPlain(intType(width == 0 ? 64 : width), temp);
+      addPlain(
+          analysis::CType::of(ctx_.function.value(il::ValueId{valueIndex}).type).format(), temp);
     }
     // Subexpressions ExprPrinter promoted out of duplicated text: same
     // declare-once shape as the temps above, just named by CSE order rather
@@ -532,18 +580,49 @@ class Assembler {
       }
       addPlain(temporary.pointer
                    ? "uint8_t*"
-                   : intType(temporary.width == 0 ? 64 : temporary.width),
+                   : (temporary.isFloat
+                          ? (temporary.width == 32 ? "float" : "double")
+                          : intType(temporary.width == 0 ? 64 : temporary.width)),
                temporary.name);
     }
     for (const std::string& type : typeOrder) {
       const std::vector<std::string>& names = byType.at(type);
+      // In C, `*` attaches to each declarator rather than the type specifier:
+      // `uint8_t* t0, t1;` would declare `t1` as a scalar `uint8_t`.
+      std::string_view baseType = type;
+      std::size_t trailingStars = 0;
+      while (!baseType.empty() && baseType.back() == '*') {
+        ++trailingStars;
+        baseType.remove_suffix(1);
+      }
+      while (!baseType.empty() && baseType.back() == ' ') {
+        baseType.remove_suffix(1);
+      }
+      const bool complexDeclarator =
+          baseType.find('(') != std::string_view::npos ||
+          baseType.find('[') != std::string_view::npos;
+      if (complexDeclarator) {
+        for (const std::string& name : names) {
+          appendLine(out, 1, std::format("{} {};", type, name));
+        }
+        continue;
+      }
+      const std::string stars(trailingStars, '*');
       for (std::size_t start = 0; start < names.size(); start += kMaxPerLine) {
         const std::size_t end = std::min(names.size(), start + kMaxPerLine);
-        std::string line = names[start];
-        for (std::size_t idx = start + 1; idx < end; ++idx) {
-          line += ", " + names[idx];
+        if (trailingStars == 0 || end - start == 1) {
+          std::string line = names[start];
+          for (std::size_t idx = start + 1; idx < end; ++idx) {
+            line += ", " + names[idx];
+          }
+          appendLine(out, 1, std::format("{} {};", type, line));
+        } else {
+          std::string line = stars + names[start];
+          for (std::size_t idx = start + 1; idx < end; ++idx) {
+            line += ", " + stars + names[idx];
+          }
+          appendLine(out, 1, std::format("{} {};", baseType, line));
         }
-        appendLine(out, 1, std::format("{} {};", type, line));
       }
     }
     out += typedDecls;
@@ -618,15 +697,12 @@ class Assembler {
   /// call to libc either, so nothing else in the output would introduce these
   /// names. Declaring them here is what makes `sys_write(1, buf, n)` read as a
   /// call with a known signature rather than as three registers going into a
-  /// name; the size and offset types it needs come from the two headers, which
-  /// are only included when a syscall put them there.
+  /// name; the size and offset types it needs come from platformTypedefs.
   [[nodiscard]] std::string syscallDeclarations() const {
     if (ctx_.syscalls.empty()) {
       return {};
     }
-    std::string out =
-        "#include <stddef.h>\n"
-        "#include <sys/types.h>\n";
+    std::string out;
     for (const std::string& tag : ctx_.syscallTags) {
       out += std::format("{};\n", tag);
     }
@@ -636,9 +712,157 @@ class Assembler {
     return out;
   }
 
-  [[nodiscard]] std::string preamble(
-      const std::unordered_set<std::string_view>& usedIdents,
-      std::string_view localsText, std::string_view signatureText) {
+  /// The parameter list for a callee nothing declares, or empty.
+  ///
+  /// Only one that takes a float needs it: `f()` promotes a `float` argument to
+  /// `double`, which is another register's worth of bits. Empty too when the
+  /// calls disagree on what they pass.
+  [[nodiscard]] std::string observedParameters(const std::vector<const HlExpr*>& calls) const {
+    const std::size_t count = calls.front()->args.size();
+    bool takesFloat = false;
+    std::string out;
+    for (std::size_t index = 0; index < count; ++index) {
+      HlType param;
+      for (const HlExpr* call : calls) {
+        if (call->args.size() != count) {
+          return {};
+        }
+        const HlType passed = ctx_.hlTypes.of(*call->args[index]);
+        if (passed.kind == HlType::Kind::Unknown || passed.kind == HlType::Kind::Record ||
+            (call != calls.front() && passed.kind != param.kind) ||
+            (passed.isFloat() && call != calls.front() && passed.bits != param.bits)) {
+          return {};
+        }
+        if (call == calls.front() || passed.bits > param.bits) {
+          param = passed;
+        }
+      }
+      takesFloat = takesFloat || param.isFloat();
+      out += index == 0 ? "" : ", ";
+      out += param.isPointer() ? "void*" : param.spelling;
+    }
+    return takesFloat ? out : std::string{};
+  }
+
+  /// The functions the body calls by name, as declarations.
+  ///
+  /// The address stays in a comment even when the name came from the symbol
+  /// table: the name is what makes the call readable, the address is what makes
+  /// it checkable against a disassembler. An import has none here.
+  [[nodiscard]] std::string calleeDeclarations(const HlFunction& hl) {
+    struct CalleeDeclInfo {
+      uint64_t address = 0;
+      il::Type retType{};
+      std::vector<const HlExpr*> calls;
+    };
+    std::map<std::string, CalleeDeclInfo> called;
+    bool unimplemented = false;
+    walkAst(
+        hl.body.get(),
+        [&unimplemented](const HlStmt& stmt) {
+          unimplemented = unimplemented || stmt.kind == HlStmtKind::Unimplemented;
+        },
+        [&](const HlExpr& expr) {
+          if (expr.kind != HlExprKind::Call || !expr.isDirectCall ||
+              expr.lhs->kind != HlExprKind::Var) {
+            return;
+          }
+          const bool isCallOp = expr.ilOp.valid() &&
+                                ctx_.function.op(expr.ilOp).code == il::OpCode::Call;
+          if (isCallOp || expr.lhs->text.starts_with("__xdec_intrin_")) {
+            auto [it, inserted] =
+                called.emplace(expr.lhs->text, CalleeDeclInfo{expr.constant, {}, {}});
+            it->second.calls.push_back(&expr);
+            if (isCallOp) {
+              // Calls that read different parts of the result agree on the one
+              // that says the most: floats over a bare register, then width.
+              const il::Type seen = ctx_.function.op(expr.ilOp).type;
+              il::Type& widest = it->second.retType;
+              const auto rank = [](il::Type type) {
+                return std::pair{type.isFloat() || type.isVector(), type.bits()};
+              };
+              if (rank(seen) > rank(widest)) {
+                widest = seen;
+              }
+            }
+          }
+        });
+    called.erase(hl.name);
+    std::erase_if(called, [this](const auto& entry) {
+      return ctx_.helpers.contains(entry.first) && !mathPrototype(entry.first).empty();
+    });
+
+    std::string out;
+    for (const auto& [callee, info] : called) {
+      const uint64_t address = info.address;
+      const types::Binding* bound = address != 0 ? bindingFor(address) : nullptr;
+      if (bound == nullptr && ctx_.binder() != nullptr) {
+        bound = &ctx_.binder()->forName(callee);
+      }
+      const std::string where = address != 0 ? std::format(" // {:#x}", address) : "";
+      if (bound == nullptr || !bound->valid() || !bound->isFunction) {
+        // An integer result arrives in a whole register, however little of it is
+        // read.
+        const bool isRegister = info.retType.isInteger() && info.retType.bits() < 64;
+        const analysis::CType returned =
+            analysis::CType::of(isRegister ? il::Type::integer(64) : info.retType);
+        out += std::format("{} {}({});{}\n", returned.format(), callee,
+                           observedParameters(info.calls), where);
+        continue;
+      }
+      // The header's own words where they name this callee: they agree with the
+      // platform's declaration of the same function down to its `const`s.
+      const std::string canonical = ctx_.spellDeclaration(bound->type, callee);
+      const bool quotable = !bound->source.empty() && bound->name == callee;
+      out += std::format("{};{}\n", quotable ? bound->source : canonical, where);
+    }
+    if (unimplemented) {
+      out += "void __xdec_unimplemented(const char* instruction);\n";
+    }
+    return out;
+  }
+
+  /// Definitions of the platform's own typedefs (`time_t`, `pid_t`), of the
+  /// 128-bit integers and of the structs of floats a call returns in several
+  /// vector registers, for whichever of them `text` mentions. Spelled out here
+  /// rather than taken from <sys/types.h>, whose `struct timespec` would clash
+  /// with the one an imported header already put in this file.
+  [[nodiscard]] static std::string platformTypedefs(std::string_view text) {
+    static const types::TypeDatabase kPlatform;
+    std::unordered_set<std::string_view> mentioned;
+    collectRawIdentifiers(text, mentioned);
+
+    std::string out;
+    if (mentioned.contains("size_t") || mentioned.contains("ptrdiff_t")) {
+      out += "#include <stddef.h>\n";
+    }
+    if (mentioned.contains("uint128_t") || mentioned.contains("int128_t")) {
+      out +=
+          "// 128-bit machine values: vector registers and wide arithmetic.\n"
+          "typedef unsigned __int128 uint128_t;\n"
+          "typedef __int128 int128_t;\n";
+    }
+    const std::set<std::string_view> ordered(mentioned.begin(), mentioned.end());
+    for (const std::string_view name : ordered) {
+      if (const auto floats = analysis::CType::floatStructNamed(name)) {
+        out += std::format("typedef struct {{ {} v[{}]; }} {};\n",
+                           floats->width == 32 ? "float" : "double", floats->lanes, name);
+        continue;
+      }
+      const types::TypeEntry* entry = kPlatform.get(kPlatform.lookup(name));
+      const bool fromStandardHeader = name == "size_t" || name == "ptrdiff_t" ||
+                                      name == "intptr_t" || name == "uintptr_t";
+      if (entry != nullptr && entry->builtin && !fromStandardHeader) {
+        out += std::format("typedef {};\n", kPlatform.declare(entry->element, entry->name));
+      }
+    }
+    return out;
+  }
+
+  [[nodiscard]] std::string preamble(const HlFunction& hl,
+                                     const std::unordered_set<std::string_view>& usedIdents,
+                                     std::string_view body, std::string_view localsText,
+                                     std::string_view signatureText) {
     std::string out =
         "#include <stdint.h>\n"
         "#include <stdbool.h>\n";
@@ -648,35 +872,9 @@ class Assembler {
     if (!ctx_.foldableStringStores.empty()) {
       out += "#include <string.h>\n";
     }
-    const bool needsInt128 =
-        usedIdents.contains("uint128_t") || usedIdents.contains("int128_t") ||
-        localsText.find("128_t") != std::string_view::npos ||
-        signatureText.find("128_t") != std::string_view::npos ||
-        std::any_of(ctx_.entryLeaves.begin(), ctx_.entryLeaves.end(),
-                    [](const auto& kv) { return kv.second > 64; });
-    if (needsInt128) {
-      out +=
-          "// 128-bit machine values: vector registers and wide arithmetic.\n"
-          "typedef unsigned __int128 uint128_t;\n"
-          "typedef __int128 int128_t;\n";
-    }
     std::string externs;
     if (ctx_.options.emitForwardDecls) {
-      for (const auto& [address, callee] : ctx_.callees) {
-        if (!usedIdents.contains(callee)) {
-          continue;
-        }
-        // The address stays in a comment even when the name came from the symbol
-        // table: the name is what makes the call readable, the address is what
-        // makes it checkable against a disassembler.
-        const types::Binding* bound = bindingFor(address);
-        if (bound != nullptr && bound->isFunction) {
-          externs += std::format("{}; // {:#x}\n",
-                                 ctx_.spellDeclaration(bound->type, callee), address);
-          continue;
-        }
-        externs += std::format("uint64_t {}(); // {:#x}\n", callee, address);
-      }
+      externs += calleeDeclarations(hl);
     }
     for (const auto& [leaf, width] : ctx_.entryLeaves) {
       // A leaf `options.entryRegs` actually resolved is a platform fact, not
@@ -699,7 +897,10 @@ class Assembler {
     const std::string helpers = helperDeclarations(ctx_.helpers, ctx_.options.helpersHeader);
     // Definitions last to build and first to print: everything above may have
     // been what mentioned a type, and C needs the definition before the use.
-    out += typeDefinitions();
+    const std::string definitions = typeDefinitions();
+    out += platformTypedefs(
+        std::format("{}\n{}\n{}\n{}\n{}", definitions, externs, signatureText, localsText, body));
+    out += definitions;
     if (!externs.empty() || !helpers.empty()) {
       out += externs;
       out += helpers;

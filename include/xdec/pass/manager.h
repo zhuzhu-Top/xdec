@@ -116,6 +116,11 @@ class Manager {
   /// See Context::setAbi. Must outlive the pipeline.
   void setAbi(const analysis::AbiSpec* abi) noexcept { abi_ = abi; }
 
+  /// See Context::setCalleeContracts. Must outlive the pipeline.
+  void setCalleeContracts(analysis::CalleeContracts* contracts) noexcept {
+    calleeContracts_ = contracts;
+  }
+
   /// See Context::setRegions. Must outlive the pipeline.
   void setRegions(const devirt::MemoryRegionMap* regions) noexcept { regions_ = regions; }
 
@@ -161,6 +166,7 @@ class Manager {
   const analysis::CallSiteFacts* callSiteFacts_ = nullptr;
   const analysis::PathExploreOptions* pathExplore_ = nullptr;
   const analysis::AbiSpec* abi_ = nullptr;
+  analysis::CalleeContracts* calleeContracts_ = nullptr;
   const devirt::MemoryRegionMap* regions_ = nullptr;
 };
 

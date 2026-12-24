@@ -363,13 +363,15 @@ class DyldCacheLoader {
       return;
     }
     FieldReader reader(store_.bytes(0), Endian::Little);
-    metadata_->images.reserve(mainHeader_.imagesCount);
     for (uint32_t index = 0; index < mainHeader_.imagesCount; ++index) {
       const uint64_t entryOffset =
           mainHeader_.imagesOffset + static_cast<uint64_t>(index) * kImageRecordSize;
       DyldCacheImageRecord image;
       image.loadAddress = reader.u64(entryOffset + kImageAddress);
       const uint64_t pathOffset = reader.u32(entryOffset + kImagePathFileOffset);
+      if (reader.failed()) {
+        break;
+      }
       image.path = std::string{reader.cstring(pathOffset)};
       image.index = index;
       if (reader.failed()) {
@@ -407,8 +409,7 @@ class DyldCacheLoader {
       const auto textSize = static_cast<uint32_t>(reader.u32(entryOffset + kImageTextSegmentSize));
       const CacheUuid uuid = readUuid(reader, entryOffset + kImageTextUuid);
       if (reader.failed()) {
-        reader.clearFailure();
-        continue;
+        break;
       }
 
       DyldCacheImageRecord* target = nullptr;
@@ -469,7 +470,6 @@ class DyldCacheLoader {
 
     FieldReader nlist(store_.bytes(infoPart), Endian::Little);
     FieldReader strings(store_.bytes(infoPart), Endian::Little);
-    symbols_.reserve(symbols_.size() + nlistCount);
     for (uint64_t index = 0; index < nlistCount; ++index) {
       const uint64_t base = nlistOffset + index * kNlistRecordSize;
       const auto strx = static_cast<uint32_t>(nlist.u32(base + kNlistStrx));

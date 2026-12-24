@@ -27,6 +27,7 @@
 #include "xdec/analysis/live_register_frame.h"
 #include "xdec/analysis/loops.h"
 #include "xdec/il/function.h"
+#include "xdec/support/reader.h"
 
 namespace xdec::emit {
 
@@ -132,6 +133,9 @@ struct Stmt {
   /// Compare-chain switches carry their case constants; table switches use
   /// the case index instead and leave this empty.
   std::vector<uint64_t> caseValues;  // Switch, chain mode
+  /// Further labels on the same body: every other value that selects
+  /// `cases[i]`. Empty when no case has any, otherwise parallel to `cases`.
+  std::vector<std::vector<uint64_t>> caseAliases;  // Switch, table mode
   /// Whether `caseValues` are the *addresses* the branch computes rather than
   /// dispatch values: the form a resolved computed branch takes when nothing
   /// recovers a table behind it, so all that can be said about each case is
@@ -257,6 +261,11 @@ struct StructureOptions {
   /// now, so that field is gone and `minRegionSites`'s defer only ever
   /// protects a region that actually has a `sharedTail` to protect.
   std::vector<AstTransformFn> astTransforms;
+  /// Reads a table dispatch's entries back, to label each case with the index
+  /// values that select it. Without it a case is labelled with its position in
+  /// the target list, which is only right for a table that starts at zero and
+  /// repeats no target.
+  ByteReader image;
 };
 
 /// Structures the whole function. The analyses must be computed from the

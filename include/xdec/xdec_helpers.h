@@ -9,8 +9,8 @@
 //
 // The remaining declarations are stubs the emitter calls but does not
 // define: count-leading/trailing-zeros at zero, multiply-high, bit
-// reverse, a raw flag bit, an unresolved flag condition, and float
-// arithmetic. Their exact behaviour depends on the target or on hardware
+// reverse, a raw flag bit, and an unresolved flag condition.
+// Their exact behaviour depends on the target or on hardware
 // this project does not model, so guessing would be worse than a link
 // error -- the `xdec_` prefix marks them as exactly that, an embedder's
 // contract to fill in, not part of this header.
@@ -216,7 +216,7 @@ static inline bool cc_vc64(uint64_t a, uint64_t b) { return !cc_vs64(a, b); }
 /* ---- embedder-supplied stubs ----
  * xdec calls these but does not define them: the zero-input result of
  * clz/ctz, multiply-high, bit reverse, a raw flag bit, an unresolved flag
- * condition, and float arithmetic all depend on the target or on hardware
+ * condition all depend on the target or on hardware
  * this project does not model. Link a definition of whichever of these the
  * decompiled body actually calls.
  */
@@ -251,22 +251,30 @@ bool xdec_flagbit(uint64_t flags, unsigned index);
 /* A flag condition none of the analyses could fold into a comparison. */
 bool xdec_flagcond_stub(uint64_t a, uint64_t b);
 
-float xdec_fadd32(float a, float b);
-double xdec_fadd64(double a, double b);
-float xdec_fsub32(float a, float b);
-double xdec_fsub64(double a, double b);
-float xdec_fmul32(float a, float b);
-double xdec_fmul64(double a, double b);
-float xdec_fdiv32(float a, float b);
-double xdec_fdiv64(double a, double b);
-float xdec_fneg32(float a);
-double xdec_fneg64(double a);
-float xdec_fabs32(float a);
-double xdec_fabs64(double a);
-float xdec_fsqrt32(float a);
-double xdec_fsqrt64(double a);
-float xdec_fceil32(float a);
-double xdec_fceil64(double a);
+/* ---- the same bits under the other type ----
+ * `fmov d0, x0` and a load into an FP register move bits; a C cast between an
+ * integer and a double converts the value instead.
+ */
+static inline float xdec_f32_from_bits(uint32_t bits) {
+  float value;
+  __builtin_memcpy(&value, &bits, sizeof value);
+  return value;
+}
+static inline double xdec_f64_from_bits(uint64_t bits) {
+  double value;
+  __builtin_memcpy(&value, &bits, sizeof value);
+  return value;
+}
+static inline uint32_t xdec_bits_from_f32(float value) {
+  uint32_t bits;
+  __builtin_memcpy(&bits, &value, sizeof bits);
+  return bits;
+}
+static inline uint64_t xdec_bits_from_f64(double value) {
+  uint64_t bits;
+  __builtin_memcpy(&bits, &value, sizeof bits);
+  return bits;
+}
 
 static inline bool xdec_fcmp_uno32(float a, float b) { return a != a || b != b; }
 static inline bool xdec_fcmp_uno64(double a, double b) { return a != a || b != b; }

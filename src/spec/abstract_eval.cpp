@@ -445,6 +445,9 @@ class AbstractStepper {
           slot(base, insn.dest).val = applyAbstractBinary(
               static_cast<ExprOp>(insn.aux), valAt(base, insn.a), valAt(base, insn.b), hooks_);
           continue;
+        case Opcode::ExprTernary:
+          slot(base, insn.dest).val = AbstractVal::unknown(valAt(base, insn.a).bits);
+          continue;
         case Opcode::Cast: {
           const auto op = static_cast<ExprOp>(insn.aux & 0x7Fu);
           const unsigned w = static_cast<unsigned>(intAt(base, insn.b));

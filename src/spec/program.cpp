@@ -52,6 +52,8 @@ std::string_view toString(Opcode op) noexcept {
       return "eunary";
     case Opcode::ExprBinary:
       return "ebinary";
+    case Opcode::ExprTernary:
+      return "eternary";
     case Opcode::Cast:
       return "cast";
     case Opcode::Extract:

@@ -127,6 +127,12 @@ inline constexpr PassId kPassLifter = 0;
 /// inter-function tail call.
 inline constexpr uint32_t kIndirectBranchFrameLive = 1u;
 
+/// A Return carries nothing, one value, or the members of a homogeneous float
+/// aggregate: up to four of one float type, each in its own register. The Call
+/// that receives such an aggregate has a float-vector result with one lane per
+/// member.
+inline constexpr std::size_t kMaxReturnOperands = 4;
+
 struct Op {
   OpCode code = OpCode::Nop;
   /// Result type for value-defining ops, and the accessed width for Load and

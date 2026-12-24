@@ -112,13 +112,92 @@ namespace {
   return hits;
 }
 
+[[nodiscard]] std::string normalizeFuzzyNeedle(std::string_view raw) {
+  std::string out;
+  out.reserve(raw.size());
+  for (const char ch : raw) {
+    out.push_back(ch == '.' ? '/' : ch);
+  }
+  return out;
+}
+
 [[nodiscard]] bool matchClassFilter(std::string_view desc, std::string_view classFilter,
                                     bool fuzzyClass) {
   if (classFilter.empty()) return true;
   if (fuzzyClass) {
-    return desc.find(classFilter) != std::string_view::npos;
+    const std::string needle = normalizeFuzzyNeedle(classFilter);
+    return desc.find(needle) != std::string_view::npos;
   }
   return desc == DexView::toDalvikDescriptor(classFilter);
+}
+
+struct NormalizedTarget {
+  std::string target;
+  std::string className;
+  std::string protoOrType;  // optional `(Args)Ret` for Method or `LType;` for Field
+};
+
+/// Normalizes composite `method` / `field` target spellings into `(target, className, protoOrType)`:
+///   - `Lcom/foo/Bar;->baz` / `Lcom/foo/Bar;->baz(I)V` / `Lcom/foo/Bar;->f:I`
+///   - `com.foo.Bar::baz` / `com.foo.Bar::baz(I)V`
+///   - `com.foo.Bar.baz` (when `className` is empty)
+///   - `*` wildcard (matches any method/field name within `--class`)
+[[nodiscard]] NormalizedTarget normalizeMemberQuery(const RefQuery& query) {
+  NormalizedTarget out;
+  out.target = query.target;
+  out.className = query.className;
+
+  if (query.kind != RefQueryKind::Method && query.kind != RefQueryKind::Field) {
+    return out;
+  }
+
+  auto splitMemberAndSig = [&](std::string_view memberPart) {
+    if (query.kind == RefQueryKind::Method) {
+      if (const std::size_t lp = memberPart.find('('); lp != std::string_view::npos) {
+        out.target = std::string(memberPart.substr(0, lp));
+        out.protoOrType = std::string(memberPart.substr(lp));
+        return;
+      }
+    } else if (query.kind == RefQueryKind::Field) {
+      if (const std::size_t col = memberPart.find(':'); col != std::string_view::npos) {
+        out.target = std::string(memberPart.substr(0, col));
+        out.protoOrType = std::string(memberPart.substr(col + 1));
+        return;
+      }
+    }
+    out.target = std::string(memberPart);
+  };
+
+  const std::string_view raw = query.target;
+  if (out.className.empty()) {
+    if (const std::size_t arrow = raw.find("->"); arrow != std::string_view::npos) {
+      out.className = std::string(raw.substr(0, arrow));
+      splitMemberAndSig(raw.substr(arrow + 2));
+    } else if (const std::size_t dcol = raw.find("::"); dcol != std::string_view::npos) {
+      out.className = std::string(raw.substr(0, dcol));
+      splitMemberAndSig(raw.substr(dcol + 2));
+    } else {
+      // Split Java dotted `pkg.Class.member` only before any `(` or `:` signature.
+      const std::size_t sigPos =
+          query.kind == RefQueryKind::Method ? raw.find('(') : raw.find(':');
+      const std::string_view head =
+          sigPos == std::string_view::npos ? raw : raw.substr(0, sigPos);
+      if (const std::size_t dot = head.rfind('.'); dot != std::string_view::npos && dot > 0 &&
+          dot + 1 < head.size()) {
+        out.className = std::string(head.substr(0, dot));
+        splitMemberAndSig(raw.substr(dot + 1));
+      } else {
+        splitMemberAndSig(raw);
+      }
+    }
+  } else {
+    splitMemberAndSig(raw);
+  }
+
+  if (out.target == "*") {
+    out.target.clear();
+  }
+  return out;
 }
 
 [[nodiscard]] Result<std::unordered_set<uint32_t>> locateTargetPoolIds(const DexView& view,
@@ -130,46 +209,62 @@ namespace {
       return locateStringIds(view, query.target, query.caseInsensitive);
     case RefQueryKind::Type: {
       const std::string want = DexView::toDalvikDescriptor(query.target);
+      const std::string fuzzyNeedle =
+          query.fuzzyClass ? normalizeFuzzyNeedle(query.target) : std::string{};
       for (uint32_t tid = 0; tid < h.typeIdsSize; ++tid) {
         auto d = view.typeDescriptor(tid);
         if (!d.hasValue()) return err(d.error());
-        if (query.fuzzyClass ? (d->find(query.target) != std::string::npos) : (*d == want)) {
+        if (query.fuzzyClass ? (d->find(fuzzyNeedle) != std::string::npos) : (*d == want)) {
           ids.insert(tid);
         }
       }
       return ids;
     }
     case RefQueryKind::Method: {
+      const NormalizedTarget norm = normalizeMemberQuery(query);
       for (uint32_t mid = 0; mid < h.methodIdsSize; ++mid) {
         auto m = view.methodId(mid);
         if (!m.hasValue()) return err(m.error());
-        if (!query.target.empty()) {
+        if (!norm.target.empty()) {
           auto name = view.string(m->nameIdx);
           if (!name.hasValue()) return err(name.error());
-          if (*name != query.target) continue;
+          if (*name != norm.target) continue;
         }
-        if (!query.className.empty()) {
+        if (!norm.className.empty()) {
           auto cls = view.typeDescriptor(m->classIdx);
           if (!cls.hasValue()) return err(cls.error());
-          if (!matchClassFilter(*cls, query.className, query.fuzzyClass)) continue;
+          if (!matchClassFilter(*cls, norm.className, query.fuzzyClass)) continue;
+        }
+        if (!norm.protoOrType.empty()) {
+          auto proto = view.formatProto(m->protoIdx);
+          if (!proto.hasValue()) return err(proto.error());
+          if (*proto != norm.protoOrType) continue;
         }
         ids.insert(mid);
       }
       return ids;
     }
     case RefQueryKind::Field: {
+      const NormalizedTarget norm = normalizeMemberQuery(query);
+      const std::string wantFieldType =
+          norm.protoOrType.empty() ? std::string{} : DexView::toDalvikDescriptor(norm.protoOrType);
       for (uint32_t fid = 0; fid < h.fieldIdsSize; ++fid) {
         auto f = view.fieldId(fid);
         if (!f.hasValue()) return err(f.error());
-        if (!query.target.empty()) {
+        if (!norm.target.empty()) {
           auto name = view.string(f->nameIdx);
           if (!name.hasValue()) return err(name.error());
-          if (*name != query.target) continue;
+          if (*name != norm.target) continue;
         }
-        if (!query.className.empty()) {
+        if (!norm.className.empty()) {
           auto cls = view.typeDescriptor(f->classIdx);
           if (!cls.hasValue()) return err(cls.error());
-          if (!matchClassFilter(*cls, query.className, query.fuzzyClass)) continue;
+          if (!matchClassFilter(*cls, norm.className, query.fuzzyClass)) continue;
+        }
+        if (!wantFieldType.empty()) {
+          auto fty = view.typeDescriptor(f->typeIdx);
+          if (!fty.hasValue()) return err(fty.error());
+          if (*fty != wantFieldType) continue;
         }
         ids.insert(fid);
       }
@@ -235,16 +330,16 @@ Result<DexInsnBucketIndex> DexInsnBucketIndex::build(const DexView& view) {
     auto registerMethods = [&](const std::vector<EncodedMethod>& methods) -> Result<void> {
       for (const auto& em : methods) {
         if (em.codeOff == 0 || em.methodIdx >= h.methodIdsSize) continue;
-        if (em.codeOff + 16 > bytes.size()) {
+        if (std::size_t{em.codeOff} + 16 > bytes.size()) {
           return err(DiagCode::OutOfRange, "encoded_method code_off out of bounds");
         }
         const uint32_t insnsUnits = rd32(bytes, em.codeOff + 12);
         if (insnsUnits == 0) continue;
         const uint32_t startByte = em.codeOff + 16u;
-        const uint32_t endByte = startByte + insnsUnits * 2u;
-        if (endByte > bytes.size()) {
+        if (insnsUnits > (bytes.size() - startByte) / 2u) {
           return err(DiagCode::OutOfRange, "method insns extend past DEX buffer");
         }
+        const uint32_t endByte = startByte + insnsUnits * 2u;
         idx.methodRanges_[em.methodIdx] = MethodCodeRange{startByte, endByte};
         const uint32_t bStart = startByte >> 4;
         const uint32_t bEnd = (endByte - 1u) >> 4;

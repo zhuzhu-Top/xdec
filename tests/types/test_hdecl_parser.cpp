@@ -159,6 +159,19 @@ TEST_CASE("prototypes and extern globals become declarations", "[types][parse]")
           "void* (void* handle, int8_t* symbol)");
 }
 
+TEST_CASE("a prototype keeps the header's own wording", "[types][parse]") {
+  TypeDatabase database;
+  REQUIRE(xdec::types::parseHeader(R"(
+    #define NAME_MAX_LEN 0x10
+    extern int property_get(const char *name,  // the key
+                            char value[NAME_MAX_LEN]) __attribute__((nonnull));
+    static inline void first(void), second(unsigned long);
+  )", database).hasValue());
+  CHECK(database.findDeclaration("property_get")->source ==
+        "int property_get(const char *name, char value[16]) __attribute__((nonnull))");
+  CHECK(database.findDeclaration("second")->source == "void second(unsigned long)");
+}
+
 TEST_CASE("integer keyword combinations canonicalise", "[types][parse]") {
   const TypeDatabase database = parseClean(R"(
     typedef unsigned long int ULong;
@@ -277,4 +290,41 @@ TEST_CASE("the ios-sdk public preset expands to ordered declaration layers",
   REQUIRE(database.findDeclaration("_CFURLCreateFromFileSystemRepresentation") != nullptr);
   REQUIRE(database.findDeclaration("_NDR_record") != nullptr);
   REQUIRE(database.lookup("mach_msg_rcv_buf_1ool_audit_t").valid());
+}
+
+TEST_CASE("pathologically deep nesting fails gracefully without stack overflow",
+          "[types][parse]") {
+  // 2,000 nested structs, declarator parens, and constant expression parens.
+  {
+    std::string deepStructs;
+    for (int i = 0; i < 2000; ++i) deepStructs += "struct { ";
+    deepStructs += "int x;";
+    for (int i = 0; i < 2000; ++i) deepStructs += " } f;";
+    TypeDatabase database;
+    const Result<ParseReport> report = parseHeader(deepStructs, database);
+    REQUIRE(report.hasValue());
+    CHECK(report->skipped >= 1);
+  }
+  {
+    std::string deepDecl = "typedef int ";
+    for (int i = 0; i < 2000; ++i) deepDecl += "(*";
+    deepDecl += "DeepPtr";
+    for (int i = 0; i < 2000; ++i) deepDecl += ")";
+    deepDecl += ";";
+    TypeDatabase database;
+    const Result<ParseReport> report = parseHeader(deepDecl, database);
+    REQUIRE(report.hasValue());
+    CHECK(report->skipped >= 1);
+  }
+  {
+    std::string deepConst = "enum { K = ";
+    for (int i = 0; i < 2000; ++i) deepConst += "(";
+    deepConst += "1";
+    for (int i = 0; i < 2000; ++i) deepConst += ")";
+    deepConst += " };";
+    TypeDatabase database;
+    const Result<ParseReport> report = parseHeader(deepConst, database);
+    REQUIRE(report.hasValue());
+    CHECK(report->skipped >= 1);
+  }
 }

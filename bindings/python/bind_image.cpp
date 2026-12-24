@@ -764,6 +764,10 @@ PyDecompileResult PyImage::decompile(
     }
     return out;
   };
+  if (!returnSites_) {
+    returnSites_ = xdec::analysis::returnSitesOf(*engine_, img, facts);
+  }
+  facts.returnSites = returnSites_;
 
   xdec::DecompileOptions opts;
   opts.driver.target = xdec::il::Maturity::Vars;

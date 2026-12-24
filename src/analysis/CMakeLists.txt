@@ -1,6 +1,9 @@
 xdec_add_library(xdec_analysis
   SOURCES
     abi.cpp
+    abi_contract.cpp
+    call_sites.cpp
+    pointer_use.cpp
     address_expr.cpp
     analysis_cache.cpp
     atomic_exclusive.cpp

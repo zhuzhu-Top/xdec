@@ -5,7 +5,6 @@
 #pragma once
 
 #include <cstdint>
-#include <memory>
 #include <mutex>
 #include <string>
 #include <string_view>
@@ -32,10 +31,30 @@ struct ThreadState {
   std::vector<OpenSpan> spans;
 };
 
-/// The calling thread's state, created and registered on first use.
-[[nodiscard]] ThreadState& threadState();
+/// The calling thread's state, locked for a change. A thread is registered while
+/// it has a job, a context or an open span, and forgotten by the access that
+/// closes the last of them. Those are scopes, so every thread unregisters before
+/// it exits.
+///
+/// Deliberately not a thread_local with a destructor: with emulated TLS (GCC on
+/// Windows) a thread's storage is freed before its destructors run, so one that
+/// took the registry's lock worked on another thread's memory and could leave
+/// the lock held for good.
+class ThreadStateAccess {
+ public:
+  ThreadStateAccess();
+  ~ThreadStateAccess();
 
-/// Every live thread's state.
-[[nodiscard]] std::vector<std::shared_ptr<ThreadState>> allThreadStates();
+  ThreadStateAccess(const ThreadStateAccess&) = delete;
+  ThreadStateAccess& operator=(const ThreadStateAccess&) = delete;
+
+  [[nodiscard]] ThreadState* operator->() const noexcept { return &state_; }
+
+ private:
+  ThreadState& state_;
+};
+
+/// The calling thread's context stack; empty for an unregistered thread.
+[[nodiscard]] Fields currentContext();
 
 }  // namespace xdec::obs::detail

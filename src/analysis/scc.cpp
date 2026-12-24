@@ -36,7 +36,8 @@ Sccs Sccs::compute(const il::Function& function) {
   push(entry);
 
   while (!dfs.empty()) {
-    auto& [block, nextSucc] = dfs.back();
+    const il::BlockId block = dfs.back().first;
+    std::size_t& nextSucc = dfs.back().second;
     const auto& successors = function.block(block).successors;
     if (nextSucc < successors.size()) {
       const il::BlockId succ = successors[nextSucc++];

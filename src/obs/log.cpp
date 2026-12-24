@@ -259,11 +259,7 @@ void emit(const LogCategory& category, LogLevel level, std::source_location wher
   if (const Job* job = Job::current(); job != nullptr) {
     record.job = job->id();
   }
-  {
-    ThreadState& state = threadState();
-    const std::lock_guard lock{state.mutex};
-    record.context = state.context;
-  }
+  record.context = currentContext();
   record.fields = std::move(fields);
   dispatch(record);
 }

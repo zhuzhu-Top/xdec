@@ -25,6 +25,8 @@ struct Token {
   std::string text;
   int64_t number = 0;
   unsigned line = 0;
+  /// The characters the token was read from, inside the header's own text.
+  std::string_view source;
 
   [[nodiscard]] bool is(std::string_view spelling) const noexcept {
     return (kind == Tok::Punct || kind == Tok::Ident) && text == spelling;
@@ -72,6 +74,7 @@ class Lexer {
       }
       Token token;
       token.line = line_;
+      const std::size_t begin = pos_;
       const char c = text_[pos_];
       if (isIdentStart(c)) {
         const std::size_t start = pos_;
@@ -94,6 +97,7 @@ class Lexer {
         token.kind = Tok::Punct;
         token.text = lexPunct();
       }
+      token.source = text_.substr(begin, pos_ - begin);
       tokens.push_back(std::move(token));
     }
     Token end;
@@ -428,12 +432,31 @@ class Parser {
     }
   }
 
+  // --- Recursion depth guard --------------------------------------------
+
+  static constexpr unsigned kMaxParseDepth = 128;
+
+  struct DepthGuard {
+    unsigned& depth;
+    explicit DepthGuard(unsigned& d) noexcept : depth(d) { ++depth; }
+    ~DepthGuard() noexcept { --depth; }
+  };
+
+  [[nodiscard]] Result<void> checkDepth() const {
+    if (depth_ >= kMaxParseDepth) {
+      return err(DiagCode::ParseError, "nesting depth limit exceeded");
+    }
+    return ok();
+  }
+
   // --- Constant expressions ---------------------------------------------
 
   /// Enough of a constant expression to read array lengths and enum values:
   /// integers, named constants, the usual binary operators, and parentheses.
   /// Anything else fails, and the caller decides whether that is fatal.
   [[nodiscard]] Result<int64_t> parseConstant(int minPrecedence = 0) {
+    XDEC_TRY_VOID(checkDepth());
+    const DepthGuard depthGuard(depth_);
     XDEC_TRY(int64_t left, parseUnaryConstant());
     while (true) {
       const std::string& op = peek().text;
@@ -474,6 +497,8 @@ class Parser {
   }
 
   [[nodiscard]] Result<int64_t> parseUnaryConstant() {
+    XDEC_TRY_VOID(checkDepth());
+    const DepthGuard depthGuard(depth_);
     if (accept("-")) {
       XDEC_TRY(const int64_t value, parseUnaryConstant());
       return static_cast<int64_t>(0U - static_cast<uint64_t>(value));
@@ -516,6 +541,8 @@ class Parser {
   /// Reads the leading run of storage classes, qualifiers and type keywords,
   /// resolving them to one TypeId.
   [[nodiscard]] Result<Specifiers> parseSpecifiers() {
+    XDEC_TRY_VOID(checkDepth());
+    const DepthGuard depthGuard(depth_);
     Specifiers result;
     std::vector<std::string> keywords;
     bool sawTypeName = false;
@@ -652,6 +679,8 @@ class Parser {
   }
 
   [[nodiscard]] Result<TypeId> parseAggregateSpecifier(const std::string& keyword) {
+    XDEC_TRY_VOID(checkDepth());
+    const DepthGuard depthGuard(depth_);
     advance();  // struct / union / enum
     sawPacked_ = false;
     skipAttributes();
@@ -734,6 +763,8 @@ class Parser {
   }
 
   [[nodiscard]] Result<std::vector<StructField>> parseStructBody() {
+    XDEC_TRY_VOID(checkDepth());
+    const DepthGuard depthGuard(depth_);
     XDEC_TRY_VOID(expect("{"));
     std::vector<StructField> fields;
     while (!atEnd() && !peek().is("}")) {
@@ -799,6 +830,8 @@ class Parser {
   /// `int *p[4]` as "pointer to array" instead of "array of pointers" is the
   /// classic way to get this wrong, so each case is spelled out in the tests.
   [[nodiscard]] Result<void> parseDeclaratorInto(Declarator& declarator) {
+    XDEC_TRY_VOID(checkDepth());
+    const DepthGuard depthGuard(depth_);
     std::vector<Declarator::Step> pointers;
     while (accept("*")) {
       while (peek().kind == Tok::Ident && isQualifier(peek().text)) {
@@ -889,6 +922,8 @@ class Parser {
   }
 
   [[nodiscard]] Result<Declarator::Step> parseParameterList() {
+    XDEC_TRY_VOID(checkDepth());
+    const DepthGuard depthGuard(depth_);
     XDEC_TRY_VOID(expect("("));
     Declarator::Step step{Declarator::Step::Kind::Function, 0, {}, false};
     if (accept(")")) {
@@ -947,6 +982,37 @@ class Parser {
     return type;
   }
 
+  /// The header's own spelling of tokens [begin, end), on one line and without
+  /// comments. Linkage words are dropped, because the text is reused to declare
+  /// the function somewhere else, and a `#define`d length becomes its value,
+  /// because the macro does not travel with it.
+  [[nodiscard]] std::string sourceOf(std::size_t begin, std::size_t end) const {
+    std::string out;
+    const Token* previous = nullptr;
+    for (std::size_t index = begin; index < end; ++index) {
+      const Token& token = tokens_[index];
+      if (token.is("extern") || token.is("static") || token.is("inline") ||
+          token.is("__inline") || token.is("__inline__")) {
+        continue;
+      }
+      const bool adjacent =
+          previous != nullptr &&
+          previous->source.data() + previous->source.size() == token.source.data();
+      if (previous != nullptr && !adjacent) {
+        out += ' ';
+      }
+      const auto constant =
+          token.kind == Tok::Ident ? constants_.find(token.text) : constants_.end();
+      if (constant != constants_.end()) {
+        out += std::to_string(constant->second);
+      } else {
+        out += token.source;
+      }
+      previous = &token;
+    }
+    return out;
+  }
+
   // --- Top-level declarations -------------------------------------------
 
   /// Returns whether anything was imported. A declaration that is only a type
@@ -960,14 +1026,18 @@ class Parser {
       (void)accept("{");
       return false;
     }
+    const std::size_t begin = pos_;
     XDEC_TRY(const Specifiers specifiers, parseSpecifiers());
+    const std::size_t declarators = pos_;
     if (accept(";")) {
       return true;  // a bare struct/enum definition
     }
 
     bool imported = false;
     while (true) {
+      const std::size_t declaratorBegin = pos_;
       XDEC_TRY(Declarator declarator, parseDeclarator());
+      const std::size_t declaratorEnd = pos_;
       skipAttributes();
       if (accept("=")) {
         // An initialiser tells us nothing about the type; skip it.
@@ -993,7 +1063,9 @@ class Parser {
       } else {
         const TypeEntry* entry = database_->get(type);
         if (entry != nullptr && entry->kind == TypeKind::Function) {
-          XDEC_TRY_VOID(database_->declareFunction(declarator.name, type));
+          XDEC_TRY_VOID(database_->declareFunction(
+              declarator.name, type,
+              sourceOf(begin, declarators) + " " + sourceOf(declaratorBegin, declaratorEnd)));
         } else {
           XDEC_TRY_VOID(database_->declareGlobal(declarator.name, type));
         }
@@ -1021,6 +1093,7 @@ class Parser {
   /// Set by `skipAttributes` when the group it consumed contained `packed`;
   /// read and cleared by whoever is building the aggregate it applies to.
   bool sawPacked_ = false;
+  unsigned depth_ = 0;
   ParseReport report_;
 };
 

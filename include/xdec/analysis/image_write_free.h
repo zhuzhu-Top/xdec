@@ -9,13 +9,17 @@
 
 #include <algorithm>
 #include <cstdint>
+#include <memory>
+#include <mutex>
 #include <string>
 #include <string_view>
 #include <unordered_map>
 #include <utility>
 #include <vector>
 
+#include "xdec/analysis/call_sites.h"
 #include "xdec/analysis/lazy_table.h"
+#include "xdec/analysis/plt_stub.h"
 #include "xdec/analysis/write_free_data.h"
 #include "xdec/binary/image.h"
 
@@ -30,14 +34,9 @@ namespace xdec::analysis {
          name == "__mod_init_func" || name == "__mod_term_func";
 }
 
-/// Runs whole-image conservative write-free `.data` analysis using `engine`'s
-/// compiled `.xspec` semantics (architecture-independent).
-[[nodiscard]] inline WriteFreeDataIndex analyzeImageWriteFreeData(
-    const spec::SpecEngine& engine, const binary::BinaryImage& image) {
-  if (engine.program().arch != image.arch()) {
-    return {};
-  }
-
+/// The image's code: its code sections, or its executable segments when it has
+/// no section table. The views point into the image.
+[[nodiscard]] inline std::vector<CodeSpan> codeSpansOf(const binary::BinaryImage& image) {
   std::vector<CodeSpan> codeSpans;
   for (const auto& sec : image.sections()) {
     if (sec.code && sec.size != 0) {
@@ -55,6 +54,44 @@ namespace xdec::analysis {
       }
     }
   }
+  return codeSpans;
+}
+
+/// Answers MemoryFacts::returnSites for `image`. The index is built on the first
+/// question and shared by every copy of the query, from any thread. `memory` is
+/// the image's other facts; `engine` and `image` must outlive the query.
+[[nodiscard]] inline ReturnSitesQuery returnSitesOf(const spec::SpecEngine& engine,
+                                                    const binary::BinaryImage& image,
+                                                    const MemoryFacts& memory) {
+  if (engine.program().arch != image.arch()) {
+    return {};
+  }
+  struct Lazy {
+    std::once_flag built;
+    CallSiteIndex index;
+  };
+  return [&engine, &image, memory, lazy = std::make_shared<Lazy>()](uint64_t callee) {
+    std::call_once(lazy->built, [&] {
+      const ByteReader reader = [&image](uint64_t va, std::span<std::byte> out) {
+        return image.read(va, out);
+      };
+      lazy->index =
+          CallSiteIndex::build(engine, codeSpansOf(image), [&](uint64_t target) {
+            return definitionBehind(target, reader, memory);
+          });
+    });
+    return lazy->index.returnAddressesOf(callee);
+  };
+}
+
+/// Runs whole-image conservative write-free `.data` analysis using `engine`'s
+/// compiled `.xspec` semantics (architecture-independent).
+[[nodiscard]] inline WriteFreeDataIndex analyzeImageWriteFreeData(
+    const spec::SpecEngine& engine, const binary::BinaryImage& image) {
+  if (engine.program().arch != image.arch()) {
+    return {};
+  }
+  const std::vector<CodeSpan> codeSpans = codeSpansOf(image);
 
   std::vector<WritableDataSpan> dataSpans;
   for (const auto& sec : image.sections()) {

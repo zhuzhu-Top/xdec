@@ -298,6 +298,10 @@ TypedVariables TypedVariables::recover(const il::Function& function, const Stack
         continue;
       }
       anyReturn = true;
+      if (operands.size() > 1) {
+        disagreement = true;  // a struct of floats, which no single value types
+        continue;
+      }
       const il::Expr& source = function.expr(peelCasts(function, operands[0]));
       types::TypeId found;
       if (source.op == il::ExprOp::Value) {

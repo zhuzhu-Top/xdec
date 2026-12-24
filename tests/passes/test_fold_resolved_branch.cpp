@@ -237,3 +237,62 @@ TEST_CASE("a 2-target boolean-indexed jump table folds into a direct CondBranch 
   CHECK(std::find(entryOps.begin(), entryOps.end(), loadOp) == entryOps.end());
   CHECK(verifiesCleanAt(function, Maturity::Resolved));
 }
+
+TEST_CASE("phis left forwarding each other around a dead loop keep one definition",
+          "[passes][fold-resolved-branch]") {
+  Function function(Arch::AArch64, xdec::test::arm64Registers(), 0x1000);
+  const BlockId entry = function.createBlock(0x1000);
+  const BlockId head = function.createBlock(0x2000);
+  const BlockId latch = function.createBlock(0x3000);
+  const BlockId exit = function.createBlock(0x4000);
+  function.setEntryBlock(entry);
+  const Type i64 = Type::integer(64);
+  const il::ExprId start = function.entryReg(function.registers().find("x0"));
+
+  // The only way into the loop is an edge the constant condition rules out.
+  function.appendCondBranch(entry, 0x1000, function.constant(Type::integer(1), 1), exit, head);
+  const il::OpId outer = function.appendPhi(head, 0x2000, i64, std::vector{start, start});
+  function.appendBranch(head, 0x2004, latch);
+  const il::ExprId outerValue = function.valueRef(function.op(outer).result);
+  const il::OpId inner = function.appendPhi(latch, 0x3000, i64, std::vector{outerValue});
+  const il::ExprId innerValue = function.valueRef(function.op(inner).result);
+  function.appendStore(latch, 0x3004, i64, function.constant(i64, 0x9000), innerValue);
+  function.appendBranch(latch, 0x3008, head);
+  function.appendReturn(exit, 0x4000);
+  function.rebuildEdges();
+  const auto& preds = function.block(head).predecessors;
+  REQUIRE(preds.size() == 2);
+  function.setOperands(outer, preds[0] == entry ? std::vector{start, innerValue}
+                                                : std::vector{innerValue, start});
+  function.setMaturity(Maturity::Resolved);
+  REQUIRE(verifiesCleanAt(function, Maturity::Resolved));
+
+  CHECK(run(function));
+  CHECK(verifiesCleanAt(function, Maturity::Resolved));
+}
+
+TEST_CASE("folding a constant CondBranch whose both arms target the same block keeps exact Phi arity",
+          "[passes][fold-resolved-branch]") {
+  Function function(Arch::AArch64, xdec::test::arm64Registers(), 0x1000);
+  const BlockId entry = function.createBlock(0x1000);
+  const BlockId target = function.createBlock(0x2000);
+  function.setEntryBlock(entry);
+  const Type i64 = Type::integer(64);
+  const il::ExprId vTrue = function.constant(i64, 0x1111);
+  const il::ExprId vFalse = function.constant(i64, 0x2222);
+
+  function.appendCondBranch(entry, 0x1000, function.constant(Type::integer(1), 1), target, target);
+  const il::OpId phi = function.appendPhi(target, 0x2000, i64, std::vector{vTrue, vFalse});
+  function.setOperands(function.appendReturn(target, 0x2004),
+                       std::vector{function.valueRef(function.op(phi).result)});
+  function.rebuildEdges();
+  function.setMaturity(Maturity::Resolved);
+  REQUIRE(verifiesCleanAt(function, Maturity::Resolved));
+
+  CHECK(run(function));
+  CHECK(verifiesCleanAt(function, Maturity::Resolved));
+  const il::Op& ret = function.op(function.block(target).ops.back());
+  uint64_t retConst = 0;
+  REQUIRE(function.asConstant(function.operands(ret)[0], retConst));
+  CHECK(retConst == 0x1111);
+}

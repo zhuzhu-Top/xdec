@@ -92,7 +92,7 @@ JSValue jsDexManifest(JSContext* ctx, JSValueConst thisVal, int, JSValueConst*) 
   auto* d = getDex(ctx, thisVal);
   if (d == nullptr) return JS_EXCEPTION;
   auto res = d->ws->decodeManifest();
-  if (!res) return JS_ThrowInternalError(ctx, "%s", res.error().format().c_str());
+  if (!res) return throwError(ctx, res.error().format());
   return makeString(ctx, *res);
 }
 
@@ -116,7 +116,7 @@ JSValue jsDexListClasses(JSContext* ctx, JSValueConst thisVal, int argc, JSValue
   uint64_t limit = 200;
   if (argc >= 4 && !JS_IsUndefined(argv[3])) (void)toUint64(ctx, argv[3], limit);
   auto res = d->ws->listClasses(prefix, grep, nativeOnly, static_cast<std::size_t>(limit));
-  if (!res) return JS_ThrowInternalError(ctx, "%s", res.error().format().c_str());
+  if (!res) return throwError(ctx, res.error().format());
   JSValue arr = JS_NewArray(ctx);
   for (std::size_t i = 0; i < res->size(); ++i) {
     JS_SetPropertyUint32(ctx, arr, static_cast<uint32_t>(i), makeString(ctx, (*res)[i]));
@@ -134,7 +134,7 @@ JSValue jsDexListMethods(JSContext* ctx, JSValueConst thisVal, int argc, JSValue
   if (argc >= 4 && !JS_IsUndefined(argv[3])) (void)toUint64(ctx, argv[3], limit);
   auto res = d->ws->listMethods(cls, grep, nativeOnly ? xdec::dex::kAccNative : 0u,
                                 static_cast<std::size_t>(limit));
-  if (!res) return JS_ThrowInternalError(ctx, "%s", res.error().format().c_str());
+  if (!res) return throwError(ctx, res.error().format());
   JSValue arr = JS_NewArray(ctx);
   for (std::size_t i = 0; i < res->size(); ++i) {
     const auto& m = (*res)[i];
@@ -156,7 +156,7 @@ JSValue jsDexListStrings(JSContext* ctx, JSValueConst thisVal, int argc, JSValue
   uint64_t limit = 200;
   if (argc >= 2 && !JS_IsUndefined(argv[1])) (void)toUint64(ctx, argv[1], limit);
   auto res = d->ws->listStrings(filter, static_cast<std::size_t>(limit));
-  if (!res) return JS_ThrowInternalError(ctx, "%s", res.error().format().c_str());
+  if (!res) return throwError(ctx, res.error().format());
   JSValue arr = JS_NewArray(ctx);
   for (std::size_t i = 0; i < res->size(); ++i) {
     JS_SetPropertyUint32(ctx, arr, static_cast<uint32_t>(i), makeString(ctx, (*res)[i]));
@@ -186,7 +186,7 @@ JSValue jsDexFindXrefs(JSContext* ctx, JSValueConst thisVal, int argc, JSValueCo
   q.limit = static_cast<std::size_t>(limit);
 
   auto res = d->ws->findRefs(q);
-  if (!res) return JS_ThrowInternalError(ctx, "%s", res.error().format().c_str());
+  if (!res) return throwError(ctx, res.error().format());
   JSValue out = JS_NewObject(ctx);
   JSValue cls = JS_NewArray(ctx);
   for (std::size_t i = 0; i < res->matchingClasses.size(); ++i) {
@@ -215,9 +215,9 @@ JSValue jsDexDisasmMethod(JSContext* ctx, JSValueConst thisVal, int argc, JSValu
   }
   const auto& view = d->ws->unitView((*m)->unitIndex);
   auto code = view.parseCodeItem((*m)->codeOff);
-  if (!code) return JS_ThrowInternalError(ctx, "%s", code.error().format().c_str());
+  if (!code) return throwError(ctx, code.error().format());
   auto dis = xdec::dex::disassembleMethod(view, (*m)->methodIdx, *code);
-  if (!dis) return JS_ThrowInternalError(ctx, "%s", dis.error().format().c_str());
+  if (!dis) return throwError(ctx, dis.error().format());
   return makeString(ctx, *dis);
 }
 
@@ -230,7 +230,7 @@ JSValue jsDexDecompileClass(JSContext* ctx, JSValueConst thisVal, int argc, JSVa
   xdec::dex::DexDecompileOptions opts;
   if (argc >= 2 && JS_IsBool(argv[1])) opts.forceDeep = (JS_ToBool(ctx, argv[1]) != 0);
   auto dec = xdec::dex::decompileDexClass(d->ws->unitView((*loc)->first), (*loc)->second, opts, d->ws.get());
-  if (!dec) return JS_ThrowInternalError(ctx, "%s", dec.error().format().c_str());
+  if (!dec) return throwError(ctx, dec.error().format());
   return makeString(ctx, dec->source);
 }
 
@@ -244,11 +244,11 @@ JSValue jsDexDecompileMethod(JSContext* ctx, JSValueConst thisVal, int argc, JSV
   }
   const auto& view = d->ws->unitView((*m)->unitIndex);
   auto code = view.parseCodeItem((*m)->codeOff);
-  if (!code) return JS_ThrowInternalError(ctx, "%s", code.error().format().c_str());
+  if (!code) return throwError(ctx, code.error().format());
   xdec::dex::DexDecompileOptions opts;
   if (argc >= 3 && JS_IsBool(argv[2])) opts.forceDeep = (JS_ToBool(ctx, argv[2]) != 0);
   auto dec = xdec::dex::decompileDexMethod(view, (*m)->methodIdx, (*m)->accessFlags, *code, opts, d->ws.get());
-  if (!dec) return JS_ThrowInternalError(ctx, "%s", dec.error().format().c_str());
+  if (!dec) return throwError(ctx, dec.error().format());
   return makeString(ctx, dec->source);
 }
 
@@ -275,7 +275,7 @@ JSValue jsDexJniBridges(JSContext* ctx, JSValueConst thisVal, int argc, JSValueC
     }
   }
   auto bridges = xdec::dex::resolveJniBridges(*d->ws, loaded, clsFilter);
-  if (!bridges) return JS_ThrowInternalError(ctx, "%s", bridges.error().format().c_str());
+  if (!bridges) return throwError(ctx, bridges.error().format());
   JSValue arr = JS_NewArray(ctx);
   for (std::size_t i = 0; i < bridges->size(); ++i) {
     const auto& b = (*bridges)[i];

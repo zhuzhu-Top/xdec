@@ -5,6 +5,7 @@
 // that agrees with what the body itself proved, per TypeBinder::consistent.
 #include <catch2/catch_test_macros.hpp>
 
+#include <bit>
 #include <string>
 
 #include "il/il_test_support.h"
@@ -13,9 +14,12 @@
 #include "xdec/analysis/stack_frame.h"
 #include "xdec/analysis/typed_variables.h"
 #include "xdec/analysis/variables.h"
+#include "xdec/decompile/from_il.h"
 #include "xdec/emit/c_printer.h"
 #include "xdec/emit/structure.h"
 #include "xdec/il/function.h"
+#include "xdec/pass/registry.h"
+#include "xdec/passes/builtin.h"
 #include "xdec/passes/recover_syscall.h"
 #include "xdec/support/json.h"
 #include "xdec/types/binder.h"
@@ -197,4 +201,157 @@ TEST_CASE("a void typed return from TypedVariables omits return value expression
   CHECK(contains(text, "void sub_1000("));
   CHECK(contains(text, "  return;\n"));
   CHECK_FALSE(contains(text, "return t0;"));
+}
+
+namespace {
+
+[[nodiscard]] il::RegisterFile makeFpAarch64Regs() {
+  il::RegisterFile rf;
+  for (unsigned i = 0; i < 31; ++i) {
+    const il::RegId x = rf.add("x" + std::to_string(i), 64, il::RegClass::General);
+    rf.addSubRegister("w" + std::to_string(i), x, 0, 32, true);
+  }
+  for (unsigned i = 0; i < 8; ++i) {
+    const il::RegId q = rf.add("q" + std::to_string(i), 128, il::RegClass::Vector);
+    rf.addSubRegister("d" + std::to_string(i), q, 0, 64, true);
+    rf.addSubRegister("s" + std::to_string(i), q, 0, 32, true);
+  }
+  rf.add("sp", 64, il::RegClass::StackPointer);
+  rf.add("nzcv", 0, il::RegClass::Flags);
+  return rf;
+}
+
+[[nodiscard]] std::string decompilePipeline(std::unique_ptr<il::Function> fn,
+                                            bool emitForwardDecls = true) {
+  fn->setMaturity(il::Maturity::Cfg);
+  fn->rebuildEdges();
+  xdec::pass::Registry registry;
+  xdec::passes::registerBuiltinPasses(registry);
+  xdec::decompile::DecompileFromILOptions opts;
+  opts.emit.emitForwardDecls = emitForwardDecls;
+  auto res = xdec::decompile::decompileFromIL(std::move(fn), registry, opts);
+  REQUIRE(res.hasValue());
+  return res->cSource;
+}
+
+}  // namespace
+
+TEST_CASE("scalar FP parameters and return value recover cleanly", "[emit][abi][fp]") {
+  const il::RegisterFile rf = makeFpAarch64Regs();
+  auto fn = std::make_unique<il::Function>(Arch::AArch64, rf, 0x1000);
+  const BlockId entry = fn->createBlock(0x1000);
+  fn->setEntryBlock(entry);
+
+  // double f(double a, double b) { return a + b; }
+  const il::ValueId d0 = fn->appendReadReg(entry, 0x1000, rf.find("d0"));
+  const il::ValueId d1 = fn->appendReadReg(entry, 0x1000, rf.find("d1"));
+  const ExprId a = fn->cast(il::ExprOp::Bitcast, Type::floating(64), fn->valueRef(d0));
+  const ExprId b = fn->cast(il::ExprOp::Bitcast, Type::floating(64), fn->valueRef(d1));
+  const ExprId sum = fn->binary(il::ExprOp::FAdd, a, b);
+  fn->appendWriteReg(entry, 0x1000, rf.find("d0"),
+                     fn->cast(il::ExprOp::Bitcast, Type::integer(64), sum));
+  fn->appendReturn(entry, 0x1004);
+
+  const std::string text = decompilePipeline(std::move(fn));
+  INFO(text);
+  CHECK(contains(text, "double sub_1000(double farg1, double farg2)"));
+  CHECK(contains(text, "return farg1 + farg2;"));
+  CHECK_FALSE(contains(text, "return arg1;"));
+}
+
+TEST_CASE("FP call arguments and FP call return survive into subsequent arithmetic",
+          "[emit][abi][fp]") {
+  const il::RegisterFile rf = makeFpAarch64Regs();
+  auto fn = std::make_unique<il::Function>(Arch::AArch64, rf, 0x1000);
+  const BlockId entry = fn->createBlock(0x1000);
+  fn->setEntryBlock(entry);
+
+  // double f(double x) { return sub_2000(x, 2.5) * 3.0; }
+  const uint64_t bits25 = std::bit_cast<uint64_t>(2.5);
+  const uint64_t bits30 = std::bit_cast<uint64_t>(3.0);
+  fn->appendWriteReg(entry, 0x1000, rf.find("d1"), fn->constant(Type::integer(64), bits25));
+  fn->appendCall(entry, 0x1004, fn->constant(Type::integer(64), 0x2000), Type::integer(64));
+  const il::ValueId d0After = fn->appendReadReg(entry, 0x1008, rf.find("d0"));
+  const ExprId retD = fn->cast(il::ExprOp::Bitcast, Type::floating(64), fn->valueRef(d0After));
+  const ExprId three = fn->cast(il::ExprOp::Bitcast, Type::floating(64),
+                                fn->constant(Type::integer(64), bits30));
+  const ExprId prod = fn->binary(il::ExprOp::FMul, retD, three);
+  fn->appendWriteReg(entry, 0x1008, rf.find("d0"),
+                     fn->cast(il::ExprOp::Bitcast, Type::integer(64), prod));
+  fn->appendReturn(entry, 0x100c);
+
+  const std::string text = decompilePipeline(std::move(fn));
+  INFO(text);
+  CHECK(contains(text, "double sub_2000(double, double);"));
+  CHECK(contains(text, "double sub_1000(double farg1)"));
+  CHECK(contains(text, "double t0;"));
+  CHECK(contains(text, "t0 = sub_2000(farg1, 2.5);"));
+  CHECK(contains(text, "return t0 * 3.0;"));
+}
+
+TEST_CASE("float arithmetic prints as C without regrouping or double rounding", "[emit][fp]") {
+  const il::RegisterFile rf = makeFpAarch64Regs();
+  auto fn = std::make_unique<il::Function>(Arch::AArch64, rf, 0x1000);
+  const BlockId entry = fn->createBlock(0x1000);
+  fn->setEntryBlock(entry);
+  const auto arg = [&](const char* reg) {
+    return fn->cast(il::ExprOp::Bitcast, Type::floating(64),
+                    fn->valueRef(fn->appendReadReg(entry, 0x1000, rf.find(reg))));
+  };
+  const ExprId a = arg("d0");
+  const ExprId b = arg("d1");
+  const ExprId c = arg("d2");
+  const ExprId fused = fn->ternary(il::ExprOp::FMulAdd, fn->unary(il::ExprOp::FNeg, a), b, c);
+  const ExprId sum = fn->binary(il::ExprOp::FAdd, a, fn->binary(il::ExprOp::FAdd, fused, c));
+  fn->appendWriteReg(entry, 0x1000, rf.find("d0"),
+                     fn->cast(il::ExprOp::Bitcast, Type::integer(64), sum));
+  fn->appendReturn(entry, 0x1004);
+
+  const std::string text = decompilePipeline(std::move(fn));
+  INFO(text);
+  CHECK(contains(text, "double fma(double, double, double);"));
+  CHECK(contains(text, "return farg1 + (fma(-farg1, farg2, farg3) + farg3);"));
+}
+
+TEST_CASE("dual-register 128-bit return preserves x0 and x1 in callee and caller",
+          "[emit][abi][dual-ret]") {
+  const il::RegisterFile rf = makeFpAarch64Regs();
+
+  // Callee: uint128_t mul128(uint64_t a, uint64_t b) -> x0 = a*b, x1 = mulhiu(a, b)
+  {
+    auto fn = std::make_unique<il::Function>(Arch::AArch64, rf, 0x1000);
+    const BlockId entry = fn->createBlock(0x1000);
+    fn->setEntryBlock(entry);
+    const il::ValueId x0 = fn->appendReadReg(entry, 0x1000, rf.find("x0"));
+    const il::ValueId x1 = fn->appendReadReg(entry, 0x1000, rf.find("x1"));
+    const ExprId lo = fn->binary(il::ExprOp::Mul, fn->valueRef(x0), fn->valueRef(x1));
+    const ExprId hi = fn->binary(il::ExprOp::MulHiU, fn->valueRef(x0), fn->valueRef(x1));
+    fn->appendWriteReg(entry, 0x1004, rf.find("x0"), lo);
+    fn->appendWriteReg(entry, 0x1008, rf.find("x1"), hi);
+    fn->appendReturn(entry, 0x100c);
+
+    const std::string text = decompilePipeline(std::move(fn));
+    INFO(text);
+    CHECK(contains(text, "uint128_t sub_1000(uint64_t arg1, uint64_t arg2)"));
+    CHECK(contains(text, "xdec_mulhiu64(arg1, arg2)"));
+    CHECK(contains(text, "<< 0x40"));
+  }
+
+  // Caller: calls sub_2000(arg1, arg2), then returns x1 (high 64 bits) without /*undef*/0x0.
+  {
+    auto fn = std::make_unique<il::Function>(Arch::AArch64, rf, 0x3000);
+    const BlockId entry = fn->createBlock(0x3000);
+    fn->setEntryBlock(entry);
+    fn->appendCall(entry, 0x3000, fn->constant(Type::integer(64), 0x2000), Type::integer(64));
+    const il::ValueId hi = fn->appendReadReg(entry, 0x3004, rf.find("x1"));
+    fn->appendWriteReg(entry, 0x3004, rf.find("x0"), fn->valueRef(hi));
+    fn->appendReturn(entry, 0x3008);
+
+    const std::string text = decompilePipeline(std::move(fn));
+    INFO(text);
+    CHECK(contains(text, "uint128_t sub_2000();"));
+    CHECK(contains(text, "uint128_t t0;"));
+    CHECK(contains(text, ">> 0x40"));
+    CHECK_FALSE(contains(text, "/*undef*/"));
+  }
 }

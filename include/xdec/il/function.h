@@ -47,6 +47,21 @@ struct Block {
   }
 };
 
+/// Whether something is used as an address, and of what.
+struct PointerUse {
+  bool used = false;
+  /// Width of what it points at; 0 when unknown or when accesses disagree.
+  unsigned pointeeBits = 0;
+
+  void join(const PointerUse& other) noexcept {
+    if (!used) {
+      *this = other;
+    } else if (other.used && other.pointeeBits != pointeeBits) {
+      pointeeBits = 0;
+    }
+  }
+};
+
 class Function {
  public:
   Function(Arch arch, const RegisterFile& registers, uint64_t entryVa);
@@ -84,6 +99,8 @@ class Function {
   ExprId entryReg(RegId reg);
   ExprId unary(ExprOp op, ExprId operand);
   ExprId binary(ExprOp op, ExprId lhs, ExprId rhs);
+  /// Three operands of the result's own type: FMulAdd. A Select has its own builder.
+  ExprId ternary(ExprOp op, ExprId first, ExprId second, ExprId third);
   /// ZExt, SExt, Trunc, Bitcast and the float conversions.
   ExprId cast(ExprOp op, Type type, ExprId operand);
   ExprId extract(Type type, ExprId operand, unsigned lowBit);
@@ -186,6 +203,11 @@ class Function {
   /// blocks that have not been built yet.
   void setOperands(OpId id, std::span<const ExprId> operands);
 
+  /// Updates an op's result type together with its defined Value's type (e.g.
+  /// when SSA widens a Call result to i128 for dual-register return or sets an
+  /// FP result type f32/f64).
+  void setOpResultType(OpId id, Type type);
+
   /// The value an op defines, or an invalid handle.
   [[nodiscard]] ValueId resultOf(OpId id) const;
 
@@ -278,10 +300,35 @@ class Function {
     ExprId value;
     unsigned bits = 64;
   };
-  /// Snapshot of scalar FP argument register (`d0..d7` / `s0..s7`) written
-  /// in the same basic block immediately prior to a Call.
+  /// The scalar a Call passes in its `slot`th floating-point argument register,
+  /// recorded by SSA construction from what is known of the callee. A call's
+  /// operands list its integer arguments only.
   void setCallFpArg(OpId op, unsigned slot, ExprId value, unsigned bits);
   [[nodiscard]] std::optional<CallFpArg> callFpArg(OpId op, unsigned slot) const;
+  [[nodiscard]] bool hasCallFpArgs(OpId op) const;
+
+  /// How many integer arguments a Call's callee is known to read, counted to the
+  /// last one: a lower bound on what the call passes. 0 when nothing is known.
+  void setCallArgsRead(OpId op, unsigned count);
+  [[nodiscard]] unsigned callArgsRead(OpId op) const;
+
+  /// What a Call's callee is known to do with its `slot`th integer argument as an
+  /// address. Says nothing about slots it was not recorded for.
+  void setCallPointerArg(OpId op, unsigned slot, PointerUse use);
+  [[nodiscard]] PointerUse callPointerArg(OpId op, unsigned slot) const;
+
+  /// What the machine code did with a register write that the IL stops showing
+  /// once reads inside the block are forwarded and dropped. Recorded by
+  /// analysis::recordWriteTraits; marks are only ever added.
+  enum WriteTrait : uint8_t {
+    /// Read again later in the same block, before anything overwrote it.
+    kReadInBlock = 1u << 0,
+    /// The register stepped itself while the instruction did something else:
+    /// a writeback address, a counter whose flags were the point.
+    kByProduct = 1u << 1,
+  };
+  void addWriteTraits(OpId op, uint8_t traits);
+  [[nodiscard]] uint8_t writeTraits(OpId op) const;
 
   // -- CFG ------------------------------------------------------------------
 
@@ -327,6 +374,9 @@ class Function {
   std::unordered_map<OpId, std::string> notes_;
   std::unordered_map<uint32_t, int64_t> callSpDeltas_;
   std::unordered_map<uint32_t, std::array<CallFpArg, 8>> callFpArgs_;
+  std::unordered_map<uint32_t, unsigned> callArgsRead_;
+  std::unordered_map<uint32_t, std::array<PointerUse, 8>> callPointerArgs_;
+  std::unordered_map<uint32_t, uint8_t> writeTraits_;
 };
 
 }  // namespace xdec::il

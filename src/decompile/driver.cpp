@@ -22,6 +22,7 @@
 #include "xdec/spec/lift.h"
 #include "xdec/support/stop.h"
 
+#include "callee_contracts.h"
 #include "inline_leaf.h"
 
 namespace xdec::decompile {
@@ -65,6 +66,7 @@ void configure(pass::Manager& manager, const ByteReader& reader,
   manager.setNames(options.names);
   manager.setEntryRegFacts(options.entryRegs);
   manager.setCallSiteFacts(options.callSiteFacts);
+  manager.setCalleeContracts(options.calleeContracts);
   manager.setPathExploreOptions(&options.pathExplore);
   // Inert below Resolved, which is as far as every round but the last goes, so
   // it belongs here with the rest rather than only on the finishing Manager.
@@ -250,10 +252,13 @@ struct Probe {
     };
     XDEC_TRY_VOID(runFoldBurst());
 
-    // 1b. Only retry leaf helper inlining if `runFoldBurst` actually folded new
-    //     branches AND unresolved indirect branches still remain.
-    if (foldedAny && hasUnresolvedIndirectBranch(function) &&
+    // 1b. Now that SCCP / const-fold-memory inside fold-resolved-branch may
+    //     have folded indirect call targets to constants (even when no branch
+    //     folded yet, e.g. a 2-instruction entry), retry on-demand single-block
+    //     leaf helper inlining whenever unresolved indirect branches remain.
+    if (hasUnresolvedIndirectBranch(function) &&
         tryInlineLeafHelpers(function, engine, reader, registry, options, leafCache)) {
+      foldedAny = true;
       pass::Manager ssaMgr(options.discoveryObserver);
       configure(ssaMgr, reader, options);
       XDEC_TRY_VOID(ssaMgr.runTo(function, registry, il::Maturity::Ssa));
@@ -494,7 +499,7 @@ Result<DriverResult> decompileImpl(const spec::SpecEngine& engine, const ByteRea
     return name == "stack-prop" || name == "const-fold-memory-post" || name == "ssa-post-stack";
   };
   auto isSettleDeferredPass = [](std::string_view name) noexcept {
-    return name == "region-dse" || name == "recover-tailcall" || name == "resolve-call" ||
+    return name == "region-dse" || name == "recover-tailcall" ||
            name == "recover-syscall" || name == "apply-types";
   };
 
@@ -765,28 +770,59 @@ Result<DriverResult> decompileImpl(const spec::SpecEngine& engine, const ByteRea
         probeSpan.set("discoveries", probe.discoveries.size());
       }
 
-      // Escalate in-place to deep settle passes (`stack-prop` + `const-fold-memory-post`
-      // + `ssa-post-stack`) ONLY if the fast probe found no new targets/edges while
-      // unresolved indirect branches still remain.
+      // Escalate to deep settle passes (`stack-prop` + `const-fold-memory-post`
+      // + `ssa-post-stack`) ONLY if the fast probe found no new targets/edges
+      // while unresolved indirect branches still remain. If `probe.run()`
+      // already mutated `*lifted->function` (e.g. `fold-resolved-branch`
+      // leaving unreachable blocks outside `Manager`), re-lift a clean CFG
+      // before running `Manager` passes so `stack-prop` never runs on an
+      // unverified, partially folded CFG.
       if (probe.discoveries.empty() && probe.pending.empty() &&
           hasUnresolvedIndirectBranch(*lifted->function)) {
         ranDeepThisSettle = true;
         pass::Manager manager(options.discoveryObserver);
         configure(manager, reader, options);
-        XDEC_TRY(const std::vector<pass::Pass*> plan,
-                 registry.resolve(il::Maturity::Cfg, il::Maturity::Ssa));
-        std::vector<pass::Pass*> deepOnly;
-        for (pass::Pass* p : plan) {
-          if (p->info().level == il::Maturity::Ssa && p->info().produces == il::Maturity::Ssa &&
-              isSettleDeepOnlyPass(p->info().name)) {
-            deepOnly.push_back(p);
+        if (probeChanged) {
+          XDEC_TRY(auto cleanLifted, liftKnown());
+          lifted = std::move(cleanLifted);
+          XDEC_TRY_VOID(manager.runTo(*lifted->function, registry, il::Maturity::Cfg));
+          applyResolutions(*lifted->function, resolved);
+          XDEC_TRY(const std::vector<pass::Pass*> plan,
+                   registry.resolve(lifted->function->maturity(), il::Maturity::Ssa));
+          std::vector<pass::Pass*> filtered;
+          filtered.reserve(plan.size());
+          for (pass::Pass* p : plan) {
+            if (p->info().level == il::Maturity::Ssa && p->info().produces == il::Maturity::Ssa &&
+                isSettleDeferredPass(p->info().name)) {
+              continue;
+            }
+            filtered.push_back(p);
           }
-        }
-        if (!deepOnly.empty()) {
-          XDEC_TRY_VOID(manager.run(*lifted->function, deepOnly));
+          XDEC_TRY_VOID(manager.run(*lifted->function, filtered));
+          if (hasUnresolvedIndirectBranch(*lifted->function) &&
+              tryInlineLeafHelpers(*lifted->function, engine, reader, registry, options,
+                                   leafCache)) {
+            XDEC_TRY_VOID(manager.run(*lifted->function, filtered));
+          }
           XDEC_TRY(const bool deepMutated,
                    probe.run(*lifted->function, engine, reader, registry, options, leafCache));
-          probeChanged |= deepMutated;
+          probeChanged = deepMutated;
+        } else {
+          XDEC_TRY(const std::vector<pass::Pass*> plan,
+                   registry.resolve(il::Maturity::Cfg, il::Maturity::Ssa));
+          std::vector<pass::Pass*> deepOnly;
+          for (pass::Pass* p : plan) {
+            if (p->info().level == il::Maturity::Ssa && p->info().produces == il::Maturity::Ssa &&
+                isSettleDeepOnlyPass(p->info().name)) {
+              deepOnly.push_back(p);
+            }
+          }
+          if (!deepOnly.empty()) {
+            XDEC_TRY_VOID(manager.run(*lifted->function, deepOnly));
+            XDEC_TRY(const bool deepMutated,
+                     probe.run(*lifted->function, engine, reader, registry, options, leafCache));
+            probeChanged |= deepMutated;
+          }
         }
       }
 
@@ -850,7 +886,7 @@ Result<DriverResult> decompileImpl(const spec::SpecEngine& engine, const ByteRea
       settleSpan.set("new_addresses", passNew);
       settleSpan.set("new_edges", passEdges);
       if (passNew == 0) {
-        if (passEdges == 0 && tightenedChanged == 0) {
+        if (!probeChanged && passEdges == 0 && tightenedChanged == 0) {
           cachedSsa = CachedSsa{std::move(lifted->function), liftedEntryCount,
                                 liftedResolvedEdges, ranDeepThisSettle};
         }
@@ -922,7 +958,20 @@ Result<DriverResult> decompile(const spec::SpecEngine& engine, const ByteReader&
                                const DriverOptions& options) {
   XDEC_LOG_CONTEXT("entry", obs::hex(entry));
   XDEC_SPAN(span, "driver", "decompile", "entry", obs::hex(entry));
-  return catchStop([&] { return decompileImpl(engine, reader, entry, registry, options); });
+  return catchStop([&]() -> Result<DriverResult> {
+    if (options.calleeContracts != nullptr) {
+      return decompileImpl(engine, reader, entry, registry, options);
+    }
+    ImageContracts contracts(
+        [&](uint64_t va, spec::LiftRange range) {
+          return spec::liftFunction(engine, reader, va, options.memory, nullptr, range,
+                                    options.isTailCall);
+        },
+        reader, registry, options);
+    DriverOptions withContracts = options;
+    withContracts.calleeContracts = &contracts;
+    return decompileImpl(engine, reader, entry, registry, withContracts);
+  });
 }
 
 Result<DriverResult> decompile(const frontend::ArchFrontend& frontend, const ByteReader& reader,
@@ -938,8 +987,18 @@ Result<DriverResult> decompile(const frontend::ArchFrontend& frontend, const Byt
     XDEC_TRY(spec::LiftedFunction lifted,
              frontend::liftFunction(frontend, reader, entry, options.memory, nullptr, fence,
                                     options.isTailCall));
+    ImageContracts contracts(
+        [&](uint64_t va, spec::LiftRange range) {
+          return frontend::liftFunction(frontend, reader, va, options.memory, nullptr, range,
+                                        options.isTailCall);
+        },
+        reader, registry, options);
+    DriverOptions withContracts = options;
+    if (withContracts.calleeContracts == nullptr) {
+      withContracts.calleeContracts = &contracts;
+    }
     pass::Manager manager(options.observer);
-    configure(manager, reader, options);
+    configure(manager, reader, withContracts);
     XDEC_TRY_VOID(manager.runTo(*lifted.function, registry, options.target));
     DriverReport report;
     report.rounds = 1;

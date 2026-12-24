@@ -82,6 +82,8 @@ class StackFrame {
   [[nodiscard]] std::optional<int64_t> lowerBoundedStackDelta(il::ExprId address) const;
 
  private:
+  [[nodiscard]] std::optional<int64_t> lowerBoundedStackDelta(il::ExprId address,
+                                                              unsigned depth) const;
   explicit StackFrame(const il::Function& function, il::RegId spRoot)
       : function_(&function), spRoot_(spRoot) {}
 

@@ -49,6 +49,7 @@ enum class HlExprKind : uint8_t {
   Index,        // `lhs[rhs]`
   Member,       // `lhs.field` or `lhs->field` (`extra` holds `"."` or `"->"`)
   Select,       // `cond ? lhs : rhs`
+  Aggregate,    // `(type){{args...}}`: a struct whose one member is an array
   Call,         // Structured function/indirect call
   ObjcMsg,      // Objective-C message send `[receiver sel:args...]`
   NewObj,       // Java `new Type(args...)` or `new Type[len]` (`extra == "array"`)
@@ -62,6 +63,8 @@ struct HlExpr {
   uint64_t constant = 0;  // Const value or callee VA
   double fconstant = 0.0; // FloatLit value
   uint32_t widthBits = 0; // Bit width when known (0 = unspecified)
+  // Binary: `a op (b op c)` is not `a op b op c`, as rounding makes it for floats.
+  bool keepsGrouping = false;
 
   // Optional IL provenance (populated when lowered from il::Function)
   il::ExprId ilExpr{};
@@ -194,6 +197,15 @@ struct HlExpr {
     return e;
   }
 
+  [[nodiscard]] static HlExprPtr makeAggregate(std::string typeName,
+                                               std::vector<HlExprPtr> elements) {
+    auto e = std::make_unique<HlExpr>();
+    e->kind = HlExprKind::Aggregate;
+    e->text = std::move(typeName);
+    e->args = std::move(elements);
+    return e;
+  }
+
   [[nodiscard]] static HlExprPtr makeCall(HlExprPtr calleeExpr,
                                           std::vector<HlExprPtr> arguments) {
     auto e = std::make_unique<HlExpr>();
@@ -259,6 +271,8 @@ struct HlSwitchCase {
   std::string comment;
   HlStmtPtr body;
   std::vector<il::BlockId> ilBlocks;
+  /// Further `case` labels on the same body.
+  std::vector<uint64_t> aliases;
 };
 
 struct HlStmt {

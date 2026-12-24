@@ -235,6 +235,61 @@ il::ExprId matchSignExtend(il::Function& function, const il::Expr& orExpr) {
   return {};
 }
 
+il::ExprId matchArithmeticShift(il::Function& function, const il::Expr& orExpr) {
+  const unsigned width = orExpr.type.bits();
+  if (!orExpr.type.isScalarInteger() || width == 0 || width > 64) {
+    return {};
+  }
+  // `(sext-of-a-bit & high) | (x >>u r)`, the bits above the field masked off
+  // or, when the field reaches the top of the word, already zero.
+  for (const int arm : {0, 1}) {
+    const Pair high = operandsOf(function, orExpr.operands[arm], il::ExprOp::And);
+    if (!high) {
+      continue;
+    }
+    const Konst highBits = constantOf(function, high.rhs);
+    const il::Expr& spread = function.expr(high.lhs);
+    if (!highBits || spread.op != il::ExprOp::SExt || spread.type != orExpr.type) {
+      continue;
+    }
+    il::ExprId field = orExpr.operands[arm ^ 1];
+    uint64_t fieldMask = lowMask(width);
+    if (const Pair masked = operandsOf(function, field, il::ExprOp::And)) {
+      if (const Konst mask = constantOf(function, masked.rhs)) {
+        field = masked.lhs;
+        fieldMask = mask.value;
+      }
+    }
+    const Pair shift = operandsOf(function, field, il::ExprOp::ShrU);
+    if (!shift) {
+      continue;
+    }
+    const Konst amount = constantOf(function, shift.rhs);
+    if (!amount || amount.value == 0 || amount.value >= width) {
+      continue;
+    }
+    const unsigned right = static_cast<unsigned>(amount.value);
+    fieldMask &= lowMask(width - right);
+    const unsigned fieldBits = countTrailingZeros(~fieldMask);
+    if (fieldBits == 0 || fieldBits >= width || fieldMask != lowMask(fieldBits) ||
+        highBits.value != zeroExtend(~fieldMask, width) ||
+        !isBitOf(function.expr(spread.operands[0]), right + fieldBits - 1, shift.lhs)) {
+      continue;
+    }
+    if (right + fieldBits == width) {
+      return function.binary(il::ExprOp::ShrS, shift.lhs, shift.rhs);
+    }
+    // A field that stops short of the top is a sign extension of the shifted
+    // value, expressible only where the field has a C type (see above).
+    if (fieldBits == 8 || fieldBits == 16 || fieldBits == 32) {
+      return function.cast(
+          il::ExprOp::SExt, orExpr.type,
+          function.cast(il::ExprOp::Trunc, il::Type::integer(fieldBits), field));
+    }
+  }
+  return {};
+}
+
 il::ExprId matchMaskedRotate(il::Function& function, const il::Expr& andExpr) {
   const unsigned width = andExpr.type.bits();
   if (!andExpr.type.isScalarInteger() || width == 0) {

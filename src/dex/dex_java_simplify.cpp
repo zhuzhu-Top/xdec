@@ -216,17 +216,17 @@ void foldEqChainsToSwitch(HlStmt& stmt, unsigned depth = 0) {
     return body;
   };
 
-  cases.push_back(HlSwitchCase{false, firstVal, {}, wrapCaseBody(std::move(stmt.thenArm)), {}});
+  cases.push_back(HlSwitchCase{false, firstVal, {}, wrapCaseBody(std::move(stmt.thenArm)), {}, {}});
   HlStmtPtr nextArm = std::move(stmt.elseArm);
   for (unsigned i = 1; i < chainLen && nextArm && nextArm->kind == HlStmtKind::If; ++i) {
     std::string v;
     uint64_t cval = 0;
     (void)extractEqCase(nextArm->cond.get(), v, cval);
-    cases.push_back(HlSwitchCase{false, cval, {}, wrapCaseBody(std::move(nextArm->thenArm)), {}});
+    cases.push_back(HlSwitchCase{false, cval, {}, wrapCaseBody(std::move(nextArm->thenArm)), {}, {}});
     nextArm = std::move(nextArm->elseArm);
   }
   if (nextArm && !isEmptyStmt(nextArm.get())) {
-    cases.push_back(HlSwitchCase{true, 0, {}, wrapCaseBody(std::move(nextArm)), {}});
+    cases.push_back(HlSwitchCase{true, 0, {}, wrapCaseBody(std::move(nextArm)), {}, {}});
   }
 
   stmt.kind = HlStmtKind::Switch;

@@ -5,6 +5,7 @@
 #include <string>
 
 #include "il/il_test_support.h"
+#include "passes/common/expr_rewrite.h"
 #include "xdec/il/function.h"
 #include "xdec/il/verify.h"
 #include "xdec/pass/manager.h"
@@ -662,6 +663,82 @@ TEST_CASE("same-block unescaped spill slot forwards across an intra-block call",
     sawLoad = sawLoad || b.function.op(opId).code == OpCode::Load;
   }
   CHECK_FALSE(sawLoad);
+}
+
+TEST_CASE("stack-prop ignores unreachable blocks and enforces dominance on store-free global loads",
+          "[passes][stackprop]") {
+  Function fn(Arch::AArch64, xdec::test::arm64Registers(), 0x1000);
+  const BlockId entry = fn.createBlock(0x1000);
+  // Place unreachable and sibling blocks before the second branch so raw
+  // block-ID iteration visits them first.
+  const BlockId dead = fn.createBlock(0x1010);
+  const BlockId left = fn.createBlock(0x1020);
+  const BlockId right = fn.createBlock(0x1030);
+  const BlockId merge = fn.createBlock(0x1040);
+  fn.setEntryBlock(entry);
+  const Type i64 = Type::integer(64);
+  const ExprId globalAddr = fn.constant(i64, 0x9000);
+  const ExprId cond = fn.binary(ExprOp::CmpNe, fn.entryReg(fn.registers().find("x0")),
+                                fn.constant(i64, 0));
+
+  fn.appendCondBranch(entry, 0x1000, cond, left, right);
+
+  // Unreachable block loads `globalAddr` first by block ID.
+  const il::ValueId deadLoad = fn.appendLoad(dead, 0x1010, i64, globalAddr);
+  fn.setOperands(fn.appendReturn(dead, 0x1014), std::vector{fn.valueRef(deadLoad)});
+
+  // Sibling branches both load `globalAddr`; neither dominates the other.
+  const il::ValueId leftLoad = fn.appendLoad(left, 0x1020, i64, globalAddr);
+  fn.appendBranch(left, 0x1024, merge);
+
+  const il::ValueId rightLoad = fn.appendLoad(right, 0x1030, i64, globalAddr);
+  fn.appendBranch(right, 0x1034, merge);
+
+  const il::OpId phi =
+      fn.appendPhi(merge, 0x1040, i64, std::vector{fn.valueRef(leftLoad), fn.valueRef(rightLoad)});
+  fn.setOperands(fn.appendReturn(merge, 0x1044), std::vector{fn.valueRef(fn.op(phi).result)});
+  fn.rebuildEdges();
+  fn.setMaturity(Maturity::Ssa);
+
+  xdec::pass::Registry registry;
+  xdec::passes::registerBuiltinPasses(registry);
+  xdec::pass::Pass* pass = registry.find("stack-prop");
+  REQUIRE(pass != nullptr);
+  xdec::pass::Context ctx(fn);
+  REQUIRE(pass->run(ctx));
+  // `right` must NOT reuse `deadLoad` or `leftLoad`: its own Load must survive
+  // and SSA verification must pass with zero errors.
+  CHECK(fn.hasOp(fn.value(rightLoad).definition));
+  CHECK(xdec::il::verify(fn, Maturity::Ssa).ok());
+}
+
+TEST_CASE("breakSubstitutionCycles preserves a cycle-breaking op so transitive rewrite leaves no dangling Value",
+          "[passes][stackprop]") {
+  Function fn(Arch::AArch64, xdec::test::arm64Registers(), 0x1000);
+  const BlockId entry = fn.createBlock(0x1000);
+  fn.setEntryBlock(entry);
+  const Type i64 = Type::integer(64);
+  const il::ValueId v1 = fn.appendLoad(entry, 0x1000, i64, fn.constant(i64, 0x8000));
+  const il::ValueId v2 = fn.appendLoad(entry, 0x1004, i64, fn.constant(i64, 0x8008));
+  const il::OpId ret = fn.appendReturn(entry, 0x1008);
+  fn.setOperands(ret, std::vector{fn.valueRef(v1)});
+  fn.rebuildEdges();
+  fn.setMaturity(Maturity::Ssa);
+
+  xdec::passes::ValueSubst subst;
+  subst.set(v1, fn.valueRef(v2));
+  subst.set(v2, fn.valueRef(v1));
+  std::vector<std::pair<BlockId, il::OpId>> toRemove{
+      {entry, fn.value(v1).definition}, {entry, fn.value(v2).definition}};
+
+  xdec::passes::breakSubstitutionCycles(fn, subst, toRemove);
+  REQUIRE(toRemove.size() == 1);
+  xdec::passes::TransitiveSubst transitive;
+  for (const auto& [vid, repl] : subst.entries()) {
+    transitive.set(vid, repl);
+  }
+  xdec::passes::applySubstAndRemoveOps(fn, transitive, toRemove);
+  CHECK(xdec::il::verify(fn, Maturity::Ssa).ok());
 }
 
 }  // namespace

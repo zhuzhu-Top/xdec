@@ -36,11 +36,22 @@ TYPE_WIDTHS = {
     "uint128_t": "128",
     "int128_t": "128",
     "bool": "8",
+    "float": "f32",
+    "double": "f64",
 }
 
 
 def strip_comments(text: str) -> str:
     return re.sub(r"/\*.*?\*/", " ", text, flags=re.S)
+
+
+_CAST = re.compile(
+    r"\((?:const )?(?:\w+_t|bool|void|char|int|long|float|double|struct \w+)\s*\**\)(?=[\w(&*-])"
+)
+
+
+def strip_casts(text: str) -> str:
+    return _CAST.sub("", text)
 
 
 def classify_type(text: str) -> str:
@@ -53,6 +64,9 @@ def classify_type(text: str) -> str:
         return "ptr"
     if text.startswith("void") or text == "void":
         return "void"
+    aggregate = re.search(r"\bxdec_(hfa[2-4]_f(?:32|64))\b", text)
+    if aggregate:
+        return aggregate.group(1)
     for name, width in TYPE_WIDTHS.items():
         if re.search(rf"\b{name}\b", text):
             return width
@@ -87,16 +101,23 @@ def sections(text: str) -> dict[str, str]:
     return out
 
 
-def extract_body(text: str, brace_index: int) -> str | None:
+def balanced(text: str, start: int) -> str | None:
+    """The bracketed text opening at `start`, brackets included."""
+    opening = text[start]
+    closing = {"{": "}", "(": ")"}[opening]
     depth = 0
-    for index in range(brace_index, len(text)):
-        if text[index] == "{":
+    for index in range(start, len(text)):
+        if text[index] == opening:
             depth += 1
-        elif text[index] == "}":
+        elif text[index] == closing:
             depth -= 1
             if depth == 0:
-                return text[brace_index : index + 1]
+                return text[start : index + 1]
     return None
+
+
+def extract_body(text: str, brace_index: int) -> str | None:
+    return balanced(text, brace_index)
 
 
 def split_params(params: str) -> list[str]:
@@ -112,20 +133,66 @@ def param_type(param: str) -> str:
     return classify_type(re.sub(r"\b[A-Za-z_]\w*\s*$", "", param) or param)
 
 
-def loop_conditions(body: str) -> list[str]:
-    out = []
-    for match in re.finditer(r"\b(?:while)\s*\(", body):
-        start = match.end() - 1
-        depth = 0
-        for index in range(start, len(body)):
-            if body[index] == "(":
-                depth += 1
-            elif body[index] == ")":
-                depth -= 1
-                if depth == 0:
-                    out.append(body[start + 1 : index])
-                    break
-    return out
+_LOOP_HEAD = re.compile(r"\b(?:(while|for|switch)\s*(?=\()|do\s*(?=\{))")
+_ASSIGNED = re.compile(r"\b([A-Za-z_]\w*)\s*(?:[-+*/%&|^]|<<|>>)?=(?!=)")
+
+
+def loops(body: str) -> list[tuple[str, str]]:
+    """Every `while` and `do` loop, as (condition, loop body), outermost first."""
+    found = []
+    trailing = set()  # where the `while` that closes a do-loop sits
+    for match in _LOOP_HEAD.finditer(body):
+        if match.start() in trailing or match.group(1) in ("for", "switch"):
+            continue
+        if match.group(1) == "while":
+            condition = balanced(body, match.end())
+            block = re.compile(r"\s*(?=\{)").match(body, match.end() + len(condition))
+            if block:
+                found.append((condition[1:-1], balanced(body, block.end())))
+        else:
+            block = balanced(body, match.end())
+            tail = re.compile(r"\s*(while)\s*(?=\()").match(body, match.end() + len(block))
+            trailing.add(tail.start(1))
+            found.append((balanced(body, tail.end())[1:-1], block))
+    return found
+
+
+def break_conditions(block: str) -> list[str]:
+    """The conditions under which `block`, a loop body, breaks out of its loop. A
+    break inside a nested loop or switch leaves that one instead."""
+    own = block
+    for match in reversed(list(_LOOP_HEAD.finditer(block))):
+        opening = match.end()
+        if block[opening] == "(":
+            opening += len(balanced(block, opening))
+            opening += len(block[opening:]) - len(block[opening:].lstrip())
+        if block[opening : opening + 1] == "{":
+            own = own[:opening] + own[opening + len(balanced(own, opening)) :]
+    conditions = []
+    for match in re.finditer(r"\bif\s*(?=\()", own):
+        condition = balanced(own, match.end())
+        guarded = own[match.end() + len(condition) :].lstrip()
+        if guarded.startswith("{"):
+            guarded = balanced(guarded, 0)[1:-1]
+        else:
+            guarded = guarded.split(";")[0] + ";"
+        if re.search(r"\bbreak\s*;", guarded):
+            conditions.append(condition[1:-1])
+    return conditions
+
+
+def fixed_loop_condition(condition: str, block: str) -> str | None:
+    """What is wrong with how this loop ends, or None when it can end: some exit
+    condition reads something the loop assigns."""
+    exits = [condition]
+    if condition.strip() == "true":
+        exits = break_conditions(block)
+        if not exits:
+            return "while (true) has no break to inspect"
+    assigned = set(_ASSIGNED.findall(block))
+    if any(assigned & set(re.findall(r"[A-Za-z_]\w*", text)) for text in exits):
+        return None
+    return f"loop condition never changes: ({exits[0][:40]})"
 
 
 def measure(body: str) -> dict[str, int]:
@@ -265,7 +332,7 @@ def check_case(
 
     issues: list[str] = []
     m = measure(body)
-    loops = m["loops_while"] + m["loops_do"] + m["loops_for"]
+    loop_count = m["loops_while"] + m["loops_do"] + m["loops_for"]
 
     if expect.get("max_gotos") is not None and m["gotos"] > expect["max_gotos"]:
         issues.append(f"gotos={m['gotos']} > max {expect['max_gotos']}")
@@ -277,8 +344,8 @@ def check_case(
         issues.append(f"ifs={m['ifs']} < min {expect['min_ifs']}")
     if expect.get("min_switches") is not None and m["switches"] < expect["min_switches"]:
         issues.append(f"switches={m['switches']} < min {expect['min_switches']}")
-    if expect.get("min_loops") is not None and loops < expect["min_loops"]:
-        issues.append(f"loops={loops} < min {expect['min_loops']}")
+    if expect.get("min_loops") is not None and loop_count < expect["min_loops"]:
+        issues.append(f"loops={loop_count} < min {expect['min_loops']}")
     if (
         expect.get("max_unresolved_branches") is not None
         and m["unresolved_branches"] > expect["max_unresolved_branches"]
@@ -303,15 +370,13 @@ def check_case(
     # A loop's condition has to be about something the loop changes. One written
     # purely in terms of parameters and constants either never terminates or --
     # far more likely -- is a loop-carried value that never got its merge, which
-    # is a wrong answer rather than an ugly one.
+    # is a wrong answer rather than an ugly one. For `while (true)` the condition
+    # is the one it breaks on.
     if expect.get("loop_condition_varies"):
-        conditions = loop_conditions(body)
-        if not conditions:
+        recovered = loops(strip_comments(body))
+        if not recovered:
             issues.append("no while condition to inspect")
-        else:
-            fixed = [c for c in conditions if not re.search(r"\b(?:t\d+|_cse\d+)\b", c)]
-            if fixed:
-                issues.append(f"loop condition never changes: ({fixed[0][:40]})")
+        issues += filter(None, (fixed_loop_condition(*loop) for loop in recovered))
 
     if expect.get("max_svc_intrinsics") is not None:
         limit = expect["max_svc_intrinsics"]
@@ -364,7 +429,13 @@ def check_case(
     for pat in expect.get("patterns", []):
         if pat not in body:
             issues.append(f"missing pattern '{pat}'")
-    # Regex, unlike `patterns` above, because what these say is "no output of
+    # Regexes, for a property that relates parts of the output: which slot a call
+    # goes through and what it passes, or a local's type and its use. Matched with
+    # the casts taken out, since how many of those an expression carries is style.
+    for pat in expect.get("match_patterns", []):
+        if not re.search(pat, strip_casts(body)):
+            issues.append(f"nothing matches '{pat}'")
+    # Regex too, because what these say is "no output of
     # this shape", and the shape is the point: `__xdec_intrin.*svc` matches
     # however the intrinsic ends up spelled.
     for pat in expect.get("forbid_patterns", []):
@@ -494,7 +565,10 @@ def main() -> int:
     for cat, s in report["category_summary"].items():
         print(f"  {cat:<14} {s['passed']}/{s['total']}")
 
-    if baseline_path and baseline_path.exists():
+    if baseline_path:
+        if not baseline_path.is_file():
+            print(f"error: no baseline at {baseline_path}", file=sys.stderr)
+            return 2
         base = json.loads(baseline_path.read_text(encoding="utf-8"))
         base_mode = base.get("mode", "baseline")
         if base_mode != mode:
@@ -502,7 +576,8 @@ def main() -> int:
             print(f"warning: baseline was recorded in {base_mode} mode, comparing against {mode}")
         base_ok = {c["name"]: c["ok"] for c in base["cases"]}
         gained = [r["name"] for r in results if r["ok"] and not base_ok.get(r["name"], False)]
-        lost = [r["name"] for r in results if not r["ok"] and base_ok.get(r["name"], False)]
+        # A case the baseline has never seen is held to passing, not waved through.
+        lost = [r["name"] for r in results if not r["ok"] and base_ok.get(r["name"], True)]
         print()
         print(f"vs baseline ({base['passed']}/{base['total']}):")
         print(f"  fixed:     {', '.join(gained) if gained else '-'}")

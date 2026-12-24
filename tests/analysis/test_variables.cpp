@@ -139,7 +139,19 @@ TEST_CASE("an argument used as an address base becomes a pointer",
   const Variable* a1 = table.argumentFor(f.reg("x1"));
   REQUIRE(a1 != nullptr);
   CHECK(a1->type.pointerDepth == 1);
-  CHECK(a1->type.pointeeWidth == 32);
+  // Not `uint32_t*`: the body displaces it by 0x18 bytes, and C would scale
+  // that by the pointee.
+  CHECK(a1->type.format() == "void*");
+}
+
+TEST_CASE("an argument only ever dereferenced keeps its pointee", "[analysis][vars]") {
+  Fixture f;
+  f.function.appendLoad(f.entry, 0x1000, Type::integer(32), f.function.entryReg(f.reg("x1")));
+
+  const StackFrame frame = StackFrame::compute(f.function);
+  const VariableTable table = VariableTable::recover(f.function, frame);
+  const Variable* a1 = table.argumentFor(f.reg("x1"));
+  REQUIRE(a1 != nullptr);
   CHECK(a1->type.format() == "uint32_t*");
 }
 
@@ -285,6 +297,28 @@ TEST_CASE("a path returning a literal does not widen the return type",
   f.function.appendCondBranch(f.entry, 0x1000, cond, zero, wide);
   f.returnValue(wide, 0x2000, f.function.cast(ExprOp::ZExt, Type::integer(64), w0));
   f.returnValue(zero, 0x3000, f.i64(0));
+  f.function.rebuildEdges();
+
+  const StackFrame frame = StackFrame::compute(f.function);
+  const VariableTable table = VariableTable::recover(f.function, frame);
+  REQUIRE(table.returnType().has_value());
+  CHECK(table.returnType()->width == 32);
+}
+
+TEST_CASE("a literal wider than the other returns widens the return type",
+          "[analysis][vars]") {
+  Fixture f;
+  // `return found != 0;` on one path and `return -1;` on the other: a uint8_t
+  // would hand the caller 255.
+  const BlockId flag = f.function.createBlock(0x2000);
+  const BlockId failed = f.function.createBlock(0x3000);
+  const ExprId cond =
+      f.function.binary(ExprOp::CmpEq, f.function.entryReg(f.reg("x0")), f.i64(0));
+  f.function.appendCondBranch(f.entry, 0x1000, cond, failed, flag);
+  const ExprId found =
+      f.function.binary(ExprOp::CmpNe, f.function.entryReg(f.reg("x1")), f.i64(0));
+  f.returnValue(flag, 0x2000, f.function.cast(ExprOp::ZExt, Type::integer(64), found));
+  f.returnValue(failed, 0x3000, f.i64(0xffffffff));
   f.function.rebuildEdges();
 
   const StackFrame frame = StackFrame::compute(f.function);

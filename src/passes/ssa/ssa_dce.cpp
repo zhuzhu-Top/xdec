@@ -8,6 +8,7 @@
 #include <utility>
 #include <vector>
 
+#include "xdec/analysis/abi.h"
 #include "xdec/analysis/call_abi.h"
 #include "xdec/il/function.h"
 
@@ -64,6 +65,13 @@ bool ssaDce(il::Function& function) {
         for (const il::ExprId operand : function.operands(op)) {
           mark(operand);
         }
+        if (op.code == il::OpCode::Call && function.hasCallFpArgs(opId)) {
+          for (unsigned slot = 0; slot < 8; ++slot) {
+            if (const auto fp = function.callFpArg(opId, slot)) {
+              mark(fp->value);
+            }
+          }
+        }
       }
     }
     // Propagate: a needed value's definition needs its own inputs.
@@ -99,22 +107,6 @@ bool ssaDce(il::Function& function) {
   return true;
 }
 
-/// True when an untracked vector/float root (`q0..q7`, `q16..q31`, etc.) is
-/// caller-saved under AAPCS64 and therefore clobbered by any ordinary Call.
-[[nodiscard]] bool isCallerSavedVectorRoot(std::string_view name) noexcept {
-  if (name.size() < 2 || (name[0] != 'q' && name[0] != 'v' && name[0] != 'd')) {
-    return false;
-  }
-  unsigned number = 0;
-  const char* begin = name.data() + 1;
-  const char* end = name.data() + name.size();
-  const auto [ptr, ec] = std::from_chars(begin, end, number);
-  if (ec != std::errc{} || ptr != end) {
-    return false;
-  }
-  return number <= 7 || (number >= 16 && number <= 31);
-}
-
 /// Removes `WriteReg` ops on untracked (`Vector`/`Float`) registers when the
 /// written value is never read before being completely overwritten or clobbered
 /// by a `Call` in the same basic block.
@@ -122,9 +114,10 @@ bool deadUntrackedRegWrites(il::Function& function,
                             const analysis::CallNameSources& names) {
   std::vector<std::pair<il::BlockId, il::OpId>> dead;
   const auto& regs = function.registers();
+  const analysis::AbiSpec abi = analysis::AbiSpec::defaultFor(function);
 
   std::unordered_set<uint32_t> readRoots;
-  bool hasSretX8 = false;
+  bool hasSret = false;
   std::vector<il::ExprId> exprWork;
   std::vector<uint8_t> seenExpr(function.exprCount(), 0);
   const auto scanSret = [&](il::ExprId root) {
@@ -145,8 +138,8 @@ bool deadUntrackedRegWrites(il::Function& function,
       const il::Expr& e = function.expr(id);
       if (e.op == il::ExprOp::EntryReg) {
         const il::RegId r{static_cast<uint32_t>(e.immediate)};
-        if (regs.contains(r) && regs.nameOf(r) == "x8") {
-          hasSretX8 = true;
+        if (regs.contains(r) && abi.isIndirectResult(regs.rootOf(r))) {
+          hasSret = true;
         }
       } else {
         for (unsigned i = 0; i < e.operandCount; ++i) {
@@ -185,9 +178,8 @@ bool deadUntrackedRegWrites(il::Function& function,
           continue;
         }
         if (!readRoots.contains(root.index())) {
-          const std::string_view rname = regs.nameOf(root);
-          const bool isQ0 = (rname == "q0" || rname == "v0" || rname == "d0");
-          if (isCallerSavedVectorRoot(rname) && (!isQ0 || hasSretX8)) {
+          const bool isFpRet0 = abi.fpRetIndex(root) == 0;
+          if (abi.isCallerSaved(root) && (!isFpRet0 || hasSret)) {
             dead.emplace_back(blockId, opId);
             continue;
           }
@@ -215,7 +207,7 @@ bool deadUntrackedRegWrites(il::Function& function,
         }
         if (!preserving) {
           for (const auto& [rootIdx, ops] : pending) {
-            if (isCallerSavedVectorRoot(regs.nameOf(il::RegId{rootIdx}))) {
+            if (abi.isCallerSaved(il::RegId{rootIdx})) {
               for (const il::OpId prev : ops) {
                 dead.emplace_back(blockId, prev);
               }

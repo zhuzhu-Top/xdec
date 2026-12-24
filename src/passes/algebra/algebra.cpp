@@ -10,7 +10,7 @@
 //   - algebra_bitwise.{h,cpp}:     KnownBits masks, bit-split sub, shifts/rotates,
 //                                  narrowing Trunc pushdown
 //   - algebra_compare.{h,cpp}:     ZExt(i1) compares, wrap-nonzero OR, NZCV flags
-//   - algebra_idioms.{h,cpp}:      multi-node structural idioms (sext, carry-compare)
+//   - algebra_idioms.{h,cpp}:      multi-node structural idioms (sext, asr, carry-compare)
 //   - mba_solver.{h,cpp}:          Layer 1 SiMBA (Möbius) + Layer 2 degree-2 MBA
 //   - algebra_rules.h:             plugin-registered oracle-verified rules
 #include "algebra.h"
@@ -32,6 +32,7 @@
 #include "algebra_compare.h"
 #include "algebra_idioms.h"
 #include "bool_norm.h"
+#include "common/expr_rewrite.h"
 #include "demanded_bits.h"
 #include "mba_solver.h"
 #include "pattern_match.h"
@@ -321,6 +322,9 @@ class Algebra {
     if (const il::ExprId sext = matchSignExtend(function_, expr); sext.valid()) {
       return sext;
     }
+    if (const il::ExprId asr = matchArithmeticShift(function_, expr); asr.valid()) {
+      return asr;
+    }
     if (const il::ExprId msbMba = matchMbaMsbSplitAdd(function_, expr); msbMba.valid()) {
       return msbMba;
     }
@@ -391,6 +395,31 @@ class Algebra {
     return id;
   }
 
+  /// Bits taken back out of a zero-extension: a scalar written to a vector
+  /// register and read again through any of its views.
+  [[nodiscard]] il::ExprId extractOfExtension(const il::Expr& extract) {
+    const il::Expr extension = function_.expr(extract.operands[0]);
+    if (extension.op != il::ExprOp::ZExt || !extract.type.isScalarInteger()) {
+      return {};
+    }
+    const il::ExprId source = extension.operands[0];
+    const il::Type sourceType = function_.expr(source).type;
+    if (!sourceType.isScalarInteger()) {
+      return {};
+    }
+    if (extract.immediate >= sourceType.bits()) {
+      return function_.constant(extract.type, 0);
+    }
+    if (extract.immediate + extract.type.bits() <= sourceType.bits()) {
+      return extract.type == sourceType
+                 ? source
+                 : function_.extract(extract.type, source,
+                                     static_cast<unsigned>(extract.immediate));
+    }
+    return extract.immediate == 0 ? function_.cast(il::ExprOp::ZExt, extract.type, source)
+                                  : il::ExprId{};
+  }
+
   [[nodiscard]] il::ExprId rewriteCast(il::Expr expr, il::ExprId id, unsigned depth) {
     const il::ExprId source = expr.operands[0];
     const il::Type sourceType = function_.expr(source).type;
@@ -446,6 +475,9 @@ class Algebra {
             expr.type.isScalarInteger() && sourceType.isScalarInteger()) {
           return function_.cast(il::ExprOp::Trunc, expr.type, source);
         }
+        if (const il::ExprId narrowed = extractOfExtension(expr); narrowed.valid()) {
+          return narrowed;
+        }
         break;
       case il::ExprOp::Bitcast: {
         if (sourceType == expr.type) {
@@ -480,32 +512,8 @@ il::ExprId simplifyAlgebra(il::Function& function, il::ExprId id) {
 
 bool simplifyAlgebra(il::Function& function) {
   Algebra algebra(function);
-  bool changed = false;
-  std::vector<il::ExprId> rewritten;
-  for (const il::BlockId blockId : function.blockHandles()) {
-    for (const il::OpId opId : function.block(blockId).ops) {
-      const auto operands = function.operands(function.op(opId));
-      if (operands.empty()) {
-        continue;
-      }
-      bool touched = false;
-      for (std::size_t i = 0; i < operands.size(); ++i) {
-        const il::ExprId orig = operands[i];
-        const il::ExprId next = algebra.simplify(orig);
-        if (next != orig) {
-          if (!touched) {
-            rewritten.assign(operands.begin(), operands.end());
-            touched = true;
-          }
-          rewritten[i] = next;
-        }
-      }
-      if (touched) {
-        function.setOperands(opId, rewritten);
-        changed = true;
-      }
-    }
-  }
+  const bool changed =
+      rewriteAllOperands(function, [&](il::ExprId id) { return algebra.simplify(id); });
   const auto& s = algebra.stats();
   XDEC_LOG_DEBUG(algebraLog(), "algebra: {} visits ({} memo hits, {} interned){}", s.entries,
                  s.memoHits, s.interned, changed ? ", changed" : "");

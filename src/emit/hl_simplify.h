@@ -9,12 +9,19 @@
 //      out of the `else` block to eliminate unnecessary nesting.
 //   3. Direct return folding: collapse `t = expr; return t;` into `return expr;`
 //      when `t` is a plain temporary assigned immediately before the return.
+//
+// Rewrites that would change a value's C type along the way (folding a copy
+// through a narrower temporary, substituting a `uint32_t*` for the `void*` it
+// was copied into, inverting a floating-point `<`) need `types` to be proven
+// harmless. A language without C's implicit conversions passes none.
 #pragma once
 
 #include "xdec/emit/ast.h"
 
 namespace xdec::emit {
 
-void simplifyHlAst(HlFunction& fn);
+class HlTypeEnv;
+
+void simplifyHlAst(HlFunction& fn, const HlTypeEnv* types = nullptr);
 
 }  // namespace xdec::emit

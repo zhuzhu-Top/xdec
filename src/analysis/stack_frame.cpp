@@ -215,7 +215,12 @@ std::vector<int64_t> StackFrame::exactStackPhiDeltas(il::ExprId address) const {
 }
 
 std::optional<int64_t> StackFrame::lowerBoundedStackDelta(il::ExprId address) const {
-  if (!address.valid() || !spRoot_.valid()) {
+  return lowerBoundedStackDelta(address, 0);
+}
+
+std::optional<int64_t> StackFrame::lowerBoundedStackDelta(il::ExprId address,
+                                                          unsigned depth) const {
+  if (!address.valid() || !spRoot_.valid() || depth > 12) {
     return std::nullopt;
   }
   if (const auto exact = frameDelta(address)) {
@@ -234,7 +239,7 @@ std::optional<int64_t> StackFrame::lowerBoundedStackDelta(il::ExprId address) co
       if (function_->asConstant(expr.operands[arm], mask)) {
         const uint64_t cleared = ~mask;
         if (cleared > 0 && cleared <= 0xFFFu && (cleared & (cleared + 1)) == 0) {
-          if (const auto inner = lowerBoundedStackDelta(expr.operands[arm ^ 1]);
+          if (const auto inner = lowerBoundedStackDelta(expr.operands[arm ^ 1], depth + 1);
               inner.has_value() && *inner < 0) {
             return *inner - static_cast<int64_t>(cleared);
           }
@@ -247,7 +252,7 @@ std::optional<int64_t> StackFrame::lowerBoundedStackDelta(il::ExprId address) co
   // `a | b >= a` unconditionally for all unsigned 64-bit integers (zero wrap).
   if (expr.op == il::ExprOp::Or) {
     for (const int arm : {0, 1}) {
-      if (const auto base = lowerBoundedStackDelta(expr.operands[arm]);
+      if (const auto base = lowerBoundedStackDelta(expr.operands[arm], depth + 1);
           base.has_value() && *base < 0) {
         if (!mayDeriveSpPointer(expr.operands[arm ^ 1])) {
           return base;
@@ -259,8 +264,8 @@ std::optional<int64_t> StackFrame::lowerBoundedStackDelta(il::ExprId address) co
 
   // `base + off >= base` when `off` is provably in [0, 2^44) (cannot wrap
   // 64-bit user-space stack addresses below `base`).
-  auto isBoundedNonNegativeOffset = [&](auto& self, il::ExprId offId, unsigned depth) -> bool {
-    if (!offId.valid() || depth > 6) {
+  auto isBoundedNonNegativeOffset = [&](auto& self, il::ExprId offId, unsigned d) -> bool {
+    if (!offId.valid() || d > 6) {
       return false;
     }
     const il::Expr& off = function_->expr(offId);
@@ -296,7 +301,7 @@ std::optional<int64_t> StackFrame::lowerBoundedStackDelta(il::ExprId address) co
       }
     }
     if (off.op == il::ExprOp::Add && off.operandCount == 2) {
-      if (self(self, off.operands[0], depth + 1) && self(self, off.operands[1], depth + 1)) {
+      if (self(self, off.operands[0], d + 1) && self(self, off.operands[1], d + 1)) {
         return true;
       }
     }
@@ -328,8 +333,8 @@ std::optional<int64_t> StackFrame::lowerBoundedStackDelta(il::ExprId address) co
     uint64_t totalConst = 0;
     std::vector<il::ExprId> extraTerms;
     bool validFlat = true;
-    auto flatten = [&](auto& self, il::ExprId cur, bool neg, unsigned depth) -> void {
-      if (!validFlat || !cur.valid() || depth > 8) {
+    auto flatten = [&](auto& self, il::ExprId cur, bool neg, unsigned d) -> void {
+      if (!validFlat || !cur.valid() || d > 8) {
         validFlat = false;
         return;
       }
@@ -349,13 +354,13 @@ std::optional<int64_t> StackFrame::lowerBoundedStackDelta(il::ExprId address) co
         return;
       }
       if (!neg && ce.op == il::ExprOp::Add && ce.operandCount == 2) {
-        self(self, ce.operands[0], false, depth + 1);
-        self(self, ce.operands[1], false, depth + 1);
+        self(self, ce.operands[0], false, d + 1);
+        self(self, ce.operands[1], false, d + 1);
         return;
       }
       if (!neg && ce.op == il::ExprOp::Sub && ce.operandCount == 2) {
-        self(self, ce.operands[0], false, depth + 1);
-        self(self, ce.operands[1], true, depth + 1);
+        self(self, ce.operands[0], false, d + 1);
+        self(self, ce.operands[1], true, d + 1);
         return;
       }
       if (neg) {
@@ -450,7 +455,7 @@ std::optional<int64_t> StackFrame::lowerBoundedStackDelta(il::ExprId address) co
   }
   if (expr.op == il::ExprOp::Add) {
     for (const int arm : {0, 1}) {
-      if (const auto base = lowerBoundedStackDelta(expr.operands[arm]);
+      if (const auto base = lowerBoundedStackDelta(expr.operands[arm], depth + 1);
           base.has_value() && *base <= 0) {
         if (!mayDeriveSpPointer(expr.operands[arm ^ 1]) &&
             isBoundedNonNegativeOffset(isBoundedNonNegativeOffset, expr.operands[arm ^ 1], 0)) {
@@ -462,7 +467,7 @@ std::optional<int64_t> StackFrame::lowerBoundedStackDelta(il::ExprId address) co
   if (expr.op == il::ExprOp::Sub) {
     uint64_t c = 0;
     if (function_->asConstant(expr.operands[1], c) && c <= (uint64_t{1} << 24)) {
-      if (const auto base = lowerBoundedStackDelta(expr.operands[0]);
+      if (const auto base = lowerBoundedStackDelta(expr.operands[0], depth + 1);
           base.has_value() && *base <= 0) {
         return *base - static_cast<int64_t>(c);
       }

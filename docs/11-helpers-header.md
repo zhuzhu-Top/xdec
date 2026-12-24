@@ -13,7 +13,7 @@ the second.
 | kind | example | in `xdec_helpers.h` |
 |------|---------|---------------------|
 | portable semantics | `rotr32`, `bswap64`, `cc_lt32` | `static inline`, full body |
-| embedder stub | `xdec_clz32`, `xdec_mulhiu64`, `xdec_fadd32` | declared, not defined |
+| embedder stub | `xdec_clz32`, `xdec_mulhiu64` | declared, not defined |
 | ACLE-named stub | `__ldaxr32`, `__stlxr32` | declared, not defined |
 | per-body declaration | `__xdec_intrin_*`, `__xdec_syscall` | not in the header at all |
 
@@ -40,10 +40,15 @@ Two prefixes, and they mean two different promises:
   defines these, in the header, the same way for every target. Calling one is
   exactly as trustworthy as calling `memcpy`.
 - **`xdec_` prefix** (`xdec_clz32`, `xdec_mulhiu64`, `xdec_flagbit`,
-  `xdec_fadd32`, `xdec_flagcond_stub`, ...): xdec only declares these. An
+  `xdec_flagcond_stub`, ...): xdec only declares these. An
   embedder links a definition in, and what it should return is exactly what
   the comment beside each declaration says (`clz` at a zero input, `mulhi`'s
-  exact semantics, the float op's rounding).
+  exact semantics).
+
+Float arithmetic needs neither: `+ - * /` are C's own operators, and `fabs`,
+`sqrt`, `ceil` and `fma` are `<math.h>`'s, declared one by one where used. Compile
+with `-ffp-contract=off`: a contracted `a * b + c` rounds once where the machine
+rounded twice.
 
 Two further names keep their old, doubled-underscore spelling and are **not**
 in the header: `__xdec_intrin_*` is a family of differently-named calls, one

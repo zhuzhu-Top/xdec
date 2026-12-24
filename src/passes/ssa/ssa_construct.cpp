@@ -8,10 +8,10 @@
 #include <map>
 #include <optional>
 #include <set>
-#include <unordered_map>
 #include <vector>
 
 #include "xdec/analysis/abi.h"
+#include "xdec/analysis/abi_contract.h"
 #include "xdec/analysis/call_abi.h"
 #include "xdec/analysis/dominators.h"
 #include "xdec/il/function.h"
@@ -55,16 +55,20 @@ class SsaBuilder {
       roots_.push_back(root);
       versions_.emplace(root, std::vector<il::ExprId>{});
     }
-    for (const il::RegId reg : abi_.intArgRegs) {
-      if (reg.valid() && function_.registers().contains(reg)) {
-        argRoots_.push_back(function_.registers().rootOf(reg));
+    const auto trackedRoots = [this](const std::vector<il::RegId>& registers) {
+      std::vector<il::RegId> roots;
+      for (const il::RegId reg : registers) {
+        if (function_.registers().contains(reg) &&
+            versions_.contains(function_.registers().rootOf(reg))) {
+          roots.push_back(function_.registers().rootOf(reg));
+        }
       }
-    }
-    for (const il::RegId reg : abi_.intRetRegs) {
-      if (reg.valid() && function_.registers().contains(reg)) {
-        resultRoots_.push_back(function_.registers().rootOf(reg));
-      }
-    }
+      return roots;
+    };
+    argRoots_ = trackedRoots(abi_.intArgRegs);
+    resultRoots_ = trackedRoots(abi_.intRetRegs);
+    fpArgRoots_ = trackedRoots(abi_.fpArgRegs);
+    fpResultRoots_ = trackedRoots(abi_.fpRetRegs);
     if (abi_.stackPointer.valid() && function_.registers().contains(abi_.stackPointer)) {
       spRoot_ = function_.registers().rootOf(abi_.stackPointer);
     } else {
@@ -77,7 +81,9 @@ class SsaBuilder {
     }
   }
 
-  void build() {
+  void build(const analysis::ContractInputs& inputs) {
+    analysis::recordWriteTraits(function_);
+    contract_ = analysis::analyzeAbiContract(function_, abi_, inputs);
     collectDefSites();
     placePhis();
     // Every version stack starts with the register's entry leaf: distinct per
@@ -92,6 +98,8 @@ class SsaBuilder {
   }
 
  private:
+  using CallFpArgs = std::array<std::optional<il::Function::CallFpArg>, 8>;
+
   /// Blocks defining each tracked root. A call is a definition of everything
   /// it clobbers.
   ///
@@ -212,7 +220,7 @@ class SsaBuilder {
       pushVersion(site.root, function_.valueRef(phiValues_[{blockId, site.root}]));
     }
 
-    std::array<std::optional<il::Function::CallFpArg>, 8> recentFpArgs;
+    CallFpArgs recentFpArgs;
     for (const il::OpId opId : function_.block(blockId).ops) {
       const il::Op& op = function_.op(opId);
       switch (op.code) {
@@ -258,27 +266,61 @@ class SsaBuilder {
           // The calling-convention arguments are exactly the argument
           // registers' current versions; record them before the clobber
           // below, so later stages (emission) see what was passed without
-          // re-deriving SSA.
+          // re-deriving SSA. When the callee's contract already proves trailing
+          // argument registers are neither read nor forwarded, omit them here.
+          const auto calleeForCall = [&](il::OpId id) -> const analysis::AbiContract* {
+            const auto foundContract = contract_.calls.find(id);
+            if (foundContract != contract_.calls.end() &&
+                foundContract->second.callee.has_value()) {
+              return &*foundContract->second.callee;
+            }
+            const auto ops = function_.operands(function_.op(id));
+            uint64_t targetVa = 0;
+            if (!ops.empty() && function_.asConstant(ops[0], targetVa) &&
+                targetVa == function_.entryVa()) {
+              return &contract_.own;
+            }
+            return nullptr;
+          };
+          std::size_t intArgLimit = argRoots_.size();
+          if (!preserving) {
+            if (const analysis::AbiContract* callee = calleeForCall(opId)) {
+              const std::size_t slots = std::min(argRoots_.size(), callee->intArgs.size());
+              std::size_t maxSlot = 0;
+              for (std::size_t slot = 0; slot < slots; ++slot) {
+                const analysis::ArgumentUse& use = callee->intArgs[slot];
+                if (use.bits != 0 || use.mayForward) {
+                  maxSlot = slot + 1;
+                }
+              }
+              intArgLimit = maxSlot;
+            }
+          }
           std::vector<il::ExprId> args;
-          for (const il::RegId root : argRoots_) {
+          for (std::size_t slot = 0; slot < intArgLimit; ++slot) {
+            const il::RegId root = argRoots_[slot];
             if (!preserving && versions_.contains(root)) {
               args.push_back(current(root));
             }
           }
           callArgs_[opId] = std::move(args);
           if (!preserving) {
-            for (unsigned slot = 0; slot < 8; ++slot) {
-              if (recentFpArgs[slot].has_value()) {
-                function_.setCallFpArg(opId, slot, recentFpArgs[slot]->value,
-                                        recentFpArgs[slot]->bits);
-              }
-            }
+            recordCallFpArgs(opId, recentFpArgs, current);
             recentFpArgs = {};
+            recordCallIntArgs(opId);
           }
           if (spRoot_.valid() && versions_.contains(spRoot_)) {
             if (const auto delta = evalSpDelta(current(spRoot_))) {
               function_.setCallSpDelta(opId, *delta);
             }
+          }
+          // The registers the result arrives in are its value: "whatever the
+          // callee returned", one distinct unknown per call, which is precisely
+          // what consumers of the return value need. Everything else the call
+          // clobbers is gone.
+          std::map<il::RegId, il::ExprId> results;
+          if (!preserving && op.result.valid()) {
+            results = bindCallResult(opId);
           }
           for (const il::RegId root : roots_) {
             if (!clobbers(root)) {
@@ -287,15 +329,10 @@ class SsaBuilder {
             if (preserving && !preserved.clobbersRegister(function_.registers().nameOf(root))) {
               continue;
             }
-            // The result register's new version is the call's defined value:
-            // "whatever the callee returned", one distinct unknown per call,
-            // which is precisely what consumers of the return value need.
-            if (!resultRoots_.empty() && root == resultRoots_.front() &&
-                op.result.valid()) {
-              pushVersion(root, function_.valueRef(op.result));
-              continue;
-            }
-            pushVersion(root, function_.undefined(function_.registers()[root].type()));
+            const auto result = results.find(root);
+            pushVersion(root, result != results.end()
+                                  ? result->second
+                                  : function_.undefined(function_.registers()[root].type()));
           }
           break;
         }
@@ -327,13 +364,9 @@ class SsaBuilder {
           callArgs_[opId] = std::move(args);
           break;
         }
-        case il::OpCode::Return: {
-          // The return value is the first result register's version.
-          if (!resultRoots_.empty() && versions_.contains(resultRoots_.front())) {
-            returnValues_[opId] = current(resultRoots_.front());
-          }
+        case il::OpCode::Return:
+          returnValues_[opId] = returnedValues(current);
           break;
-        }
         default:
           break;
       }
@@ -447,15 +480,280 @@ class SsaBuilder {
           rewritten.insert(rewritten.end(), found->second.begin(), found->second.end());
           changed = true;
         }
-        if (const auto found = returnValues_.find(opId); found != returnValues_.end()) {
-          rewritten.push_back(found->second);
+        if (const auto found = returnValues_.find(opId);
+            found != returnValues_.end() && !found->second.empty()) {
+          rewritten = found->second;
           changed = true;
+          if (contract_.mayReturnVector) {
+            function_.appendNote(opId, "the vector left in v0 may be the real result");
+          }
         }
         if (changed) {
           function_.setOperands(opId, rewritten);
         }
       }
     }
+  }
+
+  [[nodiscard]] bool isEntryReg(il::ExprId id, il::RegId reg) const {
+    if (!id.valid() || !reg.valid()) {
+      return false;
+    }
+    const il::Expr& e = function_.expr(id);
+    return e.op == il::ExprOp::EntryReg && static_cast<uint32_t>(e.immediate) == reg.index();
+  }
+
+  [[nodiscard]] bool isUndef(il::ExprId id) const {
+    return !id.valid() || function_.expr(id).op == il::ExprOp::Undef;
+  }
+
+  /// Extracts a scalar FP (32-bit or 64-bit) expression and its bit width from
+  /// a vector/FP register version (`ZExt(Bitcast(f))`, `ZExt(i32/i64)`, or `f32/f64`).
+  [[nodiscard]] std::optional<std::pair<il::ExprId, unsigned>> asScalarFpExpr(il::ExprId id) {
+    if (!id.valid()) {
+      return std::nullopt;
+    }
+    const il::Expr& e = function_.expr(id);
+    if (e.type.isFloat() && (e.type.bits() == 32 || e.type.bits() == 64)) {
+      return std::make_pair(id, e.type.bits());
+    }
+    if (e.op == il::ExprOp::ZExt && e.operandCount == 1) {
+      const il::ExprId innerId = e.operand(0);
+      const il::Expr& inner = function_.expr(innerId);
+      if (inner.type.isScalarInteger() &&
+          (inner.type.bits() == 32 || inner.type.bits() == 64)) {
+        const unsigned bits = inner.type.bits();
+        if (inner.op == il::ExprOp::Bitcast && inner.operandCount == 1 &&
+            function_.expr(inner.operand(0)).type.isFloat() &&
+            function_.expr(inner.operand(0)).type.bits() == bits) {
+          return std::make_pair(inner.operand(0), bits);
+        }
+        return std::make_pair(
+            function_.cast(il::ExprOp::Bitcast, il::Type::floating(bits), innerId), bits);
+      }
+    }
+    return std::nullopt;
+  }
+
+  /// The scalar float in the low `bits` of a vector register's version.
+  [[nodiscard]] il::ExprId lowFloat(il::ExprId version, unsigned bits) {
+    if (const auto scalar = asScalarFpExpr(version);
+        scalar.has_value() && scalar->second == bits) {
+      return scalar->first;
+    }
+    const il::Type integer = il::Type::integer(bits);
+    const bool whole = function_.expr(version).type == integer;
+    return function_.cast(il::ExprOp::Bitcast, il::Type::floating(bits),
+                          whole ? version : function_.extract(integer, version, 0));
+  }
+
+  /// Types a call's result for the registers it arrives in, and says what each
+  /// of them holds afterwards.
+  [[nodiscard]] std::map<il::RegId, il::ExprId> bindCallResult(il::OpId callId) {
+    std::map<il::RegId, il::ExprId> out;
+    const auto found = contract_.calls.find(callId);
+    if (found == contract_.calls.end()) {
+      return out;
+    }
+    const analysis::ReturnShape& shape = found->second.result;
+    const il::ValueId result = function_.op(callId).result;
+    switch (shape.kind) {
+      case analysis::ReturnShape::Kind::None:
+        break;
+      case analysis::ReturnShape::Kind::Integer: {
+        const std::size_t count = std::min<std::size_t>(shape.registers, resultRoots_.size());
+        if (count == 1) {
+          if (shape.bits == 32) {
+            function_.setOpResultType(callId, il::Type::integer(32));
+            out.emplace(resultRoots_[0],
+                        function_.cast(il::ExprOp::ZExt,
+                                       function_.registers()[resultRoots_[0]].type(),
+                                       function_.valueRef(result)));
+          } else {
+            out.emplace(resultRoots_[0], function_.valueRef(result));
+          }
+        } else if (count == 2) {
+          function_.setOpResultType(callId, il::Type::integer(128));
+          for (std::size_t i = 0; i < count; ++i) {
+            const il::RegId root = resultRoots_[i];
+            out.emplace(root, function_.extract(function_.registers()[root].type(),
+                                                function_.valueRef(result),
+                                                static_cast<unsigned>(i * 64)));
+          }
+        }
+        break;
+      }
+      case analysis::ReturnShape::Kind::Float: {
+        const std::size_t count = std::min<std::size_t>(shape.registers, fpResultRoots_.size());
+        if (count == 0) {
+          break;
+        }
+        if (shape.bits > 64) {
+          const il::RegId root = fpResultRoots_.front();
+          function_.setOpResultType(callId, function_.registers()[root].type());
+          out.emplace(root, function_.valueRef(result));
+          break;
+        }
+        const il::Type member = il::Type::floating(shape.bits);
+        function_.setOpResultType(
+            callId, count == 1 ? member
+                               : il::Type::floatVector(shape.bits, static_cast<unsigned>(count)));
+        const il::ExprId whole = function_.valueRef(result);
+        for (std::size_t i = 0; i < count; ++i) {
+          const il::ExprId value =
+              count == 1 ? whole
+                         : function_.extract(member, whole, static_cast<unsigned>(i) * shape.bits);
+          const il::ExprId bits =
+              function_.cast(il::ExprOp::Bitcast, il::Type::integer(shape.bits), value);
+          const il::RegId root = fpResultRoots_[i];
+          const il::Type whole128 = function_.registers()[root].type();
+          out.emplace(root, whole128.bits() > shape.bits
+                                ? function_.cast(il::ExprOp::ZExt, whole128, bits)
+                                : bits);
+        }
+        break;
+      }
+    }
+    return out;
+  }
+
+  /// The operands of a `Return` here: what this function's contract says it
+  /// returns, read from the registers' versions.
+  template <typename CurrentFn>
+  [[nodiscard]] std::vector<il::ExprId> returnedValues(CurrentFn&& current) {
+    std::vector<il::ExprId> out;
+    const analysis::ReturnShape& shape = contract_.own.returns;
+    switch (shape.kind) {
+      case analysis::ReturnShape::Kind::None:
+        break;
+      case analysis::ReturnShape::Kind::Integer:
+        if (resultRoots_.empty()) {
+          break;
+        }
+        if (shape.registers == 2 && resultRoots_.size() >= 2) {
+          out.push_back(function_.concat(il::Type::integer(128), current(resultRoots_[1]),
+                                         current(resultRoots_[0])));
+        } else if (shape.bits == 32) {
+          out.push_back(function_.cast(il::ExprOp::Trunc, il::Type::integer(32),
+                                       current(resultRoots_[0])));
+        } else {
+          out.push_back(current(resultRoots_[0]));
+        }
+        break;
+      case analysis::ReturnShape::Kind::Float:
+        for (std::size_t i = 0; i < shape.registers && i < fpResultRoots_.size(); ++i) {
+          out.push_back(lowFloat(current(fpResultRoots_[i]), shape.bits));
+        }
+        break;
+    }
+    return out;
+  }
+
+  /// Records what the callee is known to do with its integer arguments.
+  void recordCallIntArgs(il::OpId callId) {
+    const auto found = contract_.calls.find(callId);
+    if (found == contract_.calls.end() || !found->second.callee.has_value()) {
+      return;
+    }
+    const analysis::AbiContract& callee = *found->second.callee;
+    unsigned read = 0;
+    for (unsigned slot = 0; slot < callee.intArgs.size(); ++slot) {
+      if (callee.intArgs[slot].bits != 0) {
+        read = slot + 1;
+      }
+    }
+    // A variadic function saves every register it has no name for, which reads
+    // them all and proves none of them passed.
+    if (read != 0 && read < callee.intArgs.size()) {
+      function_.setCallArgsRead(callId, read);
+    }
+    const analysis::PointerUses& pointers = callee.pointers;
+    for (unsigned slot = 0; slot < pointers.size(); ++slot) {
+      if (pointers[slot].used) {
+        function_.setCallPointerArg(callId, slot, pointers[slot]);
+      }
+    }
+  }
+
+  /// Records the scalar float arguments of a call. A slot the callee is known to
+  /// read is passed whatever it holds, the caller's own incoming value included.
+  /// One it may read -- nothing is known about the callee, or the value goes on
+  /// to a function nothing is known about -- is passed when this function put
+  /// something there, which is the only sign that it meant to.
+  template <typename CurrentFn>
+  void recordCallFpArgs(il::OpId callId, const CallFpArgs& recentFpArgs, CurrentFn&& current) {
+    const auto found = contract_.calls.find(callId);
+    const analysis::AbiContract* callee =
+        found != contract_.calls.end() && found->second.callee.has_value()
+            ? &*found->second.callee
+            : nullptr;
+    bool isSelfCall = false;
+    {
+      const auto ops = function_.operands(function_.op(callId));
+      uint64_t targetVa = 0;
+      if (!ops.empty() && function_.asConstant(ops[0], targetVa) &&
+          targetVa == function_.entryVa()) {
+        isSelfCall = true;
+        if (callee == nullptr) {
+          callee = &contract_.own;
+        }
+      }
+    }
+    const std::size_t maxSlots = std::min(recentFpArgs.size(), fpArgRoots_.size());
+    CallFpArgs passed;
+    std::size_t count = 0;
+    unsigned lastBits = 64;
+    for (std::size_t slot = 0; slot < maxSlots; ++slot) {
+      const il::ExprId version = current(fpArgRoots_[slot]);
+      const analysis::ArgumentUse use =
+          callee != nullptr ? callee->fpArgs[slot] : analysis::ArgumentUse{0, true};
+      if (use.bits == 32 || use.bits == 64) {
+        passed[slot] = il::Function::CallFpArg{lowFloat(version, use.bits), use.bits};
+      } else if (!isSelfCall && use.bits == 0 && use.mayForward) {
+        passed[slot] = writtenFpArg(recentFpArgs[slot], version, fpArgRoots_[slot]);
+      }
+      if (passed[slot].has_value()) {
+        count = slot + 1;
+        lastBits = passed[slot]->bits;
+      }
+    }
+    // Arguments are positional, so a slot below the last one is an argument too.
+    for (std::size_t slot = 0; slot < count; ++slot) {
+      if (!passed[slot].has_value()) {
+        const il::ExprId version = current(fpArgRoots_[slot]);
+        passed[slot] = writtenFpArg(recentFpArgs[slot], version, fpArgRoots_[slot]);
+        if (!passed[slot].has_value()) {
+          // Known never to be read, any value will do; otherwise it is what the
+          // caller of this function left there.
+          const bool unread = callee != nullptr;
+          passed[slot] = il::Function::CallFpArg{
+              unread ? function_.cast(il::ExprOp::Bitcast, il::Type::floating(lastBits),
+                                      function_.constant(il::Type::integer(lastBits), 0))
+                     : lowFloat(version, lastBits),
+              lastBits};
+        }
+      }
+      function_.setCallFpArg(callId, static_cast<unsigned>(slot), passed[slot]->value,
+                             passed[slot]->bits);
+    }
+  }
+
+  /// The scalar this function put in an argument register before a call: written
+  /// in the call's own block, or still there from an earlier one.
+  [[nodiscard]] std::optional<il::Function::CallFpArg> writtenFpArg(
+      const std::optional<il::Function::CallFpArg>& recent, il::ExprId version, il::RegId root) {
+    if (recent.has_value()) {
+      const il::Type type = function_.expr(recent->value).type;
+      return il::Function::CallFpArg{
+          type.isFloat() ? recent->value : lowFloat(recent->value, recent->bits), recent->bits};
+    }
+    if (isEntryReg(version, root) || isUndef(version)) {
+      return std::nullopt;
+    }
+    const auto scalar = asScalarFpExpr(version);
+    return scalar.has_value()
+               ? std::make_optional(il::Function::CallFpArg{scalar->first, scalar->second})
+               : std::nullopt;
   }
 
   /// ReadReg/WriteReg of tracked registers have said everything they had to
@@ -486,16 +784,9 @@ class SsaBuilder {
 
   [[nodiscard]] std::optional<unsigned> fpArgSlot(il::RegId reg) const {
     const il::RegId root = function_.registers().rootOf(reg);
-    const il::RegisterInfo& rootInfo = function_.registers()[root];
-    if (rootInfo.regClass != il::RegClass::Vector &&
-        rootInfo.regClass != il::RegClass::Float) {
-      return std::nullopt;
-    }
-    const std::string_view rootName = function_.registers().nameOf(root);
-    if (rootName.size() == 2 &&
-        (rootName[0] == 'q' || rootName[0] == 'v' || rootName[0] == 'd') &&
-        rootName[1] >= '0' && rootName[1] <= '7') {
-      return static_cast<unsigned>(rootName[1] - '0');
+    const int idx = abi_.fpArgIndex(root);
+    if (idx >= 0 && idx < 8) {
+      return static_cast<unsigned>(idx);
     }
     return std::nullopt;
   }
@@ -566,10 +857,15 @@ class SsaBuilder {
   /// guesses).
   std::vector<il::RegId> argRoots_;
   std::vector<il::RegId> resultRoots_;
+  std::vector<il::RegId> fpArgRoots_;
+  std::vector<il::RegId> fpResultRoots_;
+  /// Where this function's result and those of its calls travel.
+  analysis::FunctionContract contract_;
   /// Call op -> argument register versions at the call, appended to the op's
-  /// operands in substituteOperands. Return op -> result register version.
+  /// operands in substituteOperands.
   std::map<il::OpId, std::vector<il::ExprId>> callArgs_;
-  std::map<il::OpId, il::ExprId> returnValues_;
+  /// Return op -> the values it hands back.
+  std::map<il::OpId, std::vector<il::ExprId>> returnValues_;
   std::map<il::RegId, std::vector<il::ExprId>> versions_;
   std::map<il::RegId, std::set<il::BlockId>> defBlocks_;
   std::map<il::BlockId, std::vector<PhiSite>> phiSites_;
@@ -594,7 +890,13 @@ class SsaConstruct final : public pass::FunctionPass {
   Result<bool> run(pass::Context& context) override {
     il::Function& function = context.function();
     const analysis::Dominators dominators = analysis::Dominators::compute(function);
-    SsaBuilder(function, dominators, callNameSources(context), context.abi()).build();
+    const std::optional<types::TypeBinder> binder = typeBinder(context);
+    analysis::ContractInputs inputs;
+    inputs.callees = context.calleeContracts();
+    inputs.binder = binder.has_value() ? &*binder : nullptr;
+    inputs.memory = context.memoryFacts();
+    inputs.names = callNameSources(context);
+    SsaBuilder(function, dominators, callNameSources(context), context.abi()).build(inputs);
     return true;
   }
 };

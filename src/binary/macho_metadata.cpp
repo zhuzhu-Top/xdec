@@ -50,6 +50,22 @@ constexpr uint32_t kDirectSelMethodFlag = 0x40000000u;
   return *val;
 }
 
+/// How much of `[va, va + size)` the file has bytes for. The rest reads as zero
+/// or not at all, so it holds no pointer and no instruction; a header can claim
+/// terabytes of it.
+[[nodiscard]] uint64_t fileBackedSize(const BinaryImage& image, uint64_t va, uint64_t size) {
+  uint64_t backed = 0;
+  while (backed < size) {
+    const uint64_t at = va + backed;
+    const MemoryRegion* region = image.memory().regionAt(at);
+    if (region == nullptr || at - region->va >= region->fileSize) {
+      break;
+    }
+    backed += region->fileSize - (at - region->va);
+  }
+  return std::min(backed, size);
+}
+
 [[nodiscard]] std::optional<std::string> readAsciiCString(const BinaryImage& image, uint64_t va,
                                                           std::size_t maxLen = 256) {
   const Result<std::string> raw = image.readCString(va, maxLen);
@@ -473,7 +489,8 @@ const std::vector<ObjcClassSummary>& MachOMetadata::objcClasses(const BinaryImag
       }
     };
 
-    const uint64_t count = sections_.objcClasslist.size / 8;
+    const uint64_t count =
+        fileBackedSize(image, sections_.objcClasslist.va, sections_.objcClasslist.size) / 8;
     objcClasses_.reserve(static_cast<std::size_t>(std::min<uint64_t>(count, 100000)));
     for (uint64_t i = 0; i < count; ++i) {
       const auto clsPtr = readU64(image, sections_.objcClasslist.va + i * 8);
@@ -702,7 +719,8 @@ void MachOMetadata::ensureObjcIndexed(const BinaryImage& image) const {
     };
 
     if (!sections_.objcClasslist.empty()) {
-      const uint64_t count = sections_.objcClasslist.size / 8;
+      const uint64_t count =
+          fileBackedSize(image, sections_.objcClasslist.va, sections_.objcClasslist.size) / 8;
       for (uint64_t i = 0; i < count; ++i) {
         const auto clsPtr = readU64(image, sections_.objcClasslist.va + i * 8);
         if (!clsPtr || *clsPtr == 0) {
@@ -745,7 +763,8 @@ void MachOMetadata::ensureObjcIndexed(const BinaryImage& image) const {
     }
 
     if (!sections_.objcCatlist.empty()) {
-      const uint64_t count = sections_.objcCatlist.size / 8;
+      const uint64_t count =
+          fileBackedSize(image, sections_.objcCatlist.va, sections_.objcCatlist.size) / 8;
       for (uint64_t i = 0; i < count; ++i) {
         const auto catPtr = readU64(image, sections_.objcCatlist.va + i * 8);
         if (!catPtr || *catPtr == 0) {
@@ -808,7 +827,7 @@ std::vector<uint64_t> MachOMetadata::discoverEntryRoots(const BinaryImage& image
     if (!sec.allocated || sec.size < 72 || sec.name != "__const") {
       continue;
     }
-    const uint64_t secEnd = sec.va + sec.size;
+    const uint64_t secEnd = sec.va + fileBackedSize(image, sec.va, sec.size);
     for (uint64_t va = sec.va; va + 72 <= secEnd; va += 8) {
       const auto server = readU64(image, va);
       if (!server || (*server & 3ULL) != 0 || !sections_.text.contains(*server)) {
@@ -868,7 +887,8 @@ std::vector<uint64_t> MachOMetadata::discoverEntryRoots(const BinaryImage& image
     if (!sec.allocated || sec.name != "__mod_init_func") {
       continue;
     }
-    for (uint64_t va = sec.va; va + 8 <= sec.va + sec.size; va += 8) {
+    const uint64_t secEnd = sec.va + fileBackedSize(image, sec.va, sec.size);
+    for (uint64_t va = sec.va; va + 8 <= secEnd; va += 8) {
       if (const auto initPtr = readU64(image, va)) {
         addRoot(*initPtr);
       }
@@ -884,7 +904,8 @@ std::vector<uint64_t> MachOMetadata::discoverEntryRoots(const BinaryImage& image
   //    stripped, statically linked Mach-O binaries (e.g. SEP firmware).
   if (image.arch() == Arch::AArch64 && sections_.text.size >= 4) {
     constexpr uint32_t kArm64BtiC = 0xd503245fu;
-    const uint64_t textEnd = sections_.text.va + sections_.text.size;
+    const uint64_t textEnd =
+        sections_.text.va + fileBackedSize(image, sections_.text.va, sections_.text.size);
     for (uint64_t va = sections_.text.va; va + 4 <= textEnd; va += 4) {
       if (const auto word = readU32(image, va); word && *word == kArm64BtiC) {
         addRoot(va);

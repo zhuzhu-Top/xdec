@@ -285,10 +285,24 @@ TEST_CASE("Fast bitmap + 16B bucket findRefs matches brute-force reference 100% 
   checkEquiv(RefQuery{RefQueryKind::String, "https://", "", false, false, 0}, 2);
   // Exactly 1 real method hit (pc 6 in caller); forged bytes rejected!
   checkEquiv(RefQuery{RefQueryKind::Method, "send", "demo", true, false, 0}, 1);
+  // Composite method/field targets (`Lcls;->name`, `Lcls;->name(Args)Ret`, `cls::name`,
+  // `cls.name`, wildcard `"*" --class`, and dotted `--fuzzy-class` normalization).
+  checkEquiv(RefQuery{RefQueryKind::Method, "Lcom/demo/Client;->send", "", false, false, 0}, 1);
+  checkEquiv(RefQuery{RefQueryKind::Method, "Lcom/demo/Client;->send(Ljava/lang/String;)V", "", false, false, 0}, 1);
+  checkEquiv(RefQuery{RefQueryKind::Method, "Lcom/demo/Client;->send(Ljava/lang/String;)I", "", false, false, 0}, 0);
+  checkEquiv(RefQuery{RefQueryKind::Method, "com.demo.Client::send", "", false, false, 0}, 1);
+  checkEquiv(RefQuery{RefQueryKind::Method, "com.demo.Client.send", "", false, false, 0}, 1);
+  checkEquiv(RefQuery{RefQueryKind::Method, "*", "com.demo.Client", false, false, 0}, 1);
+  checkEquiv(RefQuery{RefQueryKind::Method, "send", "com.demo", true, false, 0}, 1);
   // Exactly 1 real field hit (pc 2 in caller)
   checkEquiv(RefQuery{RefQueryKind::Field, "apiKey", "com.demo.Client", false, false, 0}, 1);
+  checkEquiv(RefQuery{RefQueryKind::Field, "Lcom/demo/Client;->apiKey", "", false, false, 0}, 1);
+  checkEquiv(RefQuery{RefQueryKind::Field, "Lcom/demo/Client;->apiKey:Ljava/lang/String;", "", false, false, 0}, 1);
+  checkEquiv(RefQuery{RefQueryKind::Field, "com.demo.Client.apiKey", "", false, false, 0}, 1);
+  checkEquiv(RefQuery{RefQueryKind::Field, "*", "com.demo.Client", false, false, 0}, 1);
   // Exactly 1 real type hit (pc 4 in caller)
   checkEquiv(RefQuery{RefQueryKind::Type, "com.demo.Crypto", "", false, false, 0}, 1);
+  checkEquiv(RefQuery{RefQueryKind::Type, "com.demo.Cryp", "", true, false, 0}, 1);
   // 0-hit short-circuit
   checkEquiv(RefQuery{RefQueryKind::String, "does_not_exist", "", false, false, 0}, 0);
 

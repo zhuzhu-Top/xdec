@@ -61,8 +61,11 @@ xdec dex classes app.apk --native
 xdec dex jni app.apk --abi arm64-v8a
 
 # 3. Fast zero-index xrefs across all multi-DEX units (no upfront index build)
-xdec dex xrefs app.apk string "af-sdk-signature"
+xdec dex xrefs app.apk string "af-sdk-signature" --ci
 xdec dex xrefs app.apk method "Lcom/example/Signer;->sign"
+xdec dex xrefs app.apk method --class com.example.Signer       # all calls to a static/JNI class
+xdec dex xrefs app.apk field "Lcom/example/Config;->KEY"
+xdec dex xrefs app.apk type com.example.Model --fuzzy-class    # direct type ops (new-instance/check-cast/const-class)
 
 # 4. Decompile Java method or whole class (add --deep for heavy DEX obfuscation)
 xdec dex decompile app.apk com.example.Signer sign

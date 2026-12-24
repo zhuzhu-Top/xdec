@@ -7,6 +7,7 @@
 
 #include "xdec/analysis/image_eval.h"
 #include "xdec/analysis/index_bound.h"
+#include "xdec/binary/cache_pointer.h"
 #include "xdec/support/reader.h"
 #include "xdec/support/result.h"
 
@@ -24,14 +25,48 @@ Result<void> neverMapped(uint64_t /*va*/, std::span<std::byte> /*out*/) {
   return err(DiagCode::UnmappedAddress, "dispatch-value recovery reads no memory");
 }
 
+/// More entries than any table a compiler emits; past it a "bound" is only the
+/// width of the register the index arrived in.
+constexpr uint64_t kMaxTableEntries = 1u << 16;
+
+/// Every value the index can hold at `dispatch`, or nothing when none of the
+/// three ways of proving that applies.
+[[nodiscard]] std::optional<std::vector<uint64_t>> indexDomain(const il::Function& function,
+                                                               const Dominators& dominators,
+                                                               il::BlockId dispatch,
+                                                               il::ExprId index,
+                                                               ImageEval* cachedEval) {
+  std::optional<ImageEval> localEval;
+  ImageEval& eval = cachedEval != nullptr ? *cachedEval : localEval.emplace(function, neverMapped);
+  if (const ValueSet values = eval.eval(index); !values.isTop() && !values.values().empty()) {
+    return std::vector<uint64_t>(values.values().begin(), values.values().end());
+  }
+  if (std::optional<std::vector<uint64_t>> shaped = preciseIndexSet(function, index);
+      shaped.has_value() && !shaped->empty()) {
+    return shaped;
+  }
+  const std::optional<IndexRange> range = rangeOnIndex(function, dominators, dispatch, index);
+  if (!range.has_value() || range->high < range->low ||
+      range->high - range->low >= kMaxTableEntries) {
+    return std::nullopt;
+  }
+  std::vector<uint64_t> out;
+  for (uint64_t value = range->low; value <= range->high; ++value) {
+    out.push_back(value);
+  }
+  return out;
+}
+
 }  // namespace
 
 std::optional<DispatchValues> matchDispatchValues(const il::Function& function, il::ExprId index,
-                                                   std::size_t targetCount) {
+                                                   std::size_t targetCount,
+                                                   ImageEval* cachedEval) {
   if (targetCount == 0 || !index.valid()) {
     return std::nullopt;
   }
-  ImageEval eval(function, neverMapped);
+  std::optional<ImageEval> localEval;
+  ImageEval& eval = cachedEval != nullptr ? *cachedEval : localEval.emplace(function, neverMapped);
   const ValueSet indexSet = eval.eval(index);
 
   DispatchValues result;
@@ -94,6 +129,46 @@ std::optional<DispatchValues> matchDispatchValues(const il::Function& function, 
     }
   }
   return result;
+}
+
+std::optional<TableCases> matchTableCases(const il::Function& function,
+                                          const Dominators& dominators, il::BlockId dispatch,
+                                          const JumpTable& table,
+                                          std::span<const il::BlockId> targets,
+                                          const ByteReader& image,
+                                          ImageEval* cachedEval) {
+  if (!table.index.valid() || !image) {
+    return std::nullopt;
+  }
+  std::optional<std::vector<uint64_t>> domain =
+      indexDomain(function, dominators, dispatch, table.index, cachedEval);
+  if (!domain.has_value()) {
+    return std::nullopt;
+  }
+  std::ranges::sort(*domain);
+
+  static constexpr binary::CachePointerDecoder kCachePointer;
+  TableCases out;
+  out.values.resize(targets.size());
+  for (const uint64_t index : *domain) {
+    const uint64_t va = readJumpTableTarget(image, table, index);
+    if (va == kNoJumpTarget) {
+      return std::nullopt;
+    }
+    il::BlockId block = function.blockAt(va);
+    if (!block.valid()) {
+      block = function.blockAt(kCachePointer.decode(va));
+    }
+    const auto target = std::ranges::find(targets, block);
+    if (!block.valid() || target == targets.end()) {
+      return std::nullopt;
+    }
+    out.values[static_cast<std::size_t>(target - targets.begin())].push_back(index);
+  }
+  if (std::ranges::any_of(out.values, [](const auto& values) { return values.empty(); })) {
+    return std::nullopt;
+  }
+  return out;
 }
 
 }  // namespace xdec::analysis

@@ -19,6 +19,7 @@
 #include <optional>
 #include <span>
 #include <string>
+#include <string_view>
 #include <vector>
 
 #include "xdec/analysis/abi.h"
@@ -42,6 +43,15 @@ struct CType {
   uint32_t pointeeWidth = 0;
   bool isSigned = false;
   bool isFloat = false;
+  /// More than one: a struct of that many floats of `width` bits, which is how a
+  /// function returning several vector registers has to be written in C.
+  uint32_t lanes = 1;
+
+  /// The C type that holds an IL value: a float, a struct of floats, or an
+  /// unsigned integer of the same width.
+  [[nodiscard]] static CType of(il::Type type);
+  /// The struct of floats `format` spells as `name`, or nothing for any other name.
+  [[nodiscard]] static std::optional<CType> floatStructNamed(std::string_view name);
 
   [[nodiscard]] std::string format() const;
 };
@@ -52,6 +62,11 @@ struct Variable {
   CType type;
   /// Argument: the argument-register root this leaf belongs to.
   il::RegId argRoot{};
+  /// True when this argument arrives in a floating-point / vector argument
+  /// register (`d0..d7` / `s0..s7` on AAPCS64, `xmm0..xmm7` on SysV AMD64).
+  bool isFpArg = false;
+  /// 0-based FP argument register slot when `isFpArg` is true (-1 otherwise).
+  int fpArgSlot = -1;
   /// Local: displacement from the entry stack pointer.
   int64_t stackDelta = 0;
   /// True when this stack slot sits in the caller's outgoing stack-argument

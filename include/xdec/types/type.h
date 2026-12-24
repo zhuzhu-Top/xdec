@@ -160,6 +160,11 @@ struct Declaration {
   /// Function declarations point at a Function entry; variables at any type.
   TypeId type;
   bool isFunction = false;
+  /// A function's declaration as the header wrote it, without the semicolon;
+  /// empty when it did not come from one. The type model has no `const` and one
+  /// signed 8-bit type for `char`, both of which C compares when the same
+  /// function is declared twice.
+  std::string source;
 };
 
 }  // namespace xdec::types

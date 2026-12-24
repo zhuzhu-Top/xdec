@@ -118,6 +118,8 @@ enum class ExprCategory : uint8_t {
   X(FSub, "fsub", 2, 2, FloatArithmetic, SameAsOperands)                                    \
   X(FMul, "fmul", 2, 2, FloatArithmetic, SameAsOperands)                                    \
   X(FDiv, "fdiv", 2, 2, FloatArithmetic, SameAsOperands)                                    \
+  /* a * b + c rounded once. Not an FMul under an FAdd, which round twice. */     \
+  X(FMulAdd, "fmuladd", 3, 3, FloatArithmetic, SameAsOperands)                              \
   X(FNeg, "fneg", 1, 1, FloatArithmetic, SameAsOperands)                                     \
   X(FAbs, "fabs", 1, 1, FloatArithmetic, SameAsOperands)                                      \
   X(FSqrt, "fsqrt", 1, 1, FloatArithmetic, SameAsOperands)                                     \

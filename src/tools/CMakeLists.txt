@@ -26,9 +26,8 @@ else()
   endif()
 endif()
 
-xdec_add_executable(xdec
+xdec_add_library(xdec_cli
   SOURCES
-    main.cpp
     cli/cmd_image.cpp
     cli/cmd_js.cpp
     cli/cmd_pipeline.cpp
@@ -59,12 +58,12 @@ xdec_add_executable(xdec
     xdec_types
     xdec_support)
 
-target_include_directories(xdec SYSTEM PRIVATE "${quickjs_SOURCE_DIR}")
+target_include_directories(xdec_cli SYSTEM PUBLIC "${quickjs_SOURCE_DIR}")
 
 # The CLI loads the architecture spec from source, so it needs to know where the
 # shipped specs live. An installed build would resolve this relative to the
 # executable instead.
-target_compile_definitions(xdec PRIVATE
+target_compile_definitions(xdec_cli PRIVATE
   XDEC_SPEC_DIR="${CMAKE_SOURCE_DIR}/specs")
 
 # Stamped into the run report so a report says which build produced it.
@@ -81,9 +80,15 @@ if(GIT_FOUND)
     set(XDEC_GIT_REV "unknown")
   endif()
 endif()
-target_compile_definitions(xdec PRIVATE
+target_compile_definitions(xdec_cli PRIVATE
   XDEC_VERSION="${PROJECT_VERSION}"
   XDEC_GIT_REV="${XDEC_GIT_REV}")
+
+xdec_add_executable(xdec
+  SOURCES
+    main.cpp
+  DEPS
+    xdec_cli)
 
 # Decompiled output defaults to `#include "xdec_helpers.h"` (see
 # emit/c_printer.h). Copying it beside the built xdec.exe is what lets a user

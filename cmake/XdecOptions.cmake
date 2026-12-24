@@ -6,12 +6,14 @@ set(XDEC_TEST_SHARDS "8" CACHE STRING "Number of Catch2 shards registered in CTe
 option(XDEC_BUILD_TOOLS "Build xdec command-line tools" ON)
 option(XDEC_BUILD_DECOMPILE "Build the decompiler and analysis stack" ON)
 option(XDEC_BUILD_PYTHON "Build the pyxdec Python extension module" OFF)
+option(XDEC_BUILD_FUZZERS "Build the fuzz targets (libFuzzer with Clang, file replay otherwise)" OFF)
 option(XDEC_ENABLE_X86 "Enable preliminary x86-64 frontend (X86Frontend)" ON)
 option(XDEC_WERROR "Treat compiler warnings as errors" OFF)
 option(XDEC_ENABLE_LTO "Enable link-time optimization for release builds" OFF)
 
 set(XDEC_SANITIZERS "" CACHE STRING
-  "Semicolon-separated sanitizers to enable (address;undefined;thread)")
+  "Sanitizers to enable, separated by commas or semicolons (address,undefined or thread)")
+string(REPLACE "," ";" _xdec_san_list "${XDEC_SANITIZERS}")
 
 # MinGW targets have no usable ASan/TSan runtime; fail loudly rather than
 # producing a build that silently checks nothing.
@@ -24,10 +26,27 @@ endif()
 add_library(xdec_options INTERFACE)
 
 if(XDEC_SANITIZERS)
-  list(JOIN XDEC_SANITIZERS "," _xdec_san)
+  list(JOIN _xdec_san_list "," _xdec_san)
   target_compile_options(xdec_options INTERFACE
     -fsanitize=${_xdec_san} -fno-omit-frame-pointer -g)
   target_link_options(xdec_options INTERFACE -fsanitize=${_xdec_san})
+  # UBSan's default is to print and carry on, which a test run reports as a pass.
+  if("undefined" IN_LIST _xdec_san_list)
+    target_compile_options(xdec_options INTERFACE -fno-sanitize-recover=undefined)
+  endif()
+endif()
+
+# libFuzzer's runtime ships with upstream Clang only: AppleClang and MinGW
+# toolchains lack it, and their fuzz targets link a file-replay main instead.
+set(XDEC_LIBFUZZER OFF)
+if(XDEC_BUILD_FUZZERS)
+  if(CMAKE_CXX_COMPILER_ID STREQUAL "Clang" AND NOT MINGW)
+    set(XDEC_LIBFUZZER ON)
+    # Coverage feedback has to come from the libraries, not just the targets.
+    target_compile_options(xdec_options INTERFACE -fsanitize=fuzzer-no-link)
+  endif()
+  # Checks span and vector indexing even where no sanitizer runtime exists.
+  target_compile_definitions(xdec_options INTERFACE _GLIBCXX_ASSERTIONS)
 endif()
 
 if(XDEC_ENABLE_LTO)

@@ -16,38 +16,47 @@ struct Registry {
 };
 
 Registry& registry() {
-  static Registry* instance = new Registry;  // outlives thread_local destructors
+  static Registry* instance = new Registry;  // spans may close during static destruction
   return *instance;
 }
 
-/// Registers on construction, unregisters when the thread exits.
-struct Holder {
-  std::shared_ptr<ThreadState> state = std::make_shared<ThreadState>();
+/// This thread's entry in the registry, which owns it.
+thread_local ThreadState* tState = nullptr;
 
-  Holder() {
+ThreadState& registeredState() {
+  if (tState == nullptr) {
+    auto state = std::make_shared<ThreadState>();
     state->index = threadIndex();
     Registry& reg = registry();
     const std::lock_guard lock{reg.mutex};
     reg.threads.push_back(state);
+    tState = state.get();
   }
-  ~Holder() {
-    Registry& reg = registry();
-    const std::lock_guard lock{reg.mutex};
-    std::erase(reg.threads, state);
-  }
-};
+  return *tState;
+}
 
 }  // namespace
 
-ThreadState& threadState() {
-  thread_local Holder holder;
-  return *holder.state;
-}
+ThreadStateAccess::ThreadStateAccess() : state_(registeredState()) { state_.mutex.lock(); }
 
-std::vector<std::shared_ptr<ThreadState>> allThreadStates() {
+ThreadStateAccess::~ThreadStateAccess() {
+  const bool idle = state_.job == 0 && state_.context.empty() && state_.spans.empty();
+  state_.mutex.unlock();
+  if (!idle) {
+    return;
+  }
+  tState = nullptr;
   Registry& reg = registry();
   const std::lock_guard lock{reg.mutex};
-  return reg.threads;
+  std::erase_if(reg.threads, [&](const auto& state) { return state.get() == &state_; });
+}
+
+Fields currentContext() {
+  if (tState == nullptr) {
+    return {};
+  }
+  const std::lock_guard lock{tState->mutex};
+  return tState->context;
 }
 
 }  // namespace detail
@@ -55,15 +64,15 @@ std::vector<std::shared_ptr<ThreadState>> allThreadStates() {
 std::vector<ThreadSnapshot> threadSnapshots(bool tryOnly) {
   std::vector<ThreadSnapshot> out;
   std::vector<std::shared_ptr<detail::ThreadState>> states;
-  if (tryOnly) {
+  {
     detail::Registry& reg = detail::registry();
-    std::unique_lock lock{reg.mutex, std::try_to_lock};
-    if (!lock.owns_lock()) {
+    std::unique_lock lock{reg.mutex, std::defer_lock};
+    if (!tryOnly) {
+      lock.lock();
+    } else if (!lock.try_lock()) {
       return out;
     }
     states = reg.threads;
-  } else {
-    states = detail::allThreadStates();
   }
   for (const auto& state : states) {
     std::unique_lock lock{state->mutex, std::defer_lock};

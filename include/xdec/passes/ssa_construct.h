@@ -20,7 +20,11 @@
 //     of every tracked register except the stack pointer and zero-class
 //     registers, which the target's discipline preserves. Registers the IL
 //     cannot track (float/vector/special classes) keep their op form
-//     untouched. An ABI-aware refinement is the P9 variable phase's job.
+//     untouched.
+//   - Signatures come from contracts. Which registers a call's result arrives
+//     in, which float arguments it takes, and what a `ret` returns are decided
+//     by analysis/abi_contract.h from this function, its callers and its
+//     callees; this pass only binds the registers it names.
 //   - Memory is not versioned here. Loads and stores stay as they are; the
 //     alias and stack-model phase (P7f) introduces memory versioning with
 //     real disambiguation behind it.

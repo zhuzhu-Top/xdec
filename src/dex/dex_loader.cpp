@@ -334,7 +334,7 @@ Result<std::vector<uint16_t>> DexView::protoParamTypeIds(const DexProtoId& proto
   if (proto.parametersOff == 0) {
     return out;
   }
-  if (proto.parametersOff + 4 > bytes_.size()) {
+  if (std::size_t{proto.parametersOff} + 4 > bytes_.size()) {
     return err(DiagCode::OutOfRange, "proto parameters type_list header out of bounds");
   }
   const uint32_t cnt = rd32(bytes_, proto.parametersOff);
@@ -423,7 +423,7 @@ Result<std::vector<uint16_t>> DexView::classInterfaces(const DexClassDef& cls) c
   if (cls.interfacesOff == 0) {
     return out;
   }
-  if (cls.interfacesOff + 4 > bytes_.size()) {
+  if (std::size_t{cls.interfacesOff} + 4 > bytes_.size()) {
     return err(DiagCode::OutOfRange, "class interfaces type_list header out of bounds");
   }
   const uint32_t cnt = rd32(bytes_, cls.interfacesOff);
@@ -449,7 +449,7 @@ Result<DexClassData> DexView::parseClassData(uint32_t classDataOff) const {
     return err(DiagCode::BadFormat, "truncated class_data_item header");
   }
   auto readFields = [&](uint32_t n, std::vector<EncodedField>& dst) -> bool {
-    dst.reserve(n);
+    dst.reserve(std::min<std::size_t>(n, bytes_.size() - pos));
     uint32_t idx = 0;
     for (uint32_t i = 0; i < n; ++i) {
       uint32_t diff = 0, flags = 0;
@@ -462,7 +462,7 @@ Result<DexClassData> DexView::parseClassData(uint32_t classDataOff) const {
     return true;
   };
   auto readMethods = [&](uint32_t n, std::vector<EncodedMethod>& dst) -> bool {
-    dst.reserve(n);
+    dst.reserve(std::min<std::size_t>(n, bytes_.size() - pos));
     uint32_t idx = 0;
     for (uint32_t i = 0; i < n; ++i) {
       uint32_t diff = 0, flags = 0, codeOff = 0;
@@ -483,7 +483,7 @@ Result<DexClassData> DexView::parseClassData(uint32_t classDataOff) const {
 }
 
 Result<DexCodeItem> DexView::parseCodeItem(uint32_t codeOff) const {
-  if (codeOff == 0 || codeOff + 16 > bytes_.size()) {
+  if (codeOff == 0 || std::size_t{codeOff} + 16 > bytes_.size()) {
     return err(DiagCode::OutOfRange, "code_item header out of bounds");
   }
   DexCodeItem item;
@@ -525,7 +525,7 @@ Result<DexCodeItem> DexView::parseCodeItem(uint32_t codeOff) const {
         return err(DiagCode::BadFormat, "truncated encoded_catch_handler size");
       }
       const uint32_t typedCount =
-          signedCount < 0 ? static_cast<uint32_t>(-signedCount) : static_cast<uint32_t>(signedCount);
+          signedCount < 0 ? 0u - static_cast<uint32_t>(signedCount) : static_cast<uint32_t>(signedCount);
       for (uint32_t k = 0; k < typedCount; ++k) {
         uint32_t typeIdx = 0, addr = 0;
         if (!readUleb128(bytes_, hp, typeIdx) || !readUleb128(bytes_, hp, addr)) {
@@ -551,7 +551,7 @@ Result<std::vector<DexMapItem>> DexView::parseMapList() const {
   if (header_.mapOff == 0) {
     return out;
   }
-  if (header_.mapOff + 4 > bytes_.size()) {
+  if (std::size_t{header_.mapOff} + 4 > bytes_.size()) {
     return err(DiagCode::OutOfRange, "map_list header out of bounds");
   }
   const uint32_t cnt = rd32(bytes_, header_.mapOff);

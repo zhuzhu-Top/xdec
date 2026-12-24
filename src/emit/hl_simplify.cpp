@@ -1,5 +1,6 @@
 #include "hl_simplify.h"
 #include "hl_goto_elim.h"
+#include "hl_types.h"
 
 #include <string>
 #include <string_view>
@@ -42,7 +43,18 @@ constexpr unsigned kMaxSimplifyDepth = 256;
   return e.kind == HlExprKind::Unary && e.text == "!";
 }
 
-[[nodiscard]] bool canAbsorbNot(const HlExpr* e, unsigned depth = 0) noexcept {
+/// Whether `!(a op b)` is `a (inverse of op) b`. An unordered pair fails every
+/// ordering and its inverse alike, so for floating point only `==` and `!=` are.
+[[nodiscard]] bool isInvertibleComparison(const HlExpr& e, const HlTypeEnv* types) {
+  if (invertComparisonOp(e.text).empty()) {
+    return false;
+  }
+  return types == nullptr || e.text == "==" || e.text == "!=" ||
+         (types->of(*e.lhs).kind != HlType::Kind::Float &&
+          types->of(*e.rhs).kind != HlType::Kind::Float);
+}
+
+[[nodiscard]] bool canAbsorbNot(const HlExpr* e, const HlTypeEnv* types, unsigned depth = 0) {
   if (e == nullptr || depth >= kMaxSimplifyDepth) {
     return false;
   }
@@ -50,11 +62,12 @@ constexpr unsigned kMaxSimplifyDepth = 256;
     return true;
   }
   if (e->kind == HlExprKind::Binary) {
-    if (!invertComparisonOp(e->text).empty()) {
+    if (isInvertibleComparison(*e, types)) {
       return true;
     }
     if (e->text == "&&" || e->text == "||") {
-      return canAbsorbNot(e->lhs.get(), depth + 1) && canAbsorbNot(e->rhs.get(), depth + 1);
+      return canAbsorbNot(e->lhs.get(), types, depth + 1) &&
+             canAbsorbNot(e->rhs.get(), types, depth + 1);
     }
   }
   return false;
@@ -114,29 +127,42 @@ void pushNotInPlace(HlExprPtr& slot, unsigned depth = 0) {
   return false;
 }
 
-void simplifyExpr(HlExprPtr& slot, unsigned depth = 0) {
+void simplifyExpr(HlExprPtr& slot, const HlTypeEnv* types, unsigned depth = 0) {
   if (!slot || depth >= kMaxSimplifyDepth) {
     return;
   }
   const unsigned next = depth + 1;
   HlExpr& e = *slot;
-  simplifyExpr(e.lhs, next);
-  simplifyExpr(e.rhs, next);
-  simplifyExpr(e.cond, next);
+  simplifyExpr(e.lhs, types, next);
+  simplifyExpr(e.rhs, types, next);
+  simplifyExpr(e.cond, types, next);
   for (HlExprPtr& arg : e.args) {
-    simplifyExpr(arg, next);
+    simplifyExpr(arg, types, next);
   }
 
-  // Collapse identical nested casts: `(T)(T)x` -> `(T)x`.
-  if (e.kind == HlExprKind::Cast && e.lhs && e.lhs->kind == HlExprKind::Cast &&
-      e.lhs->text == e.text && e.lhs->lhs) {
-    e.lhs = std::move(e.lhs->lhs);
-    return;
+  // Collapse identical nested casts `(T)(T)x` -> `(T)x` and narrowing integer
+  // cast chains `(uintN_t)(uintM_t)x` -> `(uintN_t)x` when `N <= M` and `x` is
+  // already an integer (preserving pointer-to-int casts and float conversions).
+  if (e.kind == HlExprKind::Cast && e.lhs && e.lhs->kind == HlExprKind::Cast && e.lhs->lhs) {
+    if (e.lhs->text == e.text) {
+      e.lhs = std::move(e.lhs->lhs);
+      return;
+    }
+    if (types != nullptr) {
+      const HlType outer = types->parse(e.text);
+      const HlType middle = types->parse(e.lhs->text);
+      const HlType inner = types->of(*e.lhs->lhs);
+      if (outer.isInt() && middle.isInt() && inner.isInt() && outer.bits > 0 &&
+          outer.bits <= middle.bits) {
+        e.lhs = std::move(e.lhs->lhs);
+        return;
+      }
+    }
   }
 
   // Push logical negation into comparisons, De Morgan `!(a && b)` / `!(a || b)`,
   // and cancel `!!boolExpr`.
-  if (e.kind == HlExprKind::Unary && e.text == "!" && e.lhs && canAbsorbNot(e.lhs.get())) {
+  if (e.kind == HlExprKind::Unary && e.text == "!" && e.lhs && canAbsorbNot(e.lhs.get(), types)) {
     HlExprPtr inner = std::move(e.lhs);
     pushNotInPlace(inner);
     slot = std::move(inner);
@@ -347,10 +373,36 @@ void replaceVarInStmt(HlStmt* s, const std::unordered_map<std::string, std::stri
   }
 }
 
+[[nodiscard]] bool sameDeclaredType(const HlExpr& lhs, const HlExpr& rhs,
+                                    const HlTypeEnv* types) {
+  return types == nullptr || types->of(lhs).spelling == types->of(rhs).spelling;
+}
+
+/// Whether `tmp = value; use(tmp)` may become `use(value)`: the copy must not
+/// have been converting anything.
+[[nodiscard]] bool copyIsTransparent(const HlExpr& temp, const HlExpr& value,
+                                     const HlType& destination, const HlTypeEnv* types) {
+  if (types == nullptr) {
+    return true;
+  }
+  const HlType held = types->of(temp);
+  const HlType source = types->of(value);
+  if (held.spelling == destination.spelling || held.spelling == source.spelling) {
+    return true;
+  }
+  // Truncating to the temporary's width and then to a destination no wider.
+  if (held.isInt() && destination.isInt()) {
+    return destination.bits <= held.bits ||
+           (source.isInt() && source.bits <= held.bits && types->widensAsUnsigned(value) &&
+            !held.isSigned);
+  }
+  return !held.isInt() || !destination.isInt();
+}
+
 /// Propagates top-level entry copies `tN = argK` / `tN = starg_K` whenever `tN`
 /// is written exactly once (at the entry prefix before any control flow) and
 /// the parameter `argK`/`starg_K` is never written or address-taken anywhere.
-void propagateImmutableParamCopies(HlStmt& root) {
+void propagateImmutableParamCopies(HlStmt& root, const HlTypeEnv* types) {
   if (root.kind != HlStmtKind::Sequence) {
     return;
   }
@@ -364,7 +416,7 @@ void propagateImmutableParamCopies(HlStmt& root) {
     if (item->kind == HlStmtKind::Assign && item->lhs && item->rhs &&
         item->lhs->kind == HlExprKind::Var && item->rhs->kind == HlExprKind::Var &&
         item->text.empty() && isTempVarName(item->lhs->text) &&
-        isParamVarName(item->rhs->text)) {
+        isParamVarName(item->rhs->text) && sameDeclaredType(*item->lhs, *item->rhs, types)) {
       const std::string& dst = item->lhs->text;
       const std::string& src = item->rhs->text;
       if (counts.writes[dst] == 1 && !counts.addressed.contains(dst) &&
@@ -395,7 +447,7 @@ void propagateImmutableParamCopies(HlStmt& root) {
 ///   `tA = expr; lhs = tA;` -> `lhs = expr;`
 /// (when `tA` has writes == 1 and reads == 1 across the whole function).
 void foldAdjacentSingleUseCopies(HlStmt& stmt, const VarCounts& counts,
-                                 unsigned depth = 0) {
+                                 const HlTypeEnv* types, unsigned depth = 0) {
   if (depth >= kMaxSimplifyDepth) {
     return;
   }
@@ -432,6 +484,10 @@ void foldAdjacentSingleUseCopies(HlStmt& stmt, const VarCounts& counts,
       if (def.rhs->kind == HlExprKind::Call && !def.rhs->callNote.empty()) {
         continue;
       }
+      if (types != nullptr && !copyIsTransparent(*def.lhs, *def.rhs,
+                                                 types->of(*stmt.items[i]->lhs), types)) {
+        continue;
+      }
       stmt.items[i]->rhs = std::move(def.rhs);
       stmt.items[prev - 1].reset();
     }
@@ -439,24 +495,25 @@ void foldAdjacentSingleUseCopies(HlStmt& stmt, const VarCounts& counts,
     kept.reserve(stmt.items.size());
     for (HlStmtPtr& s : stmt.items) {
       if (s) {
-        foldAdjacentSingleUseCopies(*s, counts, next);
+        foldAdjacentSingleUseCopies(*s, counts, types, next);
         kept.push_back(std::move(s));
       }
     }
     stmt.items = std::move(kept);
   }
-  if (stmt.thenArm) foldAdjacentSingleUseCopies(*stmt.thenArm, counts, next);
-  if (stmt.elseArm) foldAdjacentSingleUseCopies(*stmt.elseArm, counts, next);
+  if (stmt.thenArm) foldAdjacentSingleUseCopies(*stmt.thenArm, counts, types, next);
+  if (stmt.elseArm) foldAdjacentSingleUseCopies(*stmt.elseArm, counts, types, next);
   for (HlSwitchCase& c : stmt.cases) {
-    if (c.body) foldAdjacentSingleUseCopies(*c.body, counts, next);
+    if (c.body) foldAdjacentSingleUseCopies(*c.body, counts, types, next);
   }
 }
 
 void simplifyStmt(HlStmt& stmt, std::unordered_set<std::string>& strippedGotoTargets,
-                  unsigned depth = 0);
+                  const HlTypeEnv* types, unsigned depth = 0);
 
 void simplifyItems(std::vector<HlStmtPtr>& items,
-                   std::unordered_set<std::string>& strippedGotoTargets, unsigned depth) {
+                   std::unordered_set<std::string>& strippedGotoTargets, const HlTypeEnv* types,
+                   unsigned depth) {
   std::vector<HlStmtPtr> out;
   out.reserve(items.size());
 
@@ -464,7 +521,7 @@ void simplifyItems(std::vector<HlStmtPtr>& items,
     if (!item) {
       continue;
     }
-    simplifyStmt(*item, strippedGotoTargets, depth);
+    simplifyStmt(*item, strippedGotoTargets, types, depth);
 
     // Guard-clause flattening:
     //   if (cond) { ... return/goto/unreachable; } else { rest }
@@ -511,6 +568,10 @@ void simplifyItems(std::vector<HlStmtPtr>& items,
       continue;
     }
     if (assign.rhs->kind == HlExprKind::Call && !assign.rhs->callNote.empty()) {
+      continue;
+    }
+    if (types != nullptr &&
+        !copyIsTransparent(*assign.lhs, *assign.rhs, types->returnType(), types)) {
       continue;
     }
     out[i]->lhs = std::move(assign.rhs);
@@ -626,14 +687,14 @@ void pruneUnusedLabels(HlStmt& stmt, const std::unordered_set<std::string_view>&
 }
 
 void simplifyStmt(HlStmt& stmt, std::unordered_set<std::string>& strippedGotoTargets,
-                  unsigned depth) {
+                  const HlTypeEnv* types, unsigned depth) {
   if (depth >= kMaxSimplifyDepth) {
     return;
   }
   const unsigned next = depth + 1;
-  simplifyExpr(stmt.cond);
-  simplifyExpr(stmt.lhs);
-  simplifyExpr(stmt.rhs);
+  simplifyExpr(stmt.cond, types);
+  simplifyExpr(stmt.lhs, types);
+  simplifyExpr(stmt.rhs, types);
   // Drop redundant widening cast around a boolean expression in `return`:
   // `return (uint64_t)((uint32_t)t1 != 0x0);` -> `return (uint32_t)t1 != 0x0;`
   if (stmt.kind == HlStmtKind::Return && stmt.lhs && stmt.lhs->kind == HlExprKind::Cast &&
@@ -641,42 +702,42 @@ void simplifyStmt(HlStmt& stmt, std::unordered_set<std::string>& strippedGotoTar
     stmt.lhs = std::move(stmt.lhs->lhs);
   }
   if (!stmt.items.empty()) {
-    simplifyItems(stmt.items, strippedGotoTargets, next);
+    simplifyItems(stmt.items, strippedGotoTargets, types, next);
   }
   if (stmt.thenArm) {
-    simplifyStmt(*stmt.thenArm, strippedGotoTargets, next);
+    simplifyStmt(*stmt.thenArm, strippedGotoTargets, types, next);
   }
   if (stmt.elseArm) {
-    simplifyStmt(*stmt.elseArm, strippedGotoTargets, next);
+    simplifyStmt(*stmt.elseArm, strippedGotoTargets, types, next);
   }
   for (HlSwitchCase& c : stmt.cases) {
     if (c.body) {
-      simplifyStmt(*c.body, strippedGotoTargets, next);
+      simplifyStmt(*c.body, strippedGotoTargets, types, next);
     }
   }
   for (HlCatchClause& cc : stmt.catches) {
     if (cc.body) {
-      simplifyStmt(*cc.body, strippedGotoTargets, next);
+      simplifyStmt(*cc.body, strippedGotoTargets, types, next);
     }
   }
 }
 
 }  // namespace
 
-void simplifyHlAst(HlFunction& fn) {
+void simplifyHlAst(HlFunction& fn, const HlTypeEnv* types) {
   if (!fn.body) {
     return;
   }
   std::unordered_set<std::string> strippedGotoTargets;
   // First flatten guard clauses (`if (c) { goto L; } else { ... }`) so
   // `eliminateHlGotos` sees flat `Sequence` skip-if & back-edge patterns.
-  simplifyStmt(*fn.body, strippedGotoTargets);
+  simplifyStmt(*fn.body, strippedGotoTargets, types);
   eliminateHlGotos(fn);
-  simplifyStmt(*fn.body, strippedGotoTargets);
-  propagateImmutableParamCopies(*fn.body);
+  simplifyStmt(*fn.body, strippedGotoTargets, types);
+  propagateImmutableParamCopies(*fn.body, types);
   VarCounts counts;
   countStmtVars(fn.body.get(), counts);
-  foldAdjacentSingleUseCopies(*fn.body, counts);
+  foldAdjacentSingleUseCopies(*fn.body, counts, types);
   if (!strippedGotoTargets.empty()) {
     std::unordered_set<std::string_view> usedLabels;
     collectReferencedLabels(fn.body.get(), usedLabels);

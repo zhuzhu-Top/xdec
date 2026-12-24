@@ -1,0 +1,23 @@
+# Enforce consistent LF line endings across platforms; keep Windows batch/PowerShell CRLF.
+* text=auto eol=lf
+
+*.bat text eol=crlf
+*.cmd text eol=crlf
+*.ps1 text eol=crlf
+
+*.bin binary
+*.so binary
+*.dylib binary
+*.dll binary
+*.exe binary
+*.o binary
+*.obj binary
+*.a binary
+*.lib binary
+*.apk binary
+*.dex binary
+*.zip binary
+*.gz binary
+*.png binary
+*.jpg binary
+*.pdf binary

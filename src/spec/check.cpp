@@ -56,6 +56,7 @@ namespace {
   X(FSub, "fsub", 2, 2)                           \
   X(FMul, "fmul", 2, 2)                           \
   X(FDiv, "fdiv", 2, 2)                           \
+  X(FMulAdd, "fmuladd", 3, 3)                     \
   X(FNeg, "fneg", 1, 1)                           \
   X(FAbs, "fabs", 1, 1)                           \
   X(FSqrt, "fsqrt", 1, 1)                         \
@@ -1734,6 +1735,13 @@ class Checker {
       case Builtin::FMul:
       case Builtin::FDiv: {
         if (!requireFloat(0) || !requireFloat(1) || !sameWidth(0, 1)) {
+          return SemType::error();
+        }
+        return types[0];
+      }
+      case Builtin::FMulAdd: {
+        if (!requireFloat(0) || !requireFloat(1) || !requireFloat(2) || !sameWidth(0, 1) ||
+            !sameWidth(0, 2)) {
           return SemType::error();
         }
         return types[0];

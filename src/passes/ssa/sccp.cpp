@@ -67,7 +67,8 @@ class Sccp {
         leafSeenGen_(function.exprCount(), 0),
         execBlocks_(function.blockCount(), 0),
         blockFacts_(function.blockCount()),
-        blockFactsInit_(function.blockCount(), 0) {}
+        blockFactsInit_(function.blockCount(), 0),
+        inSsaWork_(function.opCount(), 0) {}
 
   /// Runs to convergence, then rewrites: constant values become Const
   /// expressions everywhere they are read, block/edge-proven predicate facts
@@ -238,7 +239,12 @@ class Sccp {
       if (expr.op == il::ExprOp::Value) {
         const il::ValueId val{static_cast<uint32_t>(expr.immediate)};
         if (val.valid() && val.index() < uses_.size()) {
-          uses_[val.index()].push_back(user);
+          // Operands of one op are indexed together, so a repeat is adjacent. A
+          // merge can read one value on every one of its incoming edges.
+          std::vector<il::OpId>& users = uses_[val.index()];
+          if (users.empty() || users.back() != user) {
+            users.push_back(user);
+          }
           // For IndirectBranch, jump-table indices live inside the Load's
           // address operand; trace through up to 2 nested Loads so changes to
           // any Phi feeding the table index re-enqueue the branch terminator.
@@ -607,6 +613,19 @@ class Sccp {
     return Cell::overdefined();
   }
 
+  void enqueueSsa(il::OpId opId) {
+    if (!opId.valid()) {
+      return;
+    }
+    if (opId.index() >= inSsaWork_.size()) {
+      inSsaWork_.resize(std::max<std::size_t>(function_.opCount(), opId.index() + 1), 0);
+    }
+    if (inSsaWork_[opId.index()] == 0) {
+      inSsaWork_[opId.index()] = 1;
+      ssaWork_.push_back(opId);
+    }
+  }
+
   void updateCell(il::ValueId value, Cell next) {
     if (!value.valid() || value.index() >= cells_.size()) {
       return;
@@ -620,7 +639,7 @@ class Sccp {
     }
     cell = monotone;
     for (const il::OpId user : uses_[value.index()]) {
-      ssaWork_.push_back(user);
+      enqueueSsa(user);
     }
   }
 
@@ -635,7 +654,7 @@ class Sccp {
       const il::OpCode code = function_.op(termId).code;
       if (code == il::OpCode::CondBranch ||
           (image_ != nullptr && code == il::OpCode::IndirectBranch)) {
-        ssaWork_.push_back(termId);
+        enqueueSsa(termId);
       }
     }
     for (const il::BlockId succ : block.successors) {
@@ -665,7 +684,7 @@ class Sccp {
       if (function_.op(opId).code != il::OpCode::Phi) {
         break;
       }
-      ssaWork_.push_back(opId);
+      enqueueSsa(opId);
     }
     if (blockFactsInit_[to.index()] != 0 &&
         intersectFactsInPlace(blockFacts_[to.index()], incIt->second)) {
@@ -727,6 +746,9 @@ class Sccp {
       }
       const il::OpId opId = ssaWork_.back();
       ssaWork_.pop_back();
+      if (opId.index() < inSsaWork_.size()) {
+        inSsaWork_[opId.index()] = 0;
+      }
       const il::BlockId blockId = opBlocks_[opId.index()];
       if (blockId.valid() && execBlocks_[blockId.index()] != 0) {
         visitOp(blockId, opId);
@@ -751,8 +773,11 @@ class Sccp {
       if (op.code != il::OpCode::Phi) {
         break;
       }
-      const auto operands = function_.operands(op);
       Cell merged = cells_[op.result.index()];
+      if (merged.kind == Cell::Kind::Overdefined) {
+        continue;
+      }
+      const auto operands = function_.operands(op);
       for (const std::size_t slot : slots_) {
         if (slot < operands.size()) {
           merged = meet(merged, evaluate(operands[slot], incoming));
@@ -927,10 +952,16 @@ class Sccp {
 
   void visitPhi(il::BlockId blockId, il::OpId opId) {
     const il::Op& op = function_.op(opId);
+    // The top of the lattice is final. A dispatcher's merges have hundreds of
+    // operands and are asked again whenever one of them moves.
+    if (cells_[op.result.index()].kind == Cell::Kind::Overdefined) {
+      return;
+    }
     const auto operands = function_.operands(op);
     const auto& predecessors = function_.block(blockId).predecessors;
     Cell merged{Cell::Kind::Unknown, 0};
-    for (std::size_t index = 0; index < operands.size() && index < predecessors.size();
+    for (std::size_t index = 0; index < operands.size() && index < predecessors.size() &&
+                                merged.kind != Cell::Kind::Overdefined;
          ++index) {
       if (!execEdges_.contains(edgeKey(predecessors[index], blockId))) {
         continue;
@@ -1285,6 +1316,7 @@ class Sccp {
   std::unordered_map<uint64_t, FactMap> edgeIncoming_;
   std::vector<std::pair<il::BlockId, il::BlockId>> cfgWork_;
   std::vector<il::OpId> ssaWork_;
+  std::vector<uint8_t> inSsaWork_;
   std::unordered_map<il::BlockId, std::vector<std::size_t>> prunedSlots_;
 };
 

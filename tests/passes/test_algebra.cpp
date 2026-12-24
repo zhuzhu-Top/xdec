@@ -1362,4 +1362,87 @@ TEST_CASE("closed normalizers (AffineSum, BoolNorm, DemandedBits) fold arbitrary
         f.function.cast(ExprOp::Trunc, u8, x));
 }
 
+TEST_CASE("the sign-fill idiom is an arithmetic shift or a sign-extended field",
+          "[passes][algebra]") {
+  Fixture f;
+  const Type u32 = Type::integer(32);
+  // What `asr`/`sbfx` lift to: the field shifted down, and the bits above it
+  // filled with copies of the field's own top bit.
+  const auto signFilled = [&](Function& fn, ExprId value, unsigned right, unsigned bits) {
+    const uint64_t field = (uint64_t{1} << bits) - 1;
+    const ExprId sign = fn.extract(Type::integer(1), value, right + bits - 1);
+    return fn.binary(
+        ExprOp::Or,
+        fn.binary(ExprOp::And, fn.cast(ExprOp::SExt, u32, sign),
+                  fn.constant(u32, ~field & 0xffffffff)),
+        fn.binary(ExprOp::And, fn.binary(ExprOp::ShrU, value, fn.constant(u32, right)),
+                  fn.constant(u32, field)));
+  };
+  const auto shifted = [&](Function& fn, ExprId value, unsigned right) {
+    return fn.binary(ExprOp::ShrS, value, fn.constant(u32, right));
+  };
+  const auto extended = [&](Function& fn, ExprId value, unsigned right, unsigned bits) {
+    return fn.cast(ExprOp::SExt, u32,
+                   fn.cast(ExprOp::Trunc, Type::integer(bits),
+                           fn.binary(ExprOp::ShrU, value, fn.constant(u32, right))));
+  };
+  const ExprId x = f.function.cast(ExprOp::Trunc, u32,
+                                   f.function.entryReg(f.function.registers().find("x0")));
+
+  for (const unsigned right : {1u, 7u, 31u}) {
+    CHECK(xdec::passes::simplifyAlgebra(
+              f.function, signFilled(f.function, x, right, 32 - right)) ==
+          shifted(f.function, x, right));
+    checkEquivalent(
+        f,
+        [&](Function& fn, uint64_t v, uint64_t) {
+          return signFilled(fn, fn.constant(u32, v), right, 32 - right);
+        },
+        [&](Function& fn, uint64_t v, uint64_t) {
+          return shifted(fn, fn.constant(u32, v), right);
+        },
+        32);
+  }
+  CHECK(f.function.expr(xdec::passes::simplifyAlgebra(f.function,
+                                                      signFilled(f.function, x, 4, 8)))
+            .op == ExprOp::SExt);
+  checkEquivalent(
+      f,
+      [&](Function& fn, uint64_t v, uint64_t) {
+        return signFilled(fn, fn.constant(u32, v), 4, 8);
+      },
+      [&](Function& fn, uint64_t v, uint64_t) {
+        return extended(fn, fn.constant(u32, v), 4, 8);
+      },
+      32);
+
+  // Filling from a bit that is not the field's top bit is some other function.
+  const ExprId wrongBit = f.function.binary(
+      ExprOp::Or,
+      f.function.binary(
+          ExprOp::And,
+          f.function.cast(ExprOp::SExt, u32, f.function.extract(Type::integer(1), x, 30)),
+          f.function.constant(u32, 0xfe000000)),
+      f.function.binary(ExprOp::ShrU, x, f.function.constant(u32, 7)));
+  CHECK(f.function.expr(xdec::passes::simplifyAlgebra(f.function, wrongBit)).op !=
+        ExprOp::ShrS);
+}
+
+TEST_CASE("extracting bits out of a zero-extension folds", "[passes][algebra]") {
+  Fixture f;
+  const Type u128 = Type::integer(128);
+  const Type u64 = Type::integer(64);
+  const Type u32 = Type::integer(32);
+  const ExprId x = f.function.entryReg(f.function.registers().find("x0"));
+  const ExprId wide = f.function.cast(ExprOp::ZExt, u128, x);
+
+  CHECK(xdec::passes::simplifyAlgebra(f.function, f.function.extract(u64, wide, 0)) == x);
+  CHECK(xdec::passes::simplifyAlgebra(f.function, f.function.extract(u32, wide, 0)) ==
+        f.function.cast(ExprOp::Trunc, u32, x));
+  CHECK(xdec::passes::simplifyAlgebra(f.function, f.function.extract(u64, wide, 64)) ==
+        f.function.constant(u64, 0));
+  CHECK(xdec::passes::simplifyAlgebra(f.function, f.function.extract(u32, wide, 32)) ==
+        f.function.extract(u32, x, 32));
+}
+
 }  // namespace

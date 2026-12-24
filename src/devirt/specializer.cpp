@@ -528,10 +528,13 @@ Result<std::unique_ptr<il::Function>> Specializer::run(const il::Function& input
         case il::OpCode::Return: {
           const il::OpId ret = outFn->appendReturn(outBlock, op.va);
           if (!operands.empty()) {
-            const il::ExprId v =
-                cloneAndFoldExpr(input, *outFn, operands[0], valueMap, exprMemo);
-            const il::ExprId retOps[] = {v};
-            outFn->setOperands(ret, retOps);
+            std::vector<il::ExprId> returned;
+            returned.reserve(operands.size());
+            for (const il::ExprId operand : operands) {
+              returned.push_back(
+                  cloneAndFoldExpr(input, *outFn, operand, valueMap, exprMemo));
+            }
+            outFn->setOperands(ret, returned);
           }
           terminated = true;
           break;

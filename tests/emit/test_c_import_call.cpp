@@ -128,7 +128,9 @@ TEST_CASE("an errno accessor call folds into its store when nothing else reads i
   options.names = namedAt(0x1d28a0, "__errno_location");
   const std::string text = f.emit(options);
   INFO(text);
-  CHECK(contains(text, "*__errno_location() = "));
+  // No header declares the accessor here, so its integer result needs the
+  // store's own width spelled out before C lets it be dereferenced.
+  CHECK(contains(text, "*(uint32_t*)__errno_location() = "));
   CHECK(!contains(text, "unnamed-value"));
 }
 
@@ -207,4 +209,20 @@ TEST_CASE("a constant inside a dedicated cstring section prints as a string lite
   const std::string text = f.emit(options);
   INFO(text);
   CHECK(contains(text, "\"WePkg\""));
+}
+
+TEST_CASE("forward declarations cover every direct callee, and only on request",
+          "[emit][import-call]") {
+  for (const bool requested : {false, true}) {
+    Fixture f;
+    f.function.appendCall(f.entry, 0x1000, f.i64(0x1d28a0), Type::integer(64));
+    f.function.appendReturn(f.entry, 0x1004);
+
+    COptions options;
+    options.names = namedAt(0x1d28a0, "helper");
+    options.emitForwardDecls = requested;
+    const std::string text = f.emit(options);
+    INFO(text);
+    CHECK(contains(text, "uint64_t helper(); // 0x1d28a0") == requested);
+  }
 }

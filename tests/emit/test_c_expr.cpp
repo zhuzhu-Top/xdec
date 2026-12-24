@@ -193,7 +193,7 @@ TEST_CASE("untracked vector registers and sub-register views preserve dataflow",
     CHECK(contains(text, "uint128_t q0 = __entry_q0; // vector register"));
     CHECK(contains(text, "extern const uint128_t __entry_q0;"));
     CHECK(contains(text, "t0 = q0;"));
-    CHECK(contains(text, "q0 = (uint128_t)t0;"));
+    CHECK(contains(text, "q0 = t0;"));
   }
 
   SECTION("zero-extending sub-register write updates full root register") {
@@ -272,13 +272,56 @@ TEST_CASE("unsigned-negative 32-bit add, float bitcast, comparisons, and casts e
   INFO(text);
   CHECK(contains(text, "- 0x2710"));
   CHECK(contains(text, "sub_20000(3.0)"));
-  CHECK(contains(text, "(double)arg2 == (double)arg3"));
-  CHECK(contains(text, "(double)arg2 < (double)arg3"));
-  CHECK(contains(text, "(double)arg2 <= (double)arg3"));
-  CHECK(contains(text, "xdec_fcmp_uno64((double)arg2, (double)arg3)"));
-  CHECK(contains(text, "(float)(double)arg2"));
-  CHECK(contains(text, "(int32_t)(double)arg2"));
+  // arg2 and arg3 are integers holding a double's bits: `(double)arg2` would
+  // convert the number they spell instead of reading the bits.
+  CHECK(contains(text, "xdec_f64_from_bits(arg2) == xdec_f64_from_bits(arg3)"));
+  CHECK(contains(text, "xdec_f64_from_bits(arg2) < xdec_f64_from_bits(arg3)"));
+  CHECK(contains(text, "xdec_f64_from_bits(arg2) <= xdec_f64_from_bits(arg3)"));
+  CHECK(contains(text, "xdec_fcmp_uno64(xdec_f64_from_bits(arg2), xdec_f64_from_bits(arg3))"));
+  CHECK(contains(text, "(float)xdec_f64_from_bits(arg2)"));
+  CHECK(contains(text, "(int32_t)xdec_f64_from_bits(arg2)"));
   CHECK(contains(text, "(double)(int64_t)arg4"));
+}
+
+TEST_CASE("widening and unsigned operators do not inherit a signed declaration",
+          "[emit][expr]") {
+  Fixture f;
+  // A signed comparison makes arg1 an int32_t; every use below reads the same
+  // bits as unsigned, which C only does if told to.
+  const ExprId narrow = f.function.cast(ExprOp::Trunc, Type::integer(32), f.entryReg("x0"));
+  const ExprId zero = f.function.constant(Type::integer(32), 0);
+  f.observe(f.function.binary(ExprOp::CmpLtS, narrow, zero), 8);
+  f.observe(f.function.cast(ExprOp::ZExt, Type::integer(64), narrow));
+
+  // The conversion wrapped around a select applies to each arm it is split into.
+  const ExprId pick = f.function.select(
+      f.function.binary(ExprOp::CmpEq, f.entryReg("x1"), f.i64(0)), narrow, zero);
+  f.observe(f.function.cast(ExprOp::ZExt, Type::integer(64), pick));
+
+  // `1 << n` at 64 bits: a bare literal is an int and the shift would be too.
+  f.observe(f.function.binary(ExprOp::Shl, f.i64(1), f.entryReg("x2")));
+
+  const std::string text = f.emit();
+  INFO(text);
+  REQUIRE(contains(text, "int32_t arg1"));
+  CHECK_FALSE(contains(text, "= arg1;"));
+  CHECK_FALSE(contains(text, "? arg1 : 0x0"));
+  CHECK(contains(text, "(uint32_t)arg1"));
+  CHECK(contains(text, "(uint64_t)0x1 << arg3"));
+}
+
+TEST_CASE("a negated floating-point ordering is not turned around", "[emit][expr][float]") {
+  // !(a < b) holds when either side is NaN and a >= b does not. Equality has no
+  // such gap, so only the ordering keeps its negation.
+  Fixture f;
+  const ExprId a = f.function.cast(ExprOp::Bitcast, Type::floating(64), f.entryReg("x0"));
+  const ExprId b = f.function.cast(ExprOp::Bitcast, Type::floating(64), f.entryReg("x1"));
+  f.observe(f.function.unary(ExprOp::Not, f.function.binary(ExprOp::FCmpLt, a, b)), 8);
+
+  const std::string text = f.emit();
+  INFO(text);
+  CHECK(contains(text, "!("));
+  CHECK_FALSE(contains(text, ">="));
 }
 
 }  // namespace

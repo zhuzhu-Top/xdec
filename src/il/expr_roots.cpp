@@ -16,10 +16,10 @@ void addExprRoots(const Function& function, const Op& op, std::vector<ExprId>& r
     case OpCode::Call:
     case OpCode::Intrinsic:
     case OpCode::PureIntrinsic:
+    case OpCode::Return:
       roots.insert(roots.end(), operands.begin(), operands.end());
       break;
     case OpCode::WriteReg:
-    case OpCode::Return:
       if (!operands.empty()) {
         roots.push_back(operands[0]);
       }

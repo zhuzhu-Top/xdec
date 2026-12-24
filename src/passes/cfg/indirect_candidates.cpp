@@ -635,6 +635,8 @@ std::vector<uint64_t> keyedBaseCandidates(
 
     std::vector<std::pair<uint64_t, std::vector<uint64_t>>> solutions;
     unsigned innerProbes = 0;
+    analysis::ImageEval probeEval(function, image, context.entryRegFacts(),
+                                  context.memoryFacts().immutable, context.callSiteFacts());
     for (int64_t slotIdx = minSlot; slotIdx <= maxSlot; ++slotIdx) {
       const int64_t kSigned = slotIdx - anchor.offset;
       const uint64_t kVal = anchor.keyBits == 32 ? zeroExtend(static_cast<uint64_t>(kSigned), 32)
@@ -673,8 +675,7 @@ std::vector<uint64_t> keyedBaseCandidates(
       }
 
       // Probe branch resolution under `K = kVal`.
-      analysis::ImageEval probeEval(function, image, context.entryRegFacts(),
-                                    context.memoryFacts().immutable, context.callSiteFacts());
+      probeEval.clearExprOverrides();
       probeEval.setExprOverride(anchor.keyExpr, kVal);
       std::vector<uint64_t> cands =
           tableCandidates(context, image, probeEval, dominators, blockId, targetExpr);

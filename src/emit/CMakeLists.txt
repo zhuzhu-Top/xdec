@@ -6,7 +6,9 @@ xdec_add_library(xdec_emit
     backend_objc.cpp
     dead_ops.cpp
     hl_goto_elim.cpp
+    hl_coerce.cpp
     hl_simplify.cpp
+    hl_types.cpp
     phi_lowering.cpp
     structure.cpp
     structure_dispatch.cpp

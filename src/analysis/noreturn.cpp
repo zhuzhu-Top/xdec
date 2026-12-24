@@ -42,13 +42,13 @@ constexpr std::array<std::string_view, 16> kNoreturnSymbols = {
                                      NoreturnCache* cache,
                                      std::unordered_set<uint64_t>& inProgress, unsigned depth,
                                      bool& usedCycle, bool& hitDepthLimit) {
-  if (isNoreturnCallTarget(target, reader, facts)) {
-    return true;
-  }
   if (cache != nullptr) {
     if (const auto found = cache->results.find(target); found != cache->results.end()) {
       return found->second;
     }
+  }
+  if (isNoreturnCallTarget(target, reader, facts)) {
+    return true;
   }
   if (inProgress.contains(target)) {
     // A direct recursive cycle with no returning escape path cannot return.
@@ -61,6 +61,11 @@ constexpr std::array<std::string_view, 16> kNoreturnSymbols = {
     // so neither this target nor its ancestors poison the cache with `false`.
     hitDepthLimit = true;
     return false;
+  }
+  if (const std::optional<uint64_t> definition = definitionBehind(target, reader, facts);
+      definition.has_value() && *definition != target) {
+    return proveNoreturnImpl(engine, *definition, reader, facts, cache, inProgress, depth + 1,
+                             usedCycle, hitDepthLimit);
   }
   const unsigned width = engine.program().insnWidth / 8;
   if (width == 0 || width > 16 || !reader) {

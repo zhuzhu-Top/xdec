@@ -1,11 +1,14 @@
 #include <catch2/catch_test_macros.hpp>
 
 #include <array>
+#include <bit>
+#include <cmath>
 #include <cstdint>
 #include <memory>
 #include <string>
 
 #include "spec/spec_test_support.h"
+#include "xdec/il/interp.h"
 #include "xdec/il/printer.h"
 #include "xdec/spec/compile.h"
 #include "xdec/spec/engine.h"
@@ -68,4 +71,51 @@ TEST_CASE("scalar FP rules decode and elaborate typed IL", "[spec][scalar-fp]") 
   CHECK(il.find("fadd:f32") != std::string::npos);
   CHECK(il.find("read s1") != std::string::npos);
   CHECK(il.find("write s0") != std::string::npos);
+}
+
+TEST_CASE("fused multiply-add rounds once at its own width", "[spec][scalar-fp]") {
+  CHECK(ruleOf(0x1f030041) == "fmadd_scalar");   // fmadd s1, s2, s3, s0
+  CHECK(ruleOf(0x1f420c20) == "fmadd_scalar");   // fmadd d0, d1, d2, d3
+  CHECK(ruleOf(0x1f428c20) == "fmsub_scalar");   // fmsub d0, d1, d2, d3
+  CHECK(ruleOf(0x1f620c20) == "fnmadd_scalar");  // fnmadd d0, d1, d2, d3
+  CHECK(ruleOf(0x1f628c20) == "fnmsub_scalar");  // fnmsub d0, d1, d2, d3
+
+  const auto run = [](uint32_t word, uint64_t a, uint64_t b, uint64_t c) {
+    xdec::il::Function function{scalarFpEngine().program().arch,
+                                scalarFpEngine().program().registers, 0x1000};
+    const xdec::il::BlockId block = function.createBlock(0x1000);
+    function.setEntryBlock(block);
+    xdec::spec::LiftSite site{.function = &function,
+                              .block = block,
+                              .address = 0x1000,
+                              .blockAt = [&](uint64_t) { return block; }};
+    REQUIRE(scalarFpEngine().elaborate(decode(word), site));
+    function.appendReturn(block, 0x1004);
+    xdec::il::Interpreter interpreter{function};
+    const auto reg = [&](const char* name) { return function.registers().find(name); };
+    interpreter.writeRegister(reg("q1"), {a, 0});
+    interpreter.writeRegister(reg("q2"), {b, 0});
+    interpreter.writeRegister(reg("q3"), {c, 0});
+    interpreter.writeRegister(reg("q0"), {~uint64_t{0}, ~uint64_t{0}});
+    REQUIRE(interpreter.runBlock(block).stop == xdec::il::ExecStop::Return);
+    return interpreter.readRegister(reg("q0"));
+  };
+  // (1 + e)(1 - e) - 1 is -e^2 exactly and zero once the product is rounded.
+  const double e = std::ldexp(1.0, -30);
+  const auto bits = [](double value) { return std::bit_cast<uint64_t>(value); };
+  const auto value = [](const xdec::il::ConcreteValue& result) {
+    CHECK(result.hi == 0);
+    return std::bit_cast<double>(result.lo);
+  };
+  CHECK(value(run(0x1f420c20, bits(1 + e), bits(1 - e), bits(-1.0))) == -e * e);
+  CHECK(value(run(0x1f428c20, bits(1 + e), bits(1 - e), bits(1.0))) == e * e);
+  CHECK(value(run(0x1f620c20, bits(1 + e), bits(1 - e), bits(-1.0))) == e * e);
+  CHECK(value(run(0x1f628c20, bits(1 + e), bits(1 - e), bits(1.0))) == -e * e);
+  // The single form reads s registers and clears everything above its result.
+  const auto single = [](float v) {
+    return 0xdeadbeef00000000ULL | std::bit_cast<uint32_t>(v);
+  };
+  const auto narrow = run(0x1f020c20, single(2.0F), single(3.0F), single(4.0F));
+  CHECK(narrow.lo == std::bit_cast<uint32_t>(10.0F));
+  CHECK(narrow.hi == 0);
 }

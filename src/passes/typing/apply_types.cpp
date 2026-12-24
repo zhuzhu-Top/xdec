@@ -3,10 +3,12 @@
 // import that cannot wait for the emitter).
 #include "xdec/passes/apply_types.h"
 
+#include <algorithm>
 #include <format>
 #include <string>
 #include <vector>
 
+#include "common/call_names.h"
 #include "ssa/ssa_internal.h"
 #include "xdec/analysis/callee_arity.h"
 #include "xdec/analysis/import_callee.h"
@@ -46,13 +48,9 @@ class ApplyTypes final : public pass::FunctionPass {
     }
 
     il::Function& function = context.function();
-    std::optional<types::TypeBinder> binder;
+    const std::optional<types::TypeBinder> binder = typeBinder(context);
     const types::TypeEntry* self = nullptr;
-    if (database != nullptr) {
-      binder.emplace(*database, [&context](uint64_t va) {
-        const pass::SymbolName symbol = context.nameAt(va);
-        return types::BoundName{symbol.name, symbol.isFunction};
-      });
+    if (binder.has_value()) {
       // This function's own prototype types its parameters, which is what makes
       // a call *through* one of them describable.
       self = binder->prototypeAt(function.block(function.entryBlock()).va);
@@ -92,7 +90,15 @@ class ApplyTypes final : public pass::FunctionPass {
         if (callee->variadic) {
           return false;
         }
-        const std::size_t keep = kCallFirstArgOperand + callee->params.size();
+        // Float parameters travel in registers of their own, which these
+        // operands do not include (see il::Function::callFpArg).
+        const auto params = static_cast<std::size_t>(std::count_if(
+            callee->params.begin(), callee->params.end(),
+            [database = &binder->database()](const types::FunctionParam& param) {
+              const types::TypeEntry* type = database->get(database->resolveTypedef(param.type));
+              return type == nullptr || type->kind != types::TypeKind::Float;
+            }));
+        const std::size_t keep = kCallFirstArgOperand + params;
         if (operands.size() <= keep) {
           return false;
         }

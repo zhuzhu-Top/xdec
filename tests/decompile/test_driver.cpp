@@ -11,6 +11,7 @@
 #include <string>
 
 #include "xdec/decompile/driver.h"
+#include "xdec/il/printer.h"
 #include "xdec/il/function.h"
 #include "xdec/obs/job.h"
 #include "xdec/passes/builtin.h"
@@ -386,6 +387,60 @@ TEST_CASE("post-inlining settle on an already-SSA function does not re-run Cfg p
     }
   }
   CHECK(sawTargetOp);
+}
+
+TEST_CASE("branchless entry with indirect call to leaf helper resolves indirect branch without foldedAny",
+          "[decompile][driver]") {
+  FlatMemory memory;
+  // 0x1000: allocate a live frame, load helper address 0x1020 from immutable
+  // slot 0x2000, call it via `blr x8`, and `br x0` to the returned target
+  // 0x1030 (no conditional branches anywhere, so `foldedAny == false`).
+  memory.putInsn(0x1000, 0xD10043FF);  // sub sp, sp, #0x10
+  memory.putInsn(0x1004, 0xD2840008);  // movz x8, #0x2000
+  memory.putInsn(0x1008, 0xF9400108);  // ldr x8, [x8]
+  memory.putInsn(0x100C, 0xD63F0100);  // blr x8
+  memory.putInsn(0x1010, 0xD61F0000);  // br x0
+  // 0x1020: single-block leaf helper returning target 0x1030
+  memory.putInsn(0x1020, 0xD2820600);  // movz x0, #0x1030
+  memory.putInsn(0x1024, 0xD65F03C0);  // ret
+  // 0x1030: destination tearing down frame and returning 0x77
+  memory.putInsn(0x1030, 0xD2800EE0);  // movz x0, #0x77
+  memory.putInsn(0x1034, 0x910043FF);  // add sp, sp, #0x10
+  memory.putInsn(0x1038, 0xD65F03C0);  // ret
+  memory.putQword(0x2000, 0x1020);
+
+  xdec::pass::Registry registry;
+  xdec::passes::registerBuiltinPasses(registry);
+
+  xdec::decompile::DriverOptions options;
+  options.inlineLeafHelpers = true;
+  options.sealUnresolvedBranches = true;
+  options.memory.executable = [](uint64_t va) { return va >= 0x1000 && va < 0x1040; };
+  options.memory.immutable = [](uint64_t va, uint64_t size) {
+    return va >= 0x2000 && va + size <= 0x2008;
+  };
+  auto result = xdec::decompile::decompile(engine(), memory.reader(), 0x1000, registry,
+                                           options);
+  const std::string error = result ? std::string{} : result.error().format();
+  INFO(error);
+  REQUIRE(result);
+  CHECK(result->report.converged);
+  bool sawTargetOp = false;
+  bool sawUnimplemented = false;
+  for (const il::BlockId bid : result->function->blockHandles()) {
+    for (const il::OpId oid : result->function->block(bid).ops) {
+      const il::Op& op = result->function->op(oid);
+      if (op.va == 0x1030 || op.va == 0x1038) {
+        sawTargetOp = true;
+      }
+      if (op.code == il::OpCode::Unimplemented) {
+        sawUnimplemented = true;
+      }
+    }
+  }
+  INFO(xdec::il::print(*result->function));
+  CHECK(sawTargetOp);
+  CHECK_FALSE(sawUnimplemented);
 }
 
 }  // namespace

@@ -1,3 +1,4 @@
+#include "xdec/analysis/abi.h"
 #include "xdec/devirt/oracle.h"
 
 #include <cstring>
@@ -39,17 +40,18 @@ Result<BootstrapResult> RuntimeOracle::runBootstrap(
   mem.clearDirty();
 
   const auto& rf = engine.program().registers;
+  const analysis::AbiSpec abi = analysis::AbiSpec::defaultFor(engine.program().arch, rf);
   exec::MachineState state(rf);
-  for (std::size_t i = 0; i < args.size() && i < 8; ++i) {
-    if (const il::RegId r = rf.find(std::format("x{}", i)); r.valid()) {
+  for (std::size_t i = 0; i < args.size() && i < abi.intArgRegs.size(); ++i) {
+    if (const il::RegId r = abi.intArgRegs[i]; r.valid()) {
       state.write(r, il::ConcreteValue{args[i], 0});
     }
   }
-  if (const il::RegId sp = rf.find("sp"); sp.valid()) {
-    state.write(sp, il::ConcreteValue{stackTop, 0});
+  if (abi.stackPointer.valid()) {
+    state.write(abi.stackPointer, il::ConcreteValue{stackTop, 0});
   }
-  if (const il::RegId lr = rf.find("x30"); lr.valid()) {
-    state.write(lr, il::ConcreteValue{returnLr, 0});
+  if (abi.linkRegister.valid()) {
+    state.write(abi.linkRegister, il::ConcreteValue{returnLr, 0});
   }
   state.setPc(entryVa);
 
@@ -61,8 +63,8 @@ Result<BootstrapResult> RuntimeOracle::runBootstrap(
 
   BootstrapResult out;
   out.execResult = res;
-  if (const il::RegId x0 = rf.find("x0"); x0.valid()) {
-    out.returnValue = session.state().read(x0).lo;
+  if (!abi.intRetRegs.empty() && abi.intRetRegs.front().valid()) {
+    out.returnValue = session.state().read(abi.intRetRegs.front()).lo;
   }
 
   for (const exec::MemoryRange& range : mem.dirtyRanges()) {

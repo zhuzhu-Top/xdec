@@ -66,6 +66,41 @@ insn fsub_scalar {
   }
 }
 
+// Floating-point data processing (three source). Each rounds once; the negations
+// are of the inputs or of the exact result, and lose nothing.
+insn fmadd_scalar {
+  encoding "00011111" "0" ftype:1 "0" Rm:5 "0" Ra:5 Rn:5 Rd:5
+  asm "fmadd {Rd:vreg(32 << ftype)}, {Rn:vreg(32 << ftype)}, {Rm:vreg(32 << ftype)}, {Ra:vreg(32 << ftype)}"
+  semantics {
+    write_fp(Rd, ftype, fmuladd(read_fp(Rn, ftype), read_fp(Rm, ftype), read_fp(Ra, ftype)));
+  }
+}
+
+insn fmsub_scalar {
+  encoding "00011111" "0" ftype:1 "0" Rm:5 "1" Ra:5 Rn:5 Rd:5
+  asm "fmsub {Rd:vreg(32 << ftype)}, {Rn:vreg(32 << ftype)}, {Rm:vreg(32 << ftype)}, {Ra:vreg(32 << ftype)}"
+  semantics {
+    write_fp(Rd, ftype, fmuladd(fneg(read_fp(Rn, ftype)), read_fp(Rm, ftype), read_fp(Ra, ftype)));
+  }
+}
+
+insn fnmadd_scalar {
+  encoding "00011111" "0" ftype:1 "1" Rm:5 "0" Ra:5 Rn:5 Rd:5
+  asm "fnmadd {Rd:vreg(32 << ftype)}, {Rn:vreg(32 << ftype)}, {Rm:vreg(32 << ftype)}, {Ra:vreg(32 << ftype)}"
+  semantics {
+    write_fp(Rd, ftype,
+             fmuladd(fneg(read_fp(Rn, ftype)), read_fp(Rm, ftype), fneg(read_fp(Ra, ftype))));
+  }
+}
+
+insn fnmsub_scalar {
+  encoding "00011111" "0" ftype:1 "1" Rm:5 "1" Ra:5 Rn:5 Rd:5
+  asm "fnmsub {Rd:vreg(32 << ftype)}, {Rn:vreg(32 << ftype)}, {Rm:vreg(32 << ftype)}, {Ra:vreg(32 << ftype)}"
+  semantics {
+    write_fp(Rd, ftype, fmuladd(read_fp(Rn, ftype), read_fp(Rm, ftype), fneg(read_fp(Ra, ftype))));
+  }
+}
+
 // Floating-point data processing (one source).
 insn fmov_scalar {
   encoding "00011110" "0" ftype:1 "1" "00000" "010000" Rn:5 Rd:5

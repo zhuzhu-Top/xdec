@@ -15,6 +15,8 @@
 #include <string_view>
 #include <vector>
 
+#include "xdec/analysis/image_eval.h"
+#include "xdec/analysis/jump_table.h"
 #include "xdec/analysis/dispatch_region.h"
 #include "xdec/emit/structure.h"
 
@@ -425,6 +427,13 @@ class Structurizer {
   [[nodiscard]] bool hasPhis(il::BlockId blockId) const;
   void mark(il::BlockId blockId);
 
+  /// Fills in the index values that select each case of a table switch. False
+  /// when they cannot be proved, in which case the switch has to be printed
+  /// over the address the branch computes instead.
+  [[nodiscard]] bool labelTableCases(Stmt& stmt, const analysis::JumpTable& table,
+                                     il::BlockId dispatch,
+                                     std::span<const il::BlockId> targets) const;
+
   /// Records a block as a goto/case target, tracked so a later rollback can
   /// take it back: a failed speculative walk must leave no trace, including
   /// the labels it would have forced on blocks it only visited in passing.
@@ -471,8 +480,14 @@ class Structurizer {
   /// rollback) -- see rollback's own comment for the actual purge.
   std::vector<std::pair<std::size_t, il::BlockId>> sharedCaseBodyInsertions_;
 
+  /// Shared never-mapped `ImageEval` across all indirect-branch case-label queries.
+  [[nodiscard]] analysis::ImageEval& dispatchEval() const;
+
   /// See dispatchRegions(). Absent until the first call.
   std::optional<std::vector<analysis::DispatchRegion>> dispatchRegions_;
+
+  /// Shared evaluator for `matchTableCases` / `matchDispatchValues`.
+  mutable std::optional<analysis::ImageEval> dispatchEval_;
 
   /// See joinHubByTail(). Absent until the first call.
   std::optional<std::map<il::BlockId, il::BlockId>> joinHubByTail_;

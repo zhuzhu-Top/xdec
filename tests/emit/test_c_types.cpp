@@ -390,3 +390,35 @@ TEST_CASE("a MIG-shaped handler combines fields addresses and typed widening",
   CHECK(!contains(text, "consume_size(((uint64_t)"));
   CHECK(!contains(text, "(uint64_t)(reply)"));
 }
+
+// Declared types on both sides of an assignment decide where C needs a cast the
+// IL never had; a value that already has the right type gets none.
+TEST_CASE("declared pointers and integers are converted where they meet",
+          "[emit][types]") {
+  Fixture f;
+  f.function.appendStore(f.entry, 0x1000, Type::integer(64),
+                         f.function.constant(Type::integer(64), 0x40000), f.entryReg("x0"));
+  const il::OpId ret = f.function.appendReturn(f.entry, 0x1004);
+  f.function.setOperands(ret, std::vector<ExprId>{f.entryReg("x1")});
+
+  const TypeDatabase database =
+      parse("struct Node; struct Node *probe(struct Node *n, uint64_t raw);");
+  const std::string text = f.emit(&database);
+  INFO(text);
+  CHECK(contains(text, "= (uint64_t)n;"));
+  CHECK(contains(text, "return (struct Node*)raw;"));
+}
+
+// The output has to compile without the sysroot the header came from.
+TEST_CASE("a mentioned platform typedef is defined in the preamble", "[emit][types]") {
+  Fixture f;
+  f.consume(f.entryReg("x0"));
+
+  const TypeDatabase database = parse("pid_t probe(time_t when);");
+  const std::string text = f.emit(&database);
+  INFO(text);
+  CHECK(contains(text, "typedef int64_t time_t;"));
+  CHECK(contains(text, "typedef int32_t pid_t;"));
+  CHECK_FALSE(contains(text, "uid_t"));
+  CHECK_FALSE(contains(text, "sys/types.h"));
+}

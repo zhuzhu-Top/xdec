@@ -1,6 +1,7 @@
 // Spans, counters, jobs and the recorders built on them.
 #include <catch2/catch_test_macros.hpp>
 
+#include <barrier>
 #include <chrono>
 #include <filesystem>
 #include <fstream>
@@ -12,11 +13,13 @@
 #include <vector>
 
 #include "xdec/obs/clock.h"
+#include "xdec/obs/context.h"
 #include "xdec/obs/job.h"
 #include "xdec/obs/metrics.h"
 #include "xdec/obs/recorder.h"
 #include "xdec/obs/sinks.h"
 #include "xdec/obs/span.h"
+#include "xdec/obs/threads.h"
 
 namespace obs = xdec::obs;
 using namespace std::chrono_literals;
@@ -158,6 +161,36 @@ TEST_CASE("the span summary aggregates by category and name", "[obs][span][sinks
   }
   CHECK(sawDce);
   CHECK(summary.format().find("dce") != std::string::npos);
+}
+
+TEST_CASE("a thread is listed while it has something open and not after", "[obs][concurrency]") {
+  constexpr int kThreads = 8;
+  const auto listed = [] { return obs::threadSnapshots().size(); };
+  const std::size_t before = listed();
+  for (int round = 0; round < 50; ++round) {
+    std::barrier opened{kThreads + 1};
+    std::barrier counted{kThreads + 1};
+    std::vector<std::thread> threads;
+    for (int i = 0; i < kThreads; ++i) {
+      threads.emplace_back([&] {
+        {
+          const obs::ScopedContext context{"key", 1};
+          const obs::Span span{"test", "first"};
+          opened.arrive_and_wait();
+          counted.arrive_and_wait();
+        }
+        const obs::Span again{"test", "again"};  // registers the thread anew
+      });
+    }
+    opened.arrive_and_wait();
+    const std::size_t during = listed();
+    counted.arrive_and_wait();
+    for (std::thread& thread : threads) {
+      thread.join();
+    }
+    REQUIRE(during == before + kThreads);
+    REQUIRE(listed() == before);
+  }
 }
 
 TEST_CASE("counters register once and snapshot by name", "[obs][metrics]") {

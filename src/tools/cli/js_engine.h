@@ -49,8 +49,10 @@ class JsEngine {
                                   std::size_t maxOutputBytes = 32768);
 
   /// Runs a `.js` script file on disk with `argv` bound to `[scriptPath, args...]`.
+  /// When `timeoutMs > 0`, enforces the same interrupt + `obs::Job` deadline as `eval`.
   [[nodiscard]] int runFile(std::string_view scriptPath,
-                            std::span<const std::string_view> scriptArgs);
+                            std::span<const std::string_view> scriptArgs,
+                            uint64_t timeoutMs = 0);
 
   /// Launches an interactive JS REPL bound to the persistent global scope.
   [[nodiscard]] int runRepl();

@@ -293,9 +293,197 @@ jobs:
           setarch "$(uname -m)" -R ./build-tsan/bin/xdec decompile build-tsan/bin/xdec ${ADDRS} \
             --allow-unresolved --out-dir /tmp/xdec-tsan-out
 
+  asan-ubsan:
+    name: asan-ubsan (linux-x86_64)
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Restore ASan ccache
+        uses: actions/cache@v4
+        with:
+          path: .ccache
+          key: ccache-asan-linux-x86_64-${{ hashFiles('CMakeLists.txt', 'cmake/**', 'src/**/CMakeLists.txt') }}-${{ github.sha }}
+          restore-keys: |
+            ccache-asan-linux-x86_64-${{ hashFiles('CMakeLists.txt', 'cmake/**', 'src/**/CMakeLists.txt') }}-
+            ccache-asan-linux-x86_64-
+
+      - name: Install dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y ninja-build ccache g++-aarch64-linux-gnu
+
+      - name: Build with AddressSanitizer & UndefinedBehaviorSanitizer
+        run: |
+          export CCACHE_DIR="${GITHUB_WORKSPACE}/.ccache"
+          export CCACHE_BASEDIR="${GITHUB_WORKSPACE}"
+          export CCACHE_MAXSIZE="512M"
+          export CCACHE_COMPRESS="1"
+          ccache --zero-stats
+
+          cmake -B build-asan -G Ninja \
+            -DCMAKE_BUILD_TYPE=RelWithDebInfo \
+            -DCMAKE_C_COMPILER_LAUNCHER=ccache \
+            -DCMAKE_CXX_COMPILER_LAUNCHER=ccache \
+            -DXDEC_SANITIZERS=address,undefined \
+            -DXDEC_BUILD_TESTS=ON \
+            -DXDEC_BUILD_PYTHON=OFF
+          cmake --build build-asan --parallel
+          ccache --show-stats
+
+      - name: Run Tests & Multi-Address Self-Decompile under ASan/UBSan
+        run: |
+          set -euo pipefail
+          export UBSAN_OPTIONS="print_stacktrace=1"
+
+          # Disable ASLR for the same reason as the tsan job
+          setarch "$(uname -m)" -R ctest --test-dir build-asan --output-on-failure --parallel 4
+
+          # xdec itself is an x86-64 binary here, so the self-decompile input is its
+          # own core libraries cross-compiled to AArch64.
+          aarch64-linux-gnu-g++ -std=c++20 -O2 -shared -fPIC -Iinclude -Isrc \
+            src/il/*.cpp src/support/*.cpp src/obs/*.cpp -o /tmp/libxdec_core.so
+          ADDRS=$(setarch "$(uname -m)" -R ./build-asan/bin/xdec js /tmp/libxdec_core.so -c \
+            "console.log(img.functions('', 80).slice(2, 62).map(f => hex(f.va)).join(' '))")
+          test -n "${ADDRS}"
+          mkdir -p /tmp/xdec-asan-out
+          setarch "$(uname -m)" -R ./build-asan/bin/xdec decompile /tmp/libxdec_core.so ${ADDRS} \
+            --allow-unresolved --out-dir /tmp/xdec-asan-out
+
+  fuzz:
+    name: fuzz (linux-x86_64)
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Restore fuzz ccache
+        uses: actions/cache@v4
+        with:
+          path: .ccache
+          key: ccache-fuzz-linux-x86_64-${{ hashFiles('CMakeLists.txt', 'cmake/**', 'src/**/CMakeLists.txt') }}-${{ github.sha }}
+          restore-keys: |
+            ccache-fuzz-linux-x86_64-${{ hashFiles('CMakeLists.txt', 'cmake/**', 'src/**/CMakeLists.txt') }}-
+            ccache-fuzz-linux-x86_64-
+
+      - name: Install dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y ninja-build ccache clang-18 libclang-rt-18-dev
+
+      - name: Build fuzz targets with libFuzzer
+        run: |
+          export CCACHE_DIR="${GITHUB_WORKSPACE}/.ccache"
+          export CCACHE_BASEDIR="${GITHUB_WORKSPACE}"
+          export CCACHE_MAXSIZE="512M"
+          export CCACHE_COMPRESS="1"
+          ccache --zero-stats
+
+          cmake -B build-fuzz -G Ninja \
+            -DCMAKE_BUILD_TYPE=RelWithDebInfo \
+            -DCMAKE_C_COMPILER=clang-18 \
+            -DCMAKE_CXX_COMPILER=clang++-18 \
+            -DCMAKE_C_COMPILER_LAUNCHER=ccache \
+            -DCMAKE_CXX_COMPILER_LAUNCHER=ccache \
+            -DXDEC_BUILD_FUZZERS=ON \
+            -DXDEC_SANITIZERS=address,undefined \
+            -DXDEC_BUILD_TESTS=OFF \
+            -DXDEC_BUILD_TOOLS=OFF
+          cmake --build build-fuzz --parallel --target fuzzers
+          ccache --show-stats
+
+      - name: Fuzz each target for 60 seconds
+        run: |
+          set -euo pipefail
+          export XDEC_LOG=off
+          export UBSAN_OPTIONS="print_stacktrace=1"
+          ./build-fuzz/bin/xdec_fuzz_seeds seeds
+
+          FAILED=()
+          for SEEDS in seeds/*/; do
+            TARGET="$(basename "${SEEDS}")"
+            echo "::group::${TARGET}"
+            mkdir -p "corpus/${TARGET}" "fuzz-artifacts/${TARGET}"
+            REGRESSIONS=""
+            if [ -d "fuzz/regressions/${TARGET}" ]; then
+              REGRESSIONS="fuzz/regressions/${TARGET}"
+            fi
+            setarch "$(uname -m)" -R "./build-fuzz/bin/${TARGET}" \
+              -max_total_time=60 -timeout=20 -rss_limit_mb=4096 -print_final_stats=1 \
+              -artifact_prefix="fuzz-artifacts/${TARGET}/" \
+              "corpus/${TARGET}" "${SEEDS}" ${REGRESSIONS} || FAILED+=("${TARGET}")
+            echo "::endgroup::"
+          done
+          if [ "${#FAILED[@]}" -ne 0 ]; then
+            echo "::error::crash, hang or out-of-memory in: ${FAILED[*]}"
+            exit 1
+          fi
+
+      - name: Upload Crash Reproducers
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: fuzz-artifacts
+          path: fuzz-artifacts
+          if-no-files-found: ignore
+          retention-days: 14
+
+  eval:
+    name: eval (linux-x86_64)
+    runs-on: ubuntu-24.04
+    env:
+      # The baselines describe code this NDK generated. Another version compiles
+      # the same corpus differently and would show up as regressions.
+      NDK_VERSION: "27.2.12479018"
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Restore eval ccache
+        uses: actions/cache@v4
+        with:
+          path: .ccache
+          key: ccache-eval-linux-x86_64-${{ hashFiles('CMakeLists.txt', 'cmake/**', 'src/**/CMakeLists.txt') }}-${{ github.sha }}
+          restore-keys: |
+            ccache-eval-linux-x86_64-${{ hashFiles('CMakeLists.txt', 'cmake/**', 'src/**/CMakeLists.txt') }}-
+            ccache-eval-linux-x86_64-
+
+      - name: Install dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y ninja-build ccache clang
+          yes | "${ANDROID_HOME}/cmdline-tools/latest/bin/sdkmanager" "ndk;${NDK_VERSION}" >/dev/null
+
+      - name: Build xdec
+        run: |
+          export CCACHE_DIR="${GITHUB_WORKSPACE}/.ccache"
+          export CCACHE_BASEDIR="${GITHUB_WORKSPACE}"
+          export CCACHE_MAXSIZE="512M"
+          export CCACHE_COMPRESS="1"
+          ccache --zero-stats
+
+          cmake -B build -G Ninja \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DCMAKE_C_COMPILER_LAUNCHER=ccache \
+            -DCMAKE_CXX_COMPILER_LAUNCHER=ccache \
+            -DXDEC_BUILD_TESTS=OFF
+          cmake --build build --parallel --target xdec
+          ccache --show-stats
+
+      - name: Run Eval Gates
+        run: |
+          python3 eval/run_gates.py --xdec build/bin/xdec --clang clang \
+            --ndk "${ANDROID_HOME}/ndk/${NDK_VERSION}"
+
+      - name: Run Real-Library Gate
+        run: |
+          python3 eval/library_gate.py --xdec build/bin/xdec --clang clang \
+            --ndk "${ANDROID_HOME}/ndk/${NDK_VERSION}"
+
   publish:
     name: Publish GitHub Release
-    needs: [build-and-test, tsan]
+    needs: [build-and-test, tsan, asan-ubsan, fuzz, eval]
     if: github.event_name == 'push' || github.event_name == 'workflow_dispatch'
     runs-on: ubuntu-24.04
     permissions:
@@ -376,7 +564,7 @@ jobs:
           - \`windows-x86_64\` (\`zip\`)
           - \`SHA256SUMS.txt\`
 
-          All 5 platform test suites and Linux ARM64 ThreadSanitizer concurrency checks passed before publishing.
+          All 5 platform test suites, the Linux ARM64 ThreadSanitizer concurrency checks, the Linux x86_64 AddressSanitizer/UndefinedBehaviorSanitizer tests, a 60-second fuzz run of each target, and the eval gates passed before publishing.
           EOF
 
       - name: Publish Rolling Release

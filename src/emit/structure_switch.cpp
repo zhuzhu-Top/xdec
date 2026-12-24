@@ -90,6 +90,47 @@ std::optional<analysis::DispatcherShape> Structurizer::matchRegionConfirmedShape
   return std::nullopt;
 }
 
+namespace {
+
+Result<void> neverMappedReader(uint64_t, std::span<std::byte>) {
+  return err(DiagCode::UnmappedAddress, "dispatch-value recovery reads no memory");
+}
+
+}  // namespace
+
+analysis::ImageEval& Structurizer::dispatchEval() const {
+  if (!dispatchEval_) {
+    dispatchEval_.emplace(function_, ByteReader{&neverMappedReader});
+  }
+  return *dispatchEval_;
+}
+
+bool Structurizer::labelTableCases(Stmt& stmt, const analysis::JumpTable& table,
+                                   il::BlockId dispatch,
+                                   std::span<const il::BlockId> targets) const {
+  analysis::ImageEval& eval = dispatchEval();
+  if (std::optional<analysis::TableCases> cases = analysis::matchTableCases(
+          function_, dominators_, dispatch, table, targets, options_.image, &eval)) {
+    bool shared = false;
+    for (std::vector<uint64_t>& values : cases->values) {
+      stmt.caseValues.push_back(values.front());
+      values.erase(values.begin());
+      shared = shared || !values.empty();
+    }
+    if (shared) {
+      stmt.caseAliases = std::move(cases->values);
+    }
+    return true;
+  }
+  // As many values as targets pairs them off, whatever the table holds.
+  if (std::optional<analysis::DispatchValues> values =
+          analysis::matchDispatchValues(function_, table.index, targets.size(), &eval)) {
+    stmt.caseValues = std::move(values->values);
+    return true;
+  }
+  return !options_.image;
+}
+
 StmtPtr Structurizer::switchFor(il::BlockId block, const il::Op& op, unsigned depth) {
   const auto operands = function_.operands(op);
   const auto targets = function_.targets(op);
@@ -101,7 +142,7 @@ StmtPtr Structurizer::switchFor(il::BlockId block, const il::Op& op, unsigned de
     if (const auto table = analysis::matchJumpTable(function_, operands[0]);
         table.has_value() && table->index.valid()) {
       if (const std::optional<analysis::DispatchValues> values =
-              analysis::matchDispatchValues(function_, table->index, 2);
+              analysis::matchDispatchValues(function_, table->index, 2, &dispatchEval());
           values.has_value() && values->condition.valid()) {
         const std::size_t firstIndex = values->conditionTrueIsFirst ? 0 : 1;
         const std::size_t secondIndex = 1 - firstIndex;
@@ -204,14 +245,10 @@ StmtPtr Structurizer::switchFor(il::BlockId block, const il::Op& op, unsigned de
   }
   if (targets.size() >= 2) {
     if (const auto table = analysis::matchJumpTable(function_, operands[0]);
-        table.has_value() && table->index.valid()) {
+        table.has_value() && table->index.valid() &&
+        labelTableCases(*stmt, *table, block, targets)) {
       stmt->tableMode = true;
       stmt->cond = table->index;
-      if (const std::optional<analysis::DispatchValues> values =
-              analysis::matchDispatchValues(function_, table->index, targets.size());
-          values.has_value()) {
-        stmt->caseValues = values->values;
-      }
       for (const analysis::DispatchRegion& region : dispatchRegions()) {
         const bool memberOfRegion =
             std::any_of(region.sites.begin(), region.sites.end(),

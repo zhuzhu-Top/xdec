@@ -144,6 +144,7 @@ char *dlerror(void);
 
 void abort(void);
 void exit(int status);
+void __assert2(const char *file, int line, const char *func, const char *expr);
 void __stack_chk_fail(void);
 int atoi(const char *s);
 long strtol(const char *s, char **end, int base);
@@ -249,3 +250,93 @@ pthread_t pthread_self(void);
 
 int __android_log_print(int priority, const char *tag, const char *format, ...);
 int __android_log_write(int priority, const char *tag, const char *text);
+
+// ---------------------------------------------------------------------------
+// libm: floating-point math calls through the PLT (needed so float arguments
+// and return registers are never confused with x0 when a result is forwarded)
+// ---------------------------------------------------------------------------
+
+double sin(double x);
+double cos(double x);
+double tan(double x);
+double asin(double x);
+double acos(double x);
+double atan(double x);
+double atan2(double y, double x);
+double sinh(double x);
+double cosh(double x);
+double tanh(double x);
+double asinh(double x);
+double acosh(double x);
+double atanh(double x);
+
+double exp(double x);
+double exp2(double x);
+double expm1(double x);
+double log(double x);
+double log2(double x);
+double log10(double x);
+double log1p(double x);
+double pow(double x, double y);
+double sqrt(double x);
+double cbrt(double x);
+double hypot(double x, double y);
+
+double ceil(double x);
+double floor(double x);
+double trunc(double x);
+double round(double x);
+double rint(double x);
+double nearbyint(double x);
+double fabs(double x);
+double fmod(double x, double y);
+double remainder(double x, double y);
+double copysign(double x, double y);
+double fmin(double x, double y);
+double fmax(double x, double y);
+double fma(double x, double y, double z);
+double ldexp(double x, int exp);
+double frexp(double x, int *exp);
+double modf(double x, double *iptr);
+long lrint(double x);
+long lround(double x);
+
+float sinf(float x);
+float cosf(float x);
+float tanf(float x);
+float asinf(float x);
+float acosf(float x);
+float atanf(float x);
+float atan2f(float y, float x);
+float sinhf(float x);
+float coshf(float x);
+float tanhf(float x);
+float expf(float x);
+float exp2f(float x);
+float expm1f(float x);
+float logf(float x);
+float log2f(float x);
+float log10f(float x);
+float log1pf(float x);
+float powf(float x, float y);
+float sqrtf(float x);
+float cbrtf(float x);
+float hypotf(float x, float y);
+float ceilf(float x);
+float floorf(float x);
+float truncf(float x);
+float roundf(float x);
+float rintf(float x);
+float nearbyintf(float x);
+float fabsf(float x);
+float fmodf(float x, float y);
+float remainderf(float x, float y);
+float copysignf(float x, float y);
+float fminf(float x, float y);
+float fmaxf(float x, float y);
+float fmaf(float x, float y, float z);
+float ldexpf(float x, int exp);
+float frexpf(float x, int *exp);
+float modff(float x, float *iptr);
+long lrintf(float x);
+long lroundf(float x);

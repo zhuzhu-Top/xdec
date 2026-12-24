@@ -14,6 +14,11 @@
 
 namespace xdec::emit {
 
+/// The prototype of a <math.h> function the emitter calls, or empty for any other
+/// key. Declared one by one: including the header would clash with a body that
+/// calls some other libm function under the type it was seen to return.
+[[nodiscard]] std::string mathPrototype(const std::string& helper);
+
 /// Declarations for the helper keys collected during emission, in a stable
 /// order. Empty when nothing needs one. `helpersHeader` is the path the
 /// `#include` names (see COptions::helpersHeader); passing an empty string

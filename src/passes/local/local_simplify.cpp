@@ -7,6 +7,7 @@
 #include "algebra/algebra.h"
 #include "common/clock.h"
 #include "common/transform.h"
+#include "xdec/analysis/abi_contract.h"
 #include "xdec/il/function.h"
 #include "xdec/obs/log.h"
 
@@ -39,6 +40,10 @@ class LocalSimplify final : public pass::FunctionPass {
 
   Result<bool> run(pass::Context& context) override {
     il::Function& function = context.function();
+    // Copy propagation forwards reads within a block and dead-code elimination
+    // drops them, and whether a value was read is what tells a result from a
+    // temporary once the whole function is in view.
+    analysis::recordWriteTraits(function);
     LapClock clock;
     // Algebra before folding: the rules strip filler the constant evaluator
     // cannot see through (and(x,0) over an unknown x, say), and folding then

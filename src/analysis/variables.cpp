@@ -10,14 +10,43 @@
 #include "xdec/analysis/dispatcher_shape.h"
 #include "xdec/analysis/dominators.h"
 #include "xdec/analysis/live_register_frame.h"
+#include "xdec/analysis/pointer_use.h"
 #include "xdec/analysis/stack_load_fold.h"
 #include "xdec/analysis/typed_variables.h"
 #include "xdec/types/database.h"
 
 namespace xdec::analysis {
 
+CType CType::of(il::Type type) {
+  const bool isFloating = type.isFloat() || type.kind() == il::TypeKind::FloatVector;
+  CType out;
+  if (isFloating && (type.elementBits() == 32 || type.elementBits() == 64)) {
+    out.isFloat = true;
+    out.width = type.elementBits();
+    out.lanes = type.lanes();
+  } else if (type.bits() != 0) {
+    out.width = type.bits();
+  }
+  return out;
+}
+
+std::optional<CType> CType::floatStructNamed(std::string_view name) {
+  for (const uint32_t bits : {32u, 64u}) {
+    for (uint32_t lanes = 2; lanes <= il::kMaxReturnOperands; ++lanes) {
+      const CType candidate = of(il::Type::floatVector(bits, lanes));
+      if (candidate.format() == name) {
+        return candidate;
+      }
+    }
+  }
+  return std::nullopt;
+}
+
 std::string CType::format() const {
   if (pointerDepth == 0) {
+    if (isFloat && lanes > 1) {
+      return std::format("xdec_hfa{}_f{}", lanes, width);
+    }
     if (isFloat) {
       if (width == 32) {
         return "float";
@@ -60,9 +89,17 @@ namespace {
 struct WidthUse {
   /// Read at the full width of whatever register or value holds it.
   bool fullWidth = false;
+  /// Displaced by an addition or subtraction. For a pointer that arithmetic is
+  /// in bytes, which a pointee wider than a byte would contradict.
+  bool displaced = false;
   /// The widest truncation it was read through, when only ever read through
   /// truncations.
   uint32_t truncWidth = 0;
+  /// For vector/FP argument registers (`q0..q7`), the widest scalar low-lane
+  /// extract width (`Extract(..., 0)` of 32 or 64 bits), and whether it was
+  /// read at full register width (e.g. 128-bit vector) outside scalar extracts.
+  uint32_t scalarExtractWidth = 0;
+  bool nonScalarExtract = false;
   /// Read as a phi operand. Tracked apart from the two above because a phi over
   /// machine registers is as wide as the registers regardless of how much of
   /// them the program sets, so "this reaches a 64-bit phi" is a fact about SSA
@@ -95,6 +132,13 @@ class Scan {
         }
         for (const il::ExprId operand : function_.operands(op)) {
           walk(operand, il::ExprId{}, op);
+        }
+        if (op.code == il::OpCode::Call && function_.hasCallFpArgs(opId)) {
+          for (unsigned slot = 0; slot < 8; ++slot) {
+            if (const auto fp = function_.callFpArg(opId, slot)) {
+              walk(fp->value, il::ExprId{}, op);
+            }
+          }
         }
       }
     }
@@ -192,9 +236,16 @@ class Scan {
       const il::Expr& parentExpr = function_.expr(parent);
       if (parentExpr.op == il::ExprOp::Trunc) {
         use.truncWidth = std::max(use.truncWidth, parentExpr.type.bits());
+      } else if (parentExpr.op == il::ExprOp::Extract && parentExpr.immediate == 0 &&
+                 (parentExpr.type.bits() == 32 || parentExpr.type.bits() == 64)) {
+        use.scalarExtractWidth = std::max(use.scalarExtractWidth, parentExpr.type.bits());
+        use.fullWidth = true;
       } else {
         use.fullWidth = true;
+        use.nonScalarExtract = true;
       }
+      use.displaced = use.displaced || parentExpr.op == il::ExprOp::Add ||
+                      parentExpr.op == il::ExprOp::Sub;
       return;
     }
     // Handed straight to an operation, with no expression in between.
@@ -272,39 +323,6 @@ class Scan {
     const WidthUse& use, uint32_t declared) {
   std::unordered_set<uint32_t> walked;
   return readWidth(valueUses, valueHasUse, use, declared, walked);
-}
-
-/// Peels address arithmetic and casts to the leaf an address is based on,
-/// when there is one: entry(arg), a value, or a plain constant.
-il::ExprId addressBase(const il::Function& function, il::ExprId address) {
-  il::ExprId cur = address;
-  for (unsigned depth = 0; depth < 16 && cur.valid(); ++depth) {
-    const il::Expr& expr = function.expr(cur);
-    switch (expr.op) {
-      case il::ExprOp::ZExt:
-      case il::ExprOp::SExt:
-      case il::ExprOp::Trunc:
-        cur = expr.operand(0);
-        continue;
-      case il::ExprOp::Add:
-      case il::ExprOp::Sub: {
-        const il::Expr& rhs = function.expr(expr.operand(1));
-        if (rhs.op == il::ExprOp::Const) {
-          cur = expr.operand(0);
-          continue;
-        }
-        const il::Expr& lhs = function.expr(expr.operand(0));
-        if (expr.op == il::ExprOp::Add && lhs.op == il::ExprOp::Const) {
-          cur = expr.operand(1);
-          continue;
-        }
-        return cur;
-      }
-      default:
-        return cur;
-    }
-  }
-  return cur;
 }
 
 [[nodiscard]] uint32_t significantBits(uint64_t value) {
@@ -447,10 +465,12 @@ class MergeWidth {
 [[nodiscard]] std::optional<CType> returnedType(const il::Function& function,
                                                 MergeWidth& widths) {
   bool found = false;
+  bool foundFloat = false;
   bool measured = false;
   bool isSigned = false;
   uint32_t evidence = 0;
   uint32_t declared = 0;
+  uint32_t members = 1;
   for (const il::BlockId blockId : function.blockHandles()) {
     for (const il::OpId opId : function.block(blockId).ops) {
       const il::Op& op = function.op(opId);
@@ -459,29 +479,44 @@ class MergeWidth {
       }
       const auto operands = function.operands(op);
       if (operands.empty() ||
-          function.expr(operands[0]).op == il::ExprOp::Undef ||
-          !function.expr(operands[0]).type.isScalarInteger()) {
+          function.expr(operands[0]).op == il::ExprOp::Undef) {
+        continue;
+      }
+      const il::Type retType = function.expr(operands[0]).type;
+      if (retType.isFloat() && (retType.bits() == 32 || retType.bits() == 64)) {
+        found = true;
+        foundFloat = true;
+        declared = std::max(declared, retType.bits());
+        members = std::max(members, static_cast<uint32_t>(operands.size()));
+        continue;
+      }
+      if (!retType.isInteger() || retType.bits() > 128) {
         continue;
       }
       found = true;
-      declared = std::max(declared, function.expr(operands[0]).type.bits());
+      declared = std::max(declared, retType.bits());
+      // Disagreeing returns are widened together rather than picking one: every
+      // path's value has to fit in whatever the prototype says. A path returning
+      // only a literal counts for the bits that literal needs, not for the
+      // register it was written to, and does not settle the width on its own.
       const MergeWidth::Result result = widths.of(operands[0]);
-      if (!result.strong) {
-        // A path returning only a literal fits whatever the other paths need,
-        // so it is passed over rather than counted as a full-width return.
-        continue;
-      }
-      measured = true;
-      isSigned = isSigned || result.isSigned;
-      // Disagreeing returns are widened together rather than picking one: the
-      // narrow path's value still has to fit in whatever the prototype says.
       evidence = std::max(evidence, result.width);
+      if (result.strong) {
+        measured = true;
+        isSigned = isSigned || result.isSigned;
+      }
     }
   }
   if (!found) {
     return std::nullopt;
   }
   CType out;
+  if (foundFloat) {
+    out.isFloat = true;
+    out.width = declared == 32 ? 32 : 64;
+    out.lanes = members;
+    return out;
+  }
   out.width = measured ? std::max(evidence, 8u) : declared;
   out.isSigned = isSigned;
   return out;
@@ -652,7 +687,7 @@ void coalescePhis(const il::Function& function, std::span<const il::OpId> phis,
   const auto sameCType = [](const CType& a, const CType& b) {
     return a.width == b.width && a.pointerDepth == b.pointerDepth &&
            a.pointeeWidth == b.pointeeWidth && a.isSigned == b.isSigned &&
-           a.isFloat == b.isFloat;
+           a.isFloat == b.isFloat && a.lanes == b.lanes;
   };
 
   const auto sortedOverlaps = [](const std::vector<uint32_t>& a,
@@ -830,35 +865,63 @@ VariableTable VariableTable::recover(const il::Function& function,
   Scan scan(function);
   scan.run();
 
-  // Arguments: entry leaves of argument registers. One variable per register,
-  // as wide as the body reads it rather than as wide as the register is.
+  // Arguments: entry leaves of integer and scalar FP argument registers.
   for (const il::ExprId leaf : scan.entryLeaves_) {
     const il::Expr& expr = function.expr(leaf);
     const il::RegId root{static_cast<uint32_t>(expr.immediate)};
-    const int index = activeAbi.argIndex(root);
-    if (index < 0 || table.argByRoot_.contains(root.index())) {
+    if (table.argByRoot_.contains(root.index())) {
       continue;
     }
-    Variable var;
-    var.kind = VarKind::Argument;
-    var.name = std::format("a{}", index);
-    var.argRoot = root;
-    const uint32_t declared = function.registers()[root].type().bits();
-    var.type.width = declared;
-    if (root.index() < scan.leafHasUse_.size() && scan.leafHasUse_[root.index()] != 0) {
-      if (const std::optional<uint32_t> read =
-              readWidth(scan.valueUses_, scan.valueHasUse_, scan.leafUses_[root.index()],
-                        declared)) {
-        var.type.width = *read;
+    const int intIdx = activeAbi.argIndex(root);
+    if (intIdx >= 0) {
+      Variable var;
+      var.kind = VarKind::Argument;
+      var.name = std::format("a{}", intIdx);
+      var.argRoot = root;
+      const uint32_t declared = function.registers()[root].type().bits();
+      var.type.width = declared;
+      if (root.index() < scan.leafHasUse_.size() && scan.leafHasUse_[root.index()] != 0) {
+        if (const std::optional<uint32_t> read =
+                readWidth(scan.valueUses_, scan.valueHasUse_, scan.leafUses_[root.index()],
+                          declared)) {
+          var.type.width = *read;
+        }
+      }
+      // Signedness is left unsigned here and promoted below only where a signed
+      // operation says so. Guessing it from width used to be harmless because
+      // almost everything came out 64 bits wide; now that widths are recovered the
+      // guess would apply to most variables in most functions, and a wrong `int`
+      // reads as a fact rather than as the absence of one.
+      table.argByRoot_[root.index()] = static_cast<uint32_t>(table.args_.size());
+      table.args_.push_back(std::move(var));
+      continue;
+    }
+    const int fpIdx = activeAbi.fpArgIndex(root);
+    if (fpIdx >= 0 && root.index() < scan.leafHasUse_.size() &&
+        scan.leafHasUse_[root.index()] != 0) {
+      const WidthUse& use = scan.leafUses_[root.index()];
+      const uint32_t regBits = function.registers()[root].type().bits();
+      uint32_t fpWidth = 0;
+      if (!use.nonScalarExtract &&
+          (use.scalarExtractWidth == 32 || use.scalarExtractWidth == 64)) {
+        fpWidth = use.scalarExtractWidth;
+      } else if (function.registers()[root].regClass == il::RegClass::Float &&
+                 (regBits == 32 || regBits == 64)) {
+        fpWidth = regBits;
+      }
+      if (fpWidth != 0) {
+        Variable var;
+        var.kind = VarKind::Argument;
+        var.name = std::format("fa{}", fpIdx);
+        var.argRoot = root;
+        var.isFpArg = true;
+        var.fpArgSlot = fpIdx;
+        var.type.isFloat = true;
+        var.type.width = fpWidth;
+        table.argByRoot_[root.index()] = static_cast<uint32_t>(table.args_.size());
+        table.args_.push_back(std::move(var));
       }
     }
-    // Signedness is left unsigned here and promoted below only where a signed
-    // operation says so. Guessing it from width used to be harmless because
-    // almost everything came out 64 bits wide; now that widths are recovered the
-    // guess would apply to most variables in most functions, and a wrong `int`
-    // reads as a fact rather than as the absence of one.
-    table.argByRoot_[root.index()] = static_cast<uint32_t>(table.args_.size());
-    table.args_.push_back(std::move(var));
   }
 
   // The return type depends on the argument widths, because a value handed back
@@ -972,9 +1035,7 @@ VariableTable VariableTable::recover(const il::Function& function,
     var.kind = VarKind::Temp;
     var.name = std::format("t{}", ordinal++);
     var.value = op.result;
-    const il::Type valType = function.value(op.result).type;
-    var.type.width = valType.bits();
-    var.type.isFloat = valType.isFloat();
+    var.type = CType::of(function.value(op.result).type);
     table.tempByValue_[op.result.index()] =
         static_cast<uint32_t>(table.temps_.size());
     table.temps_.push_back(std::move(var));
@@ -1042,6 +1103,47 @@ VariableTable VariableTable::recover(const il::Function& function,
     }
   }
 
+  // One that is only handed on is what the function it is handed to makes of it
+  // (see il::Function::callPointerArg). An access here is better evidence, so
+  // this speaks only for variables that have none.
+  std::unordered_map<Variable*, il::PointerUse> handedOn;
+  for (const il::BlockId blockId : function.blockHandles()) {
+    for (const il::OpId opId : function.block(blockId).ops) {
+      const il::Op& op = function.op(opId);
+      if (op.code != il::OpCode::Call) {
+        continue;
+      }
+      const auto operands = function.operands(op);
+      for (std::size_t i = 1; i < operands.size(); ++i) {
+        const il::PointerUse use = function.callPointerArg(opId, static_cast<unsigned>(i - 1));
+        if (!use.used) {
+          continue;
+        }
+        const il::Expr& base = function.expr(addressBase(function, operands[i]));
+        Variable* target = nullptr;
+        if (base.op == il::ExprOp::EntryReg) {
+          if (const auto found = table.argByRoot_.find(static_cast<uint32_t>(base.immediate));
+              found != table.argByRoot_.end()) {
+            target = &table.args_[found->second];
+          }
+        } else if (base.op == il::ExprOp::Value) {
+          if (const auto found = table.tempByValue_.find(static_cast<uint32_t>(base.immediate));
+              found != table.tempByValue_.end()) {
+            target = &table.temps_[found->second];
+          }
+        }
+        if (target != nullptr && target->type.pointerDepth == 0) {
+          handedOn[target].join(use);
+        }
+      }
+    }
+  }
+  for (const auto& [variable, use] : handedOn) {
+    variable->type.pointerDepth = 1;
+    variable->type.pointeeWidth = use.pointeeBits;
+    variable->type.isSigned = false;
+  }
+
   // A value that flows into a pointer is a pointer. This is what a loop walking
   // an array looks like after SSA: the parameter is never dereferenced itself,
   // only the phi that starts at it and advances by the element size, so without
@@ -1090,6 +1192,24 @@ VariableTable VariableTable::recover(const il::Function& function,
         changed = true;
       }
     }
+  }
+
+  // C scales pointer arithmetic by the pointee, the machine does not. A pointer
+  // the body displaces is therefore an opaque address: `uint32_t* p; p + 0x4`
+  // would name the byte sixteen past it rather than four.
+  const auto opaqueWhenDisplaced = [](CType& type, bool displaced) {
+    if (displaced && type.pointerDepth > 0 && type.pointeeWidth > 8) {
+      type.pointeeWidth = 0;
+    }
+  };
+  for (Variable& arg : table.args_) {
+    const uint32_t root = arg.argRoot.index();
+    opaqueWhenDisplaced(arg.type, root < scan.leafUses_.size() && scan.leafUses_[root].displaced);
+  }
+  for (Variable& temp : table.temps_) {
+    const uint32_t value = temp.value.index();
+    opaqueWhenDisplaced(temp.type,
+                        value < scan.valueUses_.size() && scan.valueUses_[value].displaced);
   }
 
   // Signedness refinement: promote a variable to signed (`int32_t` / `int64_t`)

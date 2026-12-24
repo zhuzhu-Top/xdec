@@ -25,6 +25,12 @@ namespace xdec::passes {
 /// the first place. `orExpr` is the Or node.
 [[nodiscard]] il::ExprId matchSignExtend(il::Function& function, const il::Expr& orExpr);
 
+/// The same closed form for a field that does not start at bit zero:
+/// `(sext(bit r+f-1 of x) & ~mask) | ((x >>u r) & mask)`, mask covering f bits.
+/// A field reaching the top of the word is `asr` and becomes `shr.s(x, r)`; an
+/// 8/16/32-bit one below it is `sbfx` and becomes `sext(trunc(x >>u r))`.
+[[nodiscard]] il::ExprId matchArithmeticShift(il::Function& function, const il::Expr& orExpr);
+
 /// A rotate whose result is masked down to just one of its two halves is a
 /// shift: `rotr(v, k) & M` with M clear below bit `w - k` keeps only the bits
 /// `v << (w - k)` contributed. `andExpr` is the And node. Obfuscators reach for

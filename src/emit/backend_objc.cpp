@@ -37,22 +37,20 @@ class ObjcBackend final : public CBackend {
     return std::format("@{}", analysis::quoteCString(expr.text));
   }
 
-  [[nodiscard]] std::string renderObjcMsg(const HlExpr& expr,
-                                          unsigned depth) const override {
-    const unsigned next = depth + 1;
-    const std::string recv = renderExpr(*expr.lhs, next);
+  [[nodiscard]] std::string formatObjcMsg(const HlExpr& expr, std::string_view recv,
+                                          std::span<const std::string> args) const override {
     const std::vector<std::string_view> parts = splitColons(expr.text);
-    if (expr.args.empty() || expr.text.find(':') == std::string_view::npos) {
+    if (args.empty() || expr.text.find(':') == std::string_view::npos) {
       return std::format("[{} {}]", recv, expr.text);
     }
     std::string msg = std::format("[{}", recv);
-    const std::size_t named = std::min(parts.size(), expr.args.size());
+    const std::size_t named = std::min(parts.size(), args.size());
     for (std::size_t i = 0; i < named; ++i) {
       msg += std::format(" {}:", parts[i]);
-      msg += renderExpr(*expr.args[i], next);
+      msg += args[i];
     }
-    for (std::size_t i = named; i < expr.args.size(); ++i) {
-      msg += std::format(", {}", renderExpr(*expr.args[i], next));
+    for (std::size_t i = named; i < args.size(); ++i) {
+      msg += std::format(", {}", args[i]);
     }
     msg += ']';
     return msg;

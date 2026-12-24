@@ -12,6 +12,7 @@
 #include <optional>
 #include <span>
 #include <string>
+#include <vector>
 
 #include "xdec/support/result.h"
 
@@ -68,6 +69,10 @@ using LoaderValueQuery = std::function<LoaderValue(uint64_t va)>;
 /// init) and always return constant `c` (e.g. a lazy dispatch-table getter).
 using PureConstantReturnQuery = std::function<std::optional<uint64_t>(uint64_t calleeVa)>;
 
+/// Addresses control comes back to after a direct call to `calleeVa`. Not
+/// necessarily all of them.
+using ReturnSitesQuery = std::function<std::vector<uint64_t>(uint64_t calleeVa)>;
+
 /// What a consumer may know about the address space beyond the bytes a
 /// ByteReader hands over.
 ///
@@ -81,6 +86,7 @@ struct MemoryFacts {
   ExecutableMemoryTest executable;
   LoaderValueQuery loader;
   PureConstantReturnQuery pureConstantReturn;
+  ReturnSitesQuery returnSites;
 
   [[nodiscard]] bool isImmutable(uint64_t va, uint64_t size) const {
     return immutable && immutable(va, size);
@@ -93,6 +99,9 @@ struct MemoryFacts {
   }
   [[nodiscard]] std::optional<uint64_t> pureConstantReturnOf(uint64_t calleeVa) const {
     return pureConstantReturn ? pureConstantReturn(calleeVa) : std::nullopt;
+  }
+  [[nodiscard]] std::vector<uint64_t> returnSitesOf(uint64_t calleeVa) const {
+    return returnSites ? returnSites(calleeVa) : std::vector<uint64_t>{};
   }
 };
 

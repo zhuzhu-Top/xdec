@@ -485,7 +485,8 @@ TypeDatabase::FieldPath TypeDatabase::fieldSearch(TypeId aggregate, uint64_t off
   return best;
 }
 
-Result<void> TypeDatabase::declareFunction(std::string_view name, TypeId functionTypeId) {
+Result<void> TypeDatabase::declareFunction(std::string_view name, TypeId functionTypeId,
+                                          std::string source) {
   const TypeEntry* entry = get(functionTypeId);
   if (entry == nullptr || entry->kind != TypeKind::Function) {
     return err(DiagCode::Internal,
@@ -495,6 +496,7 @@ Result<void> TypeDatabase::declareFunction(std::string_view name, TypeId functio
   declaration.name = std::string{name};
   declaration.type = functionTypeId;
   declaration.isFunction = true;
+  declaration.source = std::move(source);
   declarations_.insert_or_assign(declaration.name, std::move(declaration));
   return ok();
 }
@@ -893,6 +895,9 @@ json::Value TypeDatabase::toJson() const {
     item.set("name", name);
     item.set("type", static_cast<int64_t>(declaration.type.index()));
     item.set("function", declaration.isFunction);
+    if (!declaration.source.empty()) {
+      item.set("source", declaration.source);
+    }
     declarations.push_back(std::move(item));
   }
 
@@ -1012,6 +1017,7 @@ Result<TypeDatabase> TypeDatabase::fromJson(const json::Value& value) {
       declaration.name = item.stringAt("name").value_or("");
       declaration.type = TypeId{static_cast<uint32_t>(item.intAt("type").value_or(0))};
       declaration.isFunction = item.boolAt("function").value_or(false);
+      declaration.source = item.stringAt("source").value_or("");
       if (declaration.name.empty()) {
         continue;
       }
@@ -1171,7 +1177,7 @@ Result<void> TypeDatabase::merge(const TypeDatabase& other) {
       continue;
     }
     if (declaration.isFunction) {
-      XDEC_TRY_VOID(declareFunction(name, mapped));
+      XDEC_TRY_VOID(declareFunction(name, mapped, declaration.source));
     } else {
       XDEC_TRY_VOID(declareGlobal(name, mapped));
     }

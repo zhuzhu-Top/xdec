@@ -36,7 +36,7 @@
 | `classes` | `xdec dex classes <apk\|dex> [--prefix P] [--grep G] [--native] [--limit N]` |
 | `methods` | `xdec dex methods <apk\|dex> [--class C] [--grep G] [--native] [--limit N]` |
 | `strings` | `xdec dex strings <apk\|dex> [--grep G] [--limit N]` |
-| `xrefs` | `xdec dex xrefs <apk\|dex> <string\|type\|method\|field\|extends\|impl> <target>` |
+| `xrefs` | `xdec dex xrefs <apk\|dex> <string\|type\|method\|field\|extends\|impl> [target] [--class C] [--fuzzy-class] [--ci] [--limit N]` (`method`/`field` accept `name --class C`, `Lcls;->name[(Args)Ret]`, `cls::name`, `cls.name`, or omit `target` with `--class C`; `type` scans `new-instance`/`check-cast`/`const-class` — use `method --class C` for static/JNI classes) |
 | `disasm` | `xdec dex disasm <apk\|dex> <class> <method>` |
 | `decompile` | `xdec dex decompile <apk\|dex> <class> [method] [--deep] [--dump-il]` |
 | `jni` | `xdec dex jni <apk> [--class C] [--abi arm64-v8a]` |

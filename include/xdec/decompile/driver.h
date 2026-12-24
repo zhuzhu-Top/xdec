@@ -83,6 +83,7 @@
 #include "xdec/support/result.h"
 
 namespace xdec::analysis {
+class CalleeContracts;
 class CallSiteFacts;
 class ExecutionCoverage;
 }
@@ -167,6 +168,10 @@ struct DriverOptions {
   /// Inter-procedural call-site facts (symbolic struct-field values & scalar
   /// arguments) extracted from a caller of this function. Must outlive the run.
   const analysis::CallSiteFacts* callSiteFacts = nullptr;
+  /// Contracts of the functions in this image (see analysis/abi_contract.h).
+  /// Null has the driver find them by lifting each callee it meets; set by the
+  /// driver itself on the runs it nests, so that they share what was found.
+  analysis::CalleeContracts* calleeContracts = nullptr;
   /// The image's symbol table, which is what connects an imported declaration
   /// to an address (see pass::Context::setNames). Unset binds nothing.
   pass::NameAt names;

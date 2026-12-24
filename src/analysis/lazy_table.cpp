@@ -8,6 +8,7 @@
 #include <set>
 #include <unordered_map>
 
+#include "xdec/analysis/abi.h"
 #include "xdec/il/interp.h"
 #include "xdec/spec/lift.h"
 
@@ -155,12 +156,12 @@ class StaticOverlayMemory final : public il::ExecMemoryBackend {
   }
   il::Function& fn = *it->second;
   const spec::LiftRange initFence{entryVa > 0x4000 ? entryVa - 0x4000 : 0, entryVa + 0x10000};
-  const il::RegisterFile& rf = fn.registers();
 
   il::Interpreter interp(fn, mem);
-  const il::RegId spReg = rf.find("sp");
-  const il::RegId lrReg = rf.find("x30");
-  const il::RegId x0Reg = rf.find("x0");
+  const AbiSpec abi = AbiSpec::defaultFor(fn);
+  const il::RegId spReg = abi.stackPointer;
+  const il::RegId lrReg = abi.linkRegister;
+  const il::RegId x0Reg = abi.intRetRegs.empty() ? il::RegId{} : abi.intRetRegs.front();
   if (!spReg.valid() || !x0Reg.valid()) {
     return false;
   }
@@ -169,8 +170,8 @@ class StaticOverlayMemory final : public il::ExecMemoryBackend {
     interp.writeRegister(lrReg, il::ConcreteValue{kReturnSentinel, 0});
   }
   std::array<il::RegId, 8> xArgIds{};
-  for (unsigned r = 0; r < 8; ++r) {
-    xArgIds[r] = rf.find("x" + std::to_string(r));
+  for (unsigned r = 0; r < 8 && r < abi.intArgRegs.size(); ++r) {
+    xArgIds[r] = abi.intArgRegs[r];
     if (xArgIds[r].valid()) {
       interp.writeRegister(xArgIds[r], il::ConcreteValue{argRegs[r], 0});
     }

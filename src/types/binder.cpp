@@ -26,6 +26,7 @@ const Binding& TypeBinder::forName(std::string_view name) const {
     binding.name = declaration->name;
     binding.type = declaration->type;
     binding.isFunction = declaration->isFunction;
+    binding.source = declaration->source;
   }
   return byName_.emplace(std::string{name}, std::move(binding)).first->second;
 }

@@ -54,7 +54,8 @@ constexpr std::size_t kMaxLeafNonNopOps = 48;
 /// helper whose EntryReg leaves are all ABI arguments.
 [[nodiscard]] bool isEligibleLeafHelper(const il::Function& callee,
                                         const analysis::AbiSpec& abi,
-                                        std::size_t& maxArgIdxOut) {
+                                        std::size_t& maxArgIdxOut,
+                                        bool& usesAnyArgOut) {
   if (callee.blockCount() != 1) {
     return false;
   }
@@ -131,10 +132,11 @@ constexpr std::size_t kMaxLeafNonNopOps = 48;
       return false;
     }
   }
-  if (!hasEffectOrReturn || nonNopOps == 0) {
+  if (!hasEffectOrReturn || (retOps.empty() && nonNopOps == 0)) {
     return false;
   }
   maxArgIdxOut = anyArg ? maxArgIdx : 0;
+  usesAnyArgOut = anyArg;
   return true;
 }
 
@@ -346,7 +348,8 @@ bool tryInlineLeafHelpers(il::Function& function, const spec::SpecEngine& engine
 
         if (auto lifted = decompile(engine, reader, site.calleeVa, registry, leafOpts)) {
           std::size_t maxArg = 0;
-          if (isEligibleLeafHelper(*lifted->function, abi, maxArg)) {
+          bool usesAnyArg = false;
+          if (isEligibleLeafHelper(*lifted->function, abi, maxArg, usesAnyArg)) {
             cached = std::move(lifted->function);
           }
         }
@@ -424,21 +427,12 @@ bool tryInlineLeafHelpers(il::Function& function, const spec::SpecEngine& engine
 
     // Dry-run check: make sure every EntryReg index is within `argExprs.size()`.
     std::size_t maxArgNeeded = 0;
-    if (!isEligibleLeafHelper(*callee, abi, maxArgNeeded)) {
+    bool usesAnyArg = false;
+    if (!isEligibleLeafHelper(*callee, abi, maxArgNeeded, usesAnyArg)) {
       continue;
     }
-    if (argExprs.size() <= maxArgNeeded) {
-      // Check whether any EntryReg is actually used.
-      bool usesAnyArg = false;
-      for (const il::ExprId eid : callee->exprHandles()) {
-        if (callee->expr(eid).op == il::ExprOp::EntryReg) {
-          usesAnyArg = true;
-          break;
-        }
-      }
-      if (usesAnyArg) {
-        continue;
-      }
+    if (usesAnyArg && argExprs.size() <= maxArgNeeded) {
+      continue;
     }
 
     // Temporarily detach the block terminator so `appendLoad`/`appendStore`

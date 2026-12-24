@@ -326,13 +326,14 @@
       "name": "eval_sign_extend_chain",
       "category": "signed",
       "source": "int32_t eval_sign_extend_chain(int32_t x)",
+      "comment": "The one parameter whose source width the machine code does not carry. The body is `sxth w8, w0` and never looks at the other half of w0, so f(int32_t) with a cast and f(int16_t) compile to the same instructions, and AAPCS64 leaves the bits above a 16-bit argument unspecified, so the narrower declaration claims nothing false. A caller passing an int32_t converts it on the way in, which is exactly what the sxth does. 16 is therefore what the evidence supports; behaviour_gate.py checks the values, sign included.",
       "expect": {
         "min_ifs": 1,
         "max_gotos": 2,
         "signature": {
           "return": "32",
           "params": [
-            "32"
+            "16"
           ]
         }
       }
@@ -376,10 +377,10 @@
       "name": "eval_early_return",
       "category": "control",
       "source": "int32_t eval_early_return(int32_t* ok, int32_t code)",
-      "comment": "Two of the three guards end the same way, so the compiler emitted one shared tail and there is a single block with two predecessors. One goto to it is the faithful reading: xdec emits every block exactly once, which is what lets the output be checked against a disassembler, and buying a goto back by duplicating the tail would give that up.",
+      "comment": "The source has three guards; the output has two conditions, and they are equivalent. `code == 0` stores 0 and returns 0, `code < 0` stores 0 and returns code, and since code is 0 in the first of those both are `*ok = 0; return code`. The compiler shares that tail, and the emitter reaches it by the complement: code != 0 and the sign bit clear, that is code > 0, is the only way to `*ok = 1; return code * 2`. Merging the two guards is also what removed the goto this case used to allow. behaviour_gate.py runs it on both sides of zero, INT_MIN and a null ok.",
       "expect": {
-        "min_ifs": 3,
-        "max_gotos": 1,
+        "min_ifs": 2,
+        "max_gotos": 0,
         "entry_first": true,
         "signature": {
           "return": "32",
@@ -676,11 +677,11 @@
       "name": "eval_svc_unknown",
       "category": "syscall",
       "source": "long eval_svc_unknown(long a0) -- svc #0, x8=9999",
-      "comment": "A number no kernel defines. The number is printed and nothing is invented; the six raw registers stay, because with an unknown callee any of them might be an argument, and that is also why the recovered signature has six parameters rather than the source's one.",
+      "comment": "A number no kernel defines. The number is printed (0x270f is 9999; every constant is emitted in hex) and nothing is invented; the six raw registers stay, because with an unknown callee any of them might be an argument, and that is also why the recovered signature has six parameters rather than the source's one.",
       "expect": {
         "max_svc_intrinsics": 0,
         "patterns": [
-          "__xdec_syscall(9999"
+          "__xdec_syscall(0x270f, arg1,"
         ]
       }
     },
@@ -688,12 +689,12 @@
       "name": "eval_svc_nr_from_arg",
       "category": "syscall",
       "source": "long eval_svc_nr_from_arg(long nr, long a0) -- svc #0, x8 from a parameter",
-      "comment": "The number is this function's argument, so it cannot be known from the function alone. What must survive is that the instruction is still recognised as a syscall and the expression that produced the number is still printed -- degrading, not guessing.",
+      "comment": "The number is this function's argument, so it cannot be known from the function alone. What must survive is that the instruction is still recognised as a syscall and the expression that produced the number is still printed -- degrading, not guessing. That expression is arg1, in the number's position, followed by the source's a0; the comment above the call is what says it was x8 and not a constant.",
       "expect": {
         "max_svc_intrinsics": 0,
         "patterns": [
-          "__xdec_syscall(",
-          "/* x8 */"
+          "/* syscall number (x8) is not a constant here",
+          "__xdec_syscall(arg1, arg2,"
         ]
       }
     },
@@ -848,13 +849,15 @@
       "name": "eval_tailcall_table",
       "category": "tailcall",
       "source": "int32_t eval_tailcall_table(const EvalTailOp* ops, int32_t index, int32_t a, int32_t b) -- returns ops[index](a, b)",
-      "comment": "A tail call through a pointer read out of an array the caller passed. `-O1` emits `ldr x4,[x0,index,lsl#3]; br x4`, which is the jump-table shape with the base in a register instead of in the instruction stream -- and that difference is the whole decision: nothing in this image says what is in the caller's array, so the branch leaves. Before recover-tailcall this failed the decompilation outright. Without a declaration the call keeps only the argument registers the caller set up or reads as its own parameters (passes/vars.h); eval_types_fn_ptr is where a header cuts it to the exact arity.",
+      "comment": "A tail call through a pointer read out of an array the caller passed. `-O1` emits `ldr x4,[x0,index,lsl#3]; br x4`, which is the jump-table shape with the base in a register instead of in the instruction stream -- and that difference is the whole decision: nothing in this image says what is in the caller's array, so the branch leaves. What is held to is that the slot is ops[index] with the index scaled by eight (behaviour_gate.py checks the sign extension, with negative indices), that it is called with a and b first, and that its result is returned. Before recover-tailcall this failed the decompilation outright. Without a declaration the call keeps only the argument registers the caller set up or reads as its own parameters (passes/vars.h); eval_types_fn_ptr is where a header cuts it to the exact arity.",
       "expect": {
         "max_gotos": 0,
         "needs_return": true,
         "patterns": [
-          "tail call",
-          "return t"
+          "/* tailcall"
+        ],
+        "match_patterns": [
+          "return \\(.*\\*\\(arg1 \\+ \\(arg2 << 0x3\\)\\)\\)\\(arg3, arg4\\b"
         ]
       }
     },
@@ -862,13 +865,12 @@
       "name": "eval_tailcall_import",
       "category": "tailcall",
       "source": "ssize_t eval_tailcall_import(int32_t fd, const void* buf, size_t n) -- returns write(fd, buf, n)",
-      "comment": "A tail call to another module: `b write@plt`, and the stub's own `br x17` through the GOT. The loader's account of that slot is the evidence, and the import name is what a reader needs. This used to emit two blocks under the same label and C that did not compile, because the value set read the unrelocated slot and 'resolved' the branch into the stub it was already in.",
+      "comment": "A tail call to another module: `b write@plt`, and the stub's own `br x17` through the GOT. The loader's account of that slot is the evidence, and the import name is what a reader needs: a call to write with the three arguments in order, returned, and no GOT slot in sight. This used to emit two blocks under the same label and C that did not compile, because the value set read the unrelocated slot and 'resolved' the branch into the stub it was already in.",
       "expect": {
         "max_gotos": 0,
         "needs_return": true,
-        "patterns": [
-          "tail call",
-          "ptr_write"
+        "match_patterns": [
+          "return write\\(arg1, arg2, arg3\\);"
         ],
         "forbid_patterns": [
           "L_0x[0-9a-f]+:[\\s\\S]*L_0x[0-9a-f]+:"
@@ -1039,11 +1041,12 @@
       "category": "env",
       "modes": ["baseline"],
       "source": "int32_t eval_env_gettimeofday(void) -- gettimeofday(&tv, NULL)",
+      "comment": "The local is declared as the struct itself, so its address needs no cast; what is checked is that the local the call receives is the one declared with that type.",
       "expect": {
         "max_gotos": 0,
         "max_plt_sub_calls": 0,
         "patterns": ["gettimeofday("],
-        "type_spelling": ["struct timeval*"],
+        "match_patterns": ["struct timeval (var_\\w+);[\\s\\S]*\\bgettimeofday\\(&\\1, 0x0\\)"],
         "forbid_patterns": ["\\bsub_[0-9a-f]+\\("],
         "signature": { "return": "32", "params": [] }
       }
@@ -1053,11 +1056,12 @@
       "category": "env",
       "modes": ["baseline"],
       "source": "int32_t eval_env_clock_gettime(void) -- clock_gettime(CLOCK_REALTIME, &ts)",
+      "comment": "The local is declared as the struct itself, so its address needs no cast; what is checked is that the local the call receives is the one declared with that type.",
       "expect": {
         "max_gotos": 0,
         "max_plt_sub_calls": 0,
         "patterns": ["clock_gettime("],
-        "type_spelling": ["struct timespec*"],
+        "match_patterns": ["struct timespec (var_\\w+);[\\s\\S]*\\bclock_gettime\\(0x0, &\\1\\)"],
         "forbid_patterns": ["\\bsub_[0-9a-f]+\\("],
         "signature": { "return": "32", "params": [] }
       }
@@ -1093,11 +1097,12 @@
       "category": "env",
       "modes": ["baseline"],
       "source": "int32_t eval_env_nanosleep(void) -- nanosleep(&req, NULL)",
+      "comment": "The local is declared as the struct itself, so its address needs no cast; what is checked is that the local the call receives is the one declared with that type.",
       "expect": {
         "max_gotos": 0,
         "max_plt_sub_calls": 0,
         "patterns": ["nanosleep("],
-        "type_spelling": ["struct timespec*"],
+        "match_patterns": ["struct timespec (var_\\w+);[\\s\\S]*\\bnanosleep\\(&\\1, 0x0\\)"],
         "forbid_patterns": ["\\bsub_[0-9a-f]+\\("],
         "signature": { "return": "32", "params": [] }
       }
@@ -1211,14 +1216,15 @@
       "name": "eval_env_dlsym",
       "category": "env",
       "modes": ["baseline"],
-      "source": "int32_t eval_env_dlsym(void) -- dlopen then dlsym(handle, \"__android_log_print\")",
+      "source": "int32_t eval_env_dlsym(void) -- -1 if dlopen fails, else dlsym(handle, \"__android_log_print\") != NULL",
+      "comment": "Three results: -1, 0 and 1. The comparison on its own would fit in a bool, the -1 does not, and a uint8_t that returns 0xffffffff hands its caller 255.",
       "expect": {
         "max_gotos": 0,
         "min_ifs": 1,
         "max_plt_sub_calls": 0,
         "patterns": ["dlopen(", "dlsym("],
         "forbid_patterns": ["\\bsub_[0-9a-f]+\\("],
-        "signature": { "return": "8", "params": [] }
+        "signature": { "return": "32", "params": [] }
       }
     },
     {
@@ -1397,7 +1403,7 @@
         "max_plt_sub_calls": 0,
         "patterns": ["strlen("],
         "forbid_patterns": ["\\bsub_[0-9a-f]+\\("],
-        "signature": { "return": "8", "params": ["64"] }
+        "signature": { "return": "8", "params": ["ptr"] }
       }
     },
     {
@@ -1410,7 +1416,7 @@
         "max_plt_sub_calls": 0,
         "patterns": ["memcpy("],
         "forbid_patterns": ["\\bsub_[0-9a-f]+\\("],
-        "signature": { "return": "32", "params": ["64", "64", "64"] }
+        "signature": { "return": "32", "params": ["ptr", "ptr", "64"] }
       }
     },
     {
@@ -1423,7 +1429,7 @@
         "max_plt_sub_calls": 0,
         "patterns": ["strcmp("],
         "forbid_patterns": ["\\bsub_[0-9a-f]+\\("],
-        "signature": { "return": "8", "params": ["64", "64"] }
+        "signature": { "return": "8", "params": ["ptr", "ptr"] }
       }
     },
     {
@@ -1446,9 +1452,9 @@
       "category": "jni",
       "modes": ["baseline"],
       "source": "jclass eval_jni_find_class(JNIEnv* env, const char* name) -- (*env)->FindClass(env, name)",
-      "comment": "The JNIEnv vtable call every native library's JNI_OnLoad makes first. android-ndk.hdecl carries the real jni.h table (frozen since 1.2), so the two loads this compiles to -- env's vtable pointer, then the vtable's slot 6 -- must show the real offset, 0x30, not a value invented for this corpus. Naming the call FindClass(...) itself needs the case's own signature, which zero-CLI baseline cannot supply (see docs/10-import-resolution.md); what this and its seven siblings pin is the offset math and the indirect-call recognition underneath that name.",
+      "comment": "The JNIEnv vtable call every native library's JNI_OnLoad makes first. android-ndk.hdecl carries the real jni.h table (frozen since 1.2), so the two loads this compiles to -- env's vtable pointer, then the vtable's slot 6 -- must show the real offset, 0x30, not a value invented for this corpus. Naming the call FindClass(...) itself needs the case's own signature, which zero-CLI baseline cannot supply (see docs/10-import-resolution.md); what this and its seven siblings pin is what lies underneath that name: a call through the pointer loaded from [[env] + slot], passing env and then the source's own arguments in order. The registers after those are passed too, because without a prototype nothing says the callee ignores them.",
       "expect": {
-        "patterns": ["+ 0x30)", "indirect call:"],
+        "match_patterns": ["\\*\\(\\*arg1 \\+ 0x30\\)\\)\\(arg1, arg2\\b"],
         "forbid_patterns": ["\\bsub_[0-9a-f]+\\("]
       }
     },
@@ -1459,7 +1465,7 @@
       "source": "jclass eval_jni_get_object_class(JNIEnv* env, jobject obj) -- (*env)->GetObjectClass(env, obj)",
       "comment": "Slot 31, 0xf8 -- the call every method that only has a jobject (no class handle yet) makes before it can look anything up on it.",
       "expect": {
-        "patterns": ["+ 0xf8)", "indirect call:"],
+        "match_patterns": ["\\*\\(\\*arg1 \\+ 0xf8\\)\\)\\(arg1, arg2\\b"],
         "forbid_patterns": ["\\bsub_[0-9a-f]+\\("]
       }
     },
@@ -1468,9 +1474,9 @@
       "category": "jni",
       "modes": ["baseline"],
       "source": "jmethodID eval_jni_get_method_id(JNIEnv* env, jclass clazz, const char* name, const char* sig) -- (*env)->GetMethodID(env, clazz, name, sig)",
-      "comment": "Slot 33, 0x108 -- four real arguments, so this is also the arity check: nothing here is a variadic call, and none of the eight registers may be dropped or invented.",
+      "comment": "Slot 33, 0x108 -- four real arguments, the most in this group, so this is the check that none of them is dropped or reordered.",
       "expect": {
-        "patterns": ["+ 0x108)", "indirect call:"],
+        "match_patterns": ["\\*\\(\\*arg1 \\+ 0x108\\)\\)\\(arg1, arg2, arg3, arg4\\b"],
         "forbid_patterns": ["\\bsub_[0-9a-f]+\\("]
       }
     },
@@ -1481,7 +1487,7 @@
       "source": "jobject eval_jni_call_object_method(JNIEnv* env, jobject obj, jmethodID methodID) -- (*env)->CallObjectMethod(env, obj, methodID)",
       "comment": "Slot 34, 0x110, immediately after GetMethodID's slot -- the pair every reflective call site uses back to back, so a wrong offset on either one would put them one call apart from where GetMethodID landed.",
       "expect": {
-        "patterns": ["+ 0x110)", "indirect call:"],
+        "match_patterns": ["\\*\\(\\*arg1 \\+ 0x110\\)\\)\\(arg1, arg2, arg3\\b"],
         "forbid_patterns": ["\\bsub_[0-9a-f]+\\("]
       }
     },
@@ -1492,7 +1498,7 @@
       "source": "jint eval_jni_call_int_method(JNIEnv* env, jobject obj, jmethodID methodID) -- (*env)->CallIntMethod(env, obj, methodID)",
       "comment": "Slot 49, 0x188 -- fifteen slots past CallObjectMethod, the same family with a different result width, and the one case in this group whose post-call comparison survives on its own (an int comparison, not a pointer identity) rather than needing the all-ones sentinel.",
       "expect": {
-        "patterns": ["+ 0x188)", "indirect call:"],
+        "match_patterns": ["\\*\\(\\*arg1 \\+ 0x188\\)\\)\\(arg1, arg2, arg3\\b"],
         "forbid_patterns": ["\\bsub_[0-9a-f]+\\("]
       }
     },
@@ -1503,7 +1509,7 @@
       "source": "jstring eval_jni_new_string_utf(JNIEnv* env, const char* bytes) -- (*env)->NewStringUTF(env, bytes)",
       "comment": "Slot 167, 0x538 -- the widest gap in this group's padding (117 slots), the check that a long run of unnamed members does not throw off the count for everything declared after it.",
       "expect": {
-        "patterns": ["+ 0x538)", "indirect call:"],
+        "match_patterns": ["\\*\\(\\*arg1 \\+ 0x538\\)\\)\\(arg1, arg2\\b"],
         "forbid_patterns": ["\\bsub_[0-9a-f]+\\("]
       }
     },
@@ -1514,7 +1520,7 @@
       "source": "jint eval_jni_register_natives(JNIEnv* env, jclass clazz, const JNINativeMethod* methods, jint n) -- (*env)->RegisterNatives(env, clazz, methods, n)",
       "comment": "Slot 215, 0x6b8 -- the call that binds native functions to Java method names explicitly, bypassing the export-table lookup JNI_OnLoad's implicit registration would otherwise need; a common anti-static-analysis move on its own.",
       "expect": {
-        "patterns": ["+ 0x6b8)", "indirect call:"],
+        "match_patterns": ["\\*\\(\\*arg1 \\+ 0x6b8\\)\\)\\(arg1, arg2, arg3, arg4\\b"],
         "forbid_patterns": ["\\bsub_[0-9a-f]+\\("]
       }
     },
@@ -1523,10 +1529,403 @@
       "category": "jni",
       "modes": ["baseline"],
       "source": "jboolean eval_jni_exception_check(JNIEnv* env) -- (*env)->ExceptionCheck(env)",
-      "comment": "Slot 228, 0x720 -- no arguments past env, the same arity-zero trim eval_svc_getpid checks for a syscall, here for a vtable call instead.",
+      "comment": "Slot 228, 0x720 -- no arguments past env. A syscall with none prints an empty list (eval_svc_getpid) because the table gives its arity; a vtable slot has no such table in baseline, so x1..x7 stay on the call and only env's place is checked.",
       "expect": {
-        "patterns": ["+ 0x720)", "indirect call:"],
+        "match_patterns": ["\\*\\(\\*arg1 \\+ 0x720\\)\\)\\(arg1\\b"],
         "forbid_patterns": ["\\bsub_[0-9a-f]+\\("]
+      }
+    },
+    {
+      "name": "eval_abi_scale",
+      "category": "abi",
+      "source": "double eval_abi_scale(double x)",
+      "expect": {
+        "max_gotos": 0,
+        "signature": {
+          "return": "f64",
+          "params": [
+            "f64"
+          ]
+        }
+      }
+    },
+    {
+      "name": "eval_abi_scale_f",
+      "category": "abi",
+      "source": "float eval_abi_scale_f(float x)",
+      "expect": {
+        "max_gotos": 0,
+        "signature": {
+          "return": "f32",
+          "params": [
+            "f32"
+          ]
+        }
+      }
+    },
+    {
+      "name": "eval_abi_store_fp",
+      "category": "abi",
+      "source": "void eval_abi_store_fp(double* out, float x)",
+      "comment": "The code of a void function and of one returning the double it stored is the same, and its callers ignore the result either way. The return type is therefore not scored; what is scored is that nothing is lost.",
+      "expect": {
+        "max_gotos": 0,
+        "signature": {
+          "params": [
+            "ptr",
+            "f32"
+          ]
+        }
+      }
+    },
+    {
+      "name": "eval_abi_store_two",
+      "category": "abi",
+      "source": "void eval_abi_store_two(uint64_t* out, uint64_t a, uint64_t b)",
+      "comment": "As eval_abi_store_fp, for integers.",
+      "expect": {
+        "max_gotos": 0,
+        "signature": {
+          "params": [
+            "ptr",
+            "64",
+            "64"
+          ]
+        }
+      }
+    },
+    {
+      "name": "eval_abi_pair",
+      "category": "abi",
+      "source": "EvalPair eval_abi_pair(uint64_t a, uint64_t b) -- 16 bytes, returned in x0 and x1",
+      "expect": {
+        "max_gotos": 0,
+        "signature": {
+          "return": "128",
+          "params": [
+            "64",
+            "64"
+          ]
+        }
+      }
+    },
+    {
+      "name": "eval_abi_hfa2",
+      "category": "abi",
+      "source": "EvalHfa2 eval_abi_hfa2(double a, double b) -- returned in d0 and d1",
+      "expect": {
+        "max_gotos": 0,
+        "signature": {
+          "return": "hfa2_f64",
+          "params": [
+            "f64",
+            "f64"
+          ]
+        }
+      }
+    },
+    {
+      "name": "eval_abi_hfa4f",
+      "category": "abi",
+      "source": "EvalHfa4f eval_abi_hfa4f(float a, float b) -- returned in s0..s3",
+      "expect": {
+        "max_gotos": 0,
+        "signature": {
+          "return": "hfa4_f32",
+          "params": [
+            "f32",
+            "f32"
+          ]
+        }
+      }
+    },
+    {
+      "name": "eval_abi_store_and_count",
+      "category": "abi",
+      "source": "uint64_t eval_abi_store_and_count(double* out, double x, uint64_t n)",
+      "comment": "d0 holds a computed value at the return, and x0 holds the result.",
+      "expect": {
+        "max_gotos": 0,
+        "signature": {
+          "return": "64",
+          "params": [
+            "ptr",
+            "64",
+            "f64"
+          ]
+        }
+      }
+    },
+    {
+      "name": "eval_abi_fmadd_f",
+      "category": "abi",
+      "source": "float eval_abi_fmadd_f(float a, int32_t b, float c) -- fmaf(a, b, c)",
+      "comment": "A fused multiply-add rounds once. Printing it as a * b + c would be a different function.",
+      "expect": {
+        "max_gotos": 0,
+        "signature": {
+          "return": "f32",
+          "params": [
+            "32",
+            "f32",
+            "f32"
+          ]
+        }
+      }
+    },
+    {
+      "name": "eval_abi_fmadd",
+      "category": "abi",
+      "source": "double eval_abi_fmadd(double a, double b, double c) -- fma(a, b, c)",
+      "expect": {
+        "max_gotos": 0,
+        "signature": {
+          "return": "f64",
+          "params": [
+            "f64",
+            "f64",
+            "f64"
+          ]
+        }
+      }
+    },
+    {
+      "name": "eval_abi_fmsub",
+      "category": "abi",
+      "source": "double eval_abi_fmsub(double a, double b, double c) -- fma(-a, b, c)",
+      "expect": {
+        "max_gotos": 0,
+        "signature": {
+          "return": "f64",
+          "params": [
+            "f64",
+            "f64",
+            "f64"
+          ]
+        }
+      }
+    },
+    {
+      "name": "eval_abi_fnmadd",
+      "category": "abi",
+      "source": "double eval_abi_fnmadd(double a, double b, double c) -- -fma(a, b, c)",
+      "expect": {
+        "max_gotos": 0,
+        "signature": {
+          "return": "f64",
+          "params": [
+            "f64",
+            "f64",
+            "f64"
+          ]
+        }
+      }
+    },
+    {
+      "name": "eval_abi_fnmsub_f",
+      "category": "abi",
+      "source": "float eval_abi_fnmsub_f(float a, float b, float c) -- fmaf(a, b, -c)",
+      "expect": {
+        "max_gotos": 0,
+        "signature": {
+          "return": "f32",
+          "params": [
+            "f32",
+            "f32",
+            "f32"
+          ]
+        }
+      }
+    },
+    {
+      "name": "eval_abi_max",
+      "category": "abi",
+      "source": "double eval_abi_max(double a, double b)",
+      "expect": {
+        "max_gotos": 0,
+        "signature": {
+          "return": "f64",
+          "params": [
+            "f64",
+            "f64"
+          ]
+        }
+      }
+    },
+    {
+      "name": "eval_abi_compare",
+      "category": "abi",
+      "source": "int32_t eval_abi_compare(float a, float b)",
+      "expect": {
+        "max_gotos": 0,
+        "signature": {
+          "return": "32",
+          "params": [
+            "f32",
+            "f32"
+          ]
+        }
+      }
+    },
+    {
+      "name": "eval_abi_mixed_args",
+      "category": "abi",
+      "source": "double eval_abi_mixed_args(const int32_t* p, double x, int64_t i, float y)",
+      "comment": "Each register file numbers its own arguments; how the two interleave in the source is not recoverable, so integers are listed first.",
+      "expect": {
+        "max_gotos": 0,
+        "signature": {
+          "return": "f64",
+          "params": [
+            "ptr",
+            "64",
+            "f64",
+            "f32"
+          ]
+        }
+      }
+    },
+    {
+      "name": "eval_abi_passthrough",
+      "category": "abi",
+      "source": "double eval_abi_passthrough(double x, int32_t* out) -- eval_abi_scale(x), then *out = 7",
+      "comment": "No instruction mentions x or the result. That x is an argument, and that d0 is returned, both follow from the callee.",
+      "expect": {
+        "max_gotos": 0,
+        "signature": {
+          "return": "f64",
+          "params": [
+            "ptr",
+            "f64"
+          ]
+        }
+      }
+    },
+    {
+      "name": "eval_abi_result_kept",
+      "category": "abi",
+      "source": "double eval_abi_result_kept(double x, double* out, float y)",
+      "comment": "The result is the first call's, carried across the second.",
+      "expect": {
+        "max_gotos": 0,
+        "signature": {
+          "return": "f64",
+          "params": [
+            "ptr",
+            "f64",
+            "f32"
+          ]
+        }
+      }
+    },
+    {
+      "name": "eval_abi_pair_forward",
+      "category": "abi",
+      "source": "EvalPair eval_abi_pair_forward(uint64_t a, uint64_t b, int32_t* out) -- eval_abi_pair(b, a), then *out = 7",
+      "comment": "Neither half of the callee's result is mentioned after the call, and both are returned.",
+      "expect": {
+        "max_gotos": 0,
+        "signature": {
+          "return": "128",
+          "params": [
+            "64",
+            "64",
+            "ptr"
+          ]
+        }
+      }
+    },
+    {
+      "name": "eval_abi_hfa2_forward",
+      "category": "abi",
+      "source": "EvalHfa2 eval_abi_hfa2_forward(double a, double b, int32_t* out)",
+      "expect": {
+        "max_gotos": 0,
+        "signature": {
+          "return": "hfa2_f64",
+          "params": [
+            "ptr",
+            "f64",
+            "f64"
+          ]
+        }
+      }
+    },
+    {
+      "name": "eval_abi_hfa2_use",
+      "category": "abi",
+      "source": "double eval_abi_hfa2_use(double a, double b)",
+      "expect": {
+        "max_gotos": 0,
+        "signature": {
+          "return": "f64",
+          "params": [
+            "f64",
+            "f64"
+          ]
+        }
+      }
+    },
+    {
+      "name": "eval_abi_hfa4f_use",
+      "category": "abi",
+      "source": "float eval_abi_hfa4f_use(float a, float b)",
+      "expect": {
+        "max_gotos": 0,
+        "signature": {
+          "return": "f32",
+          "params": [
+            "f32",
+            "f32"
+          ]
+        }
+      }
+    },
+    {
+      "name": "eval_abi_pair_use",
+      "category": "abi",
+      "source": "uint64_t eval_abi_pair_use(uint64_t a, uint64_t b)",
+      "expect": {
+        "max_gotos": 0,
+        "signature": {
+          "return": "64",
+          "params": [
+            "64",
+            "64"
+          ]
+        }
+      }
+    },
+    {
+      "name": "eval_abi_void_calls",
+      "category": "abi",
+      "source": "uint64_t eval_abi_void_calls(uint64_t* out, uint64_t a, double* d, float x)",
+      "expect": {
+        "max_gotos": 0,
+        "signature": {
+          "return": "64",
+          "params": [
+            "ptr",
+            "64",
+            "ptr",
+            "f32"
+          ]
+        }
+      }
+    },
+    {
+      "name": "eval_abi_scale_f_use",
+      "category": "abi",
+      "source": "float eval_abi_scale_f_use(float a, float b)",
+      "expect": {
+        "max_gotos": 0,
+        "signature": {
+          "return": "f32",
+          "params": [
+            "f32",
+            "f32"
+          ]
+        }
       }
     }
   ]

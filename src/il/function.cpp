@@ -136,6 +136,17 @@ ExprId Function::concat(Type type, ExprId high, ExprId low) {
   return intern(expr);
 }
 
+ExprId Function::ternary(ExprOp op, ExprId first, ExprId second, ExprId third) {
+  Expr expr;
+  expr.op = op;
+  expr.type = exprs_[first].type;
+  expr.operandCount = 3;
+  expr.operands[0] = first;
+  expr.operands[1] = second;
+  expr.operands[2] = third;
+  return intern(expr);
+}
+
 ExprId Function::select(ExprId condition, ExprId ifTrue, ExprId ifFalse) {
   Expr expr;
   expr.op = ExprOp::Select;
@@ -599,6 +610,61 @@ std::optional<Function::CallFpArg> Function::callFpArg(OpId opId, unsigned slot)
     return std::nullopt;
   }
   return it->second[slot];
+}
+
+bool Function::hasCallFpArgs(OpId opId) const {
+  const auto it = callFpArgs_.find(opId.index());
+  if (it == callFpArgs_.end()) {
+    return false;
+  }
+  for (const CallFpArg& arg : it->second) {
+    if (arg.value.valid()) {
+      return true;
+    }
+  }
+  return false;
+}
+
+void Function::setCallArgsRead(OpId opId, unsigned count) {
+  XDEC_ASSERT(ops_.contains(opId), "op handle out of range");
+  callArgsRead_[opId.index()] = count;
+}
+
+unsigned Function::callArgsRead(OpId opId) const {
+  const auto it = callArgsRead_.find(opId.index());
+  return it == callArgsRead_.end() ? 0 : it->second;
+}
+
+void Function::setCallPointerArg(OpId opId, unsigned slot, PointerUse use) {
+  XDEC_ASSERT(ops_.contains(opId), "op handle out of range");
+  XDEC_ASSERT(slot < 8, "integer argument slot out of range");
+  callPointerArgs_[opId.index()][slot] = use;
+}
+
+PointerUse Function::callPointerArg(OpId opId, unsigned slot) const {
+  const auto it = callPointerArgs_.find(opId.index());
+  return it == callPointerArgs_.end() || slot >= 8 ? PointerUse{} : it->second[slot];
+}
+
+void Function::addWriteTraits(OpId opId, uint8_t traits) {
+  XDEC_ASSERT(ops_.contains(opId), "op handle out of range");
+  if (traits != 0) {
+    writeTraits_[opId.index()] |= traits;
+  }
+}
+
+uint8_t Function::writeTraits(OpId opId) const {
+  const auto it = writeTraits_.find(opId.index());
+  return it == writeTraits_.end() ? uint8_t{0} : it->second;
+}
+
+void Function::setOpResultType(OpId opId, Type type) {
+  XDEC_ASSERT(ops_.contains(opId), "op handle out of range");
+  Op& o = ops_[opId];
+  o.type = type;
+  if (o.result.valid()) {
+    values_[o.result].type = type;
+  }
 }
 
 // ---------------------------------------------------------------------------

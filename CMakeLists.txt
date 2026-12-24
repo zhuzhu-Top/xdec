@@ -42,6 +42,13 @@ if(XDEC_BUILD_TOOLS)
   add_subdirectory(src/tools)
 endif()
 
+if(XDEC_BUILD_FUZZERS)
+  if(NOT XDEC_BUILD_DECOMPILE)
+    message(FATAL_ERROR "XDEC_BUILD_FUZZERS requires XDEC_BUILD_DECOMPILE")
+  endif()
+  add_subdirectory(fuzz)
+endif()
+
 if(XDEC_BUILD_TESTS)
   enable_testing()
   add_subdirectory(tests)
@@ -52,3 +59,4 @@ message(STATUS "  compiler   : ${CMAKE_CXX_COMPILER_ID} ${CMAKE_CXX_COMPILER_VER
 message(STATUS "  build type : ${CMAKE_BUILD_TYPE}")
 message(STATUS "  tests      : ${XDEC_BUILD_TESTS}")
 message(STATUS "  sanitizers : ${XDEC_SANITIZERS}")
+message(STATUS "  fuzzers    : ${XDEC_BUILD_FUZZERS} (libFuzzer: ${XDEC_LIBFUZZER})")

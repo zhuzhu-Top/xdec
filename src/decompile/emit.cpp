@@ -104,8 +104,10 @@ RenderToCResult renderToC(const il::Function& function, const DecompileToCOption
       [&]() -> const analysis::PostDominators& { return cache.postDominators(); });
   const std::vector<analysis::NaturalLoop>& loops = timed(
       "loops", [&]() -> const std::vector<analysis::NaturalLoop>& { return cache.loops(); });
+  emit::StructureOptions structureOptions = options.structure;
+  structureOptions.image = options.emit.imageReader;
   emit::StructuredFunction structured = timed("structure", [&] {
-    return emit::structureFunction(function, dominators, postDominators, loops, options.structure);
+    return emit::structureFunction(function, dominators, postDominators, loops, structureOptions);
   });
   report.labeledBlockCount = structured.labeled.size();
 

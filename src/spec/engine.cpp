@@ -180,14 +180,21 @@ class Interpreter {
   [[nodiscard]] bool building() const noexcept { return site_ != nullptr; }
 
   /// The type a call's result value carries: the width of the architecture's
-  /// result register (x0 by the usual name), or void when the register file
-  /// has no such name — calls then define nothing, the pre-SSA shape.
+  /// primary return register, or void when the register file has none.
   [[nodiscard]] Type callResultType() const {
     if (!building()) {
       return Type::voidType();
     }
-    if (const il::RegId x0 = function().registers().find("x0"); x0.valid()) {
-      return function().registers()[function().registers().rootOf(x0)].type();
+    const auto& rf = function().registers();
+    const char* primaryRet = nullptr;
+    switch (function().arch()) {
+      case Arch::AArch64: primaryRet = "x0"; break;
+      case Arch::RiscV64: primaryRet = "x10"; break;
+      case Arch::X86_64:  primaryRet = "rax"; break;
+      default:            primaryRet = "x0"; break;
+    }
+    if (const il::RegId ret = rf.find(primaryRet); ret.valid()) {
+      return rf[rf.rootOf(ret)].type();
     }
     return Type::voidType();
   }
@@ -463,6 +470,12 @@ class Interpreter {
       case Opcode::ExprBinary:
         slot(base, insn.dest).expr = fn.binary(static_cast<ExprOp>(insn.aux),
                                                exprAt(base, insn.a), exprAt(base, insn.b));
+        return true;
+
+      case Opcode::ExprTernary:
+        slot(base, insn.dest).expr =
+            fn.ternary(static_cast<ExprOp>(insn.aux), exprAt(base, insn.a),
+                       exprAt(base, insn.b), exprAt(base, insn.c));
         return true;
 
       case Opcode::Cast: {

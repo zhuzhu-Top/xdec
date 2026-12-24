@@ -131,7 +131,8 @@ flagbit(flags, bit)                        // bit ∈ 0..3 对应 n z c v
 **浮点**
 
 ```
-fadd fsub fmul fdiv (a, b)     fneg fabs fsqrt (a)
+fadd fsub fmul fdiv (a, b)     fneg fabs fsqrt fceil (a)
+fmuladd (a, b, c)              // a * b + c, rounded once
 fcmp_eq fcmp_lt fcmp_le fcmp_uno (a, b) -> bits(1)
 inttofp_s(e, w)  inttofp_u(e, w)  fptoint_s(e, w)  fptoint_u(e, w)  fpconvert(e, w)
 ```

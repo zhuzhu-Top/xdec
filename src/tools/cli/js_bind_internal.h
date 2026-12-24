@@ -25,6 +25,10 @@ namespace xdec::cli::js {
 [[nodiscard]] JSValue makeUint8Array(JSContext* ctx, const uint8_t* data, std::size_t len);
 [[nodiscard]] std::string formatJsValue(JSContext* ctx, JSValueConst val);
 
+/// Throws a normal catchable JS `Error` (unlike QuickJS's `JS_ThrowInternalError`,
+/// which sets `is_uncatchable_error` and bypasses `try`/`catch`).
+[[nodiscard]] JSValue throwError(JSContext* ctx, std::string_view message);
+
 /// Case-insensitive substring or glob (`*`, `?`) filter.
 [[nodiscard]] bool globMatchCI(std::string_view pattern, std::string_view text) noexcept;
 

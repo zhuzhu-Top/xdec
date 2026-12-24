@@ -3,8 +3,10 @@
 // check it is reported".
 #include <catch2/catch_test_macros.hpp>
 
+#include <initializer_list>
 #include <string>
 #include <utility>
+#include <vector>
 
 #include "il/il_test_support.h"
 #include "xdec/il/function.h"
@@ -276,6 +278,31 @@ TEST_CASE("type violations are caught", "[il][verify]") {
     function.rebuildEdges();
     CHECK(verify(function).ok());
   }
+}
+
+TEST_CASE("a returned aggregate is whole float lanes of one type", "[il][verify]") {
+  Function function{xdec::Arch::AArch64, arm64Registers(), 0x1000};
+  const BlockId block = function.createBlock(0x1000);
+  function.block(block).endVa = 0x1008;
+  const OpId call = function.appendCall(block, 0x1000, function.constant(Type::integer(64), 0x2000),
+                                        Type::floatVector(32, 4));
+  const ExprId whole = function.valueRef(function.op(call).result);
+  const auto lane = [&](unsigned offset) {
+    return function.extract(Type::floating(32), whole, offset);
+  };
+  const ExprId word = function.constant(Type::integer(32), 0);
+  const OpId ret = function.appendReturn(block, 0x1004);
+  function.rebuildEdges();
+  function.setMaturity(Maturity::Ssa);
+  const auto returning = [&](std::initializer_list<ExprId> values) {
+    function.setOperands(ret, std::vector<ExprId>(values));
+    return verify(function);
+  };
+
+  CHECK(returning({lane(0), lane(32), lane(64), lane(96)}).ok());
+  CHECK(reports(returning({lane(0), word}), "want one float type"));
+  CHECK(reports(returning({lane(0), lane(0), lane(0), lane(0), lane(0)}), "want 0..4"));
+  CHECK(reports(returning({lane(16)}), "no lane of"));
 }
 
 TEST_CASE("value violations are caught", "[il][verify]") {

@@ -139,7 +139,8 @@ class TypeDatabase {
 
   // --- Declarations ------------------------------------------------------
 
-  [[nodiscard]] Result<void> declareFunction(std::string_view name, TypeId functionType);
+  [[nodiscard]] Result<void> declareFunction(std::string_view name, TypeId functionType,
+                                             std::string source = {});
   [[nodiscard]] Result<void> declareGlobal(std::string_view name, TypeId type);
   [[nodiscard]] const Declaration* findDeclaration(std::string_view name) const;
   [[nodiscard]] const std::map<std::string, Declaration>& declarations() const noexcept {

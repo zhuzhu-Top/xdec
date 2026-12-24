@@ -331,6 +331,7 @@ xdec::Result<SessionContext> SessionContext::open(std::string_view path,
   ctx.lazyTables_ = std::make_shared<xdec::analysis::LazyTableIndex>(
       xdec::analysis::analyzeImageLazyTables(*ctx.engine, *ctx.image, ctx.writeFreeData_.get()));
   ctx.memory_ = memoryFactsOf(*ctx.image, ctx.writeFreeData_, ctx.lazyTables_);
+  ctx.memory_.returnSites = xdec::analysis::returnSitesOf(*ctx.engine, *ctx.image, ctx.memory_);
   ctx.reader_ = imageReaderOf(*ctx.image, ctx.lazyTables_);
   ctx.profile = xdec::binary::inferTargetProfile(*ctx.image);
   ctx.buildEntryRegFacts(std::filesystem::path{path});

@@ -263,7 +263,14 @@ class FoldResolvedBranch final : public pass::FunctionPass {
     // Defer Phi pruning and `rebuildEdges()` until the end of the pass so
     // folding N branches does one O(V+E) edge rebuild and keeps one memoized
     // `ImageEval` cache alive instead of O(N * (V+E)).
-    std::unordered_map<uint32_t, std::unordered_set<uint32_t>> droppedPredsByDst;
+    // Each entry records `(predBlockIndex, occurrence)` where `occurrence == -1`
+    // drops all edges from `predBlockIndex` to `dst`, and `occurrence >= 0`
+    // drops the specific duplicate edge index (for `CondBranch(Const, b, b)`).
+    struct DroppedEdge {
+      uint32_t pred = 0;
+      int occurrence = -1;
+    };
+    std::unordered_map<uint32_t, std::vector<DroppedEdge>> droppedPredsByDst;
 
     for (const il::BlockId blockId : function.blockHandles()) {
       const il::Block& block = function.block(blockId);
@@ -280,10 +287,9 @@ class FoldResolvedBranch final : public pass::FunctionPass {
         if (targets.size() == 2 && function.asConstant(function.operands(terminator)[0], cval)) {
           const il::BlockId kept = targets[cval != 0 ? 0 : 1];
           const il::BlockId dropped = targets[cval != 0 ? 1 : 0];
-          if (dropped != kept) {
-            droppedPredsByDst[dropped.index()].insert(blockId.index());
-            prunedEdges = true;
-          }
+          const int occurrence = dropped == kept ? (cval != 0 ? 1 : 0) : -1;
+          droppedPredsByDst[dropped.index()].push_back({blockId.index(), occurrence});
+          prunedEdges = true;
           terminator.code = il::OpCode::Branch;
           function.setOperands(terminatorId, {});
           function.setTargets(terminatorId, std::vector<il::BlockId>{kept});
@@ -309,7 +315,7 @@ class FoldResolvedBranch final : public pass::FunctionPass {
                 function, *image, *eval, function.operands(terminator)[0], oldTargets)) {
           for (const il::BlockId oldT : oldTargets) {
             if (std::find(tight->begin(), tight->end(), oldT) == tight->end()) {
-              droppedPredsByDst[oldT.index()].insert(blockId.index());
+              droppedPredsByDst[oldT.index()].push_back({blockId.index(), -1});
               prunedEdges = true;
             }
           }
@@ -390,13 +396,20 @@ class FoldResolvedBranch final : public pass::FunctionPass {
     if (changed) {
       // Batch-prune Phi incoming slots against the pre-rebuild predecessor list,
       // then rebuild CFG edges exactly once.
-      for (const auto& [dstIdx, droppedPreds] : droppedPredsByDst) {
+      for (const auto& [dstIdx, droppedEdges] : droppedPredsByDst) {
         const il::BlockId dst{dstIdx};
         const il::Block& dstBlk = function.block(dst);
+        std::unordered_map<uint32_t, int> seenPredCount;
         std::vector<std::size_t> keepIndices;
         keepIndices.reserve(dstBlk.predecessors.size());
         for (std::size_t pi = 0; pi < dstBlk.predecessors.size(); ++pi) {
-          if (!droppedPreds.contains(dstBlk.predecessors[pi].index())) {
+          const uint32_t predIdx = dstBlk.predecessors[pi].index();
+          const int occ = seenPredCount[predIdx]++;
+          const bool drop = std::any_of(
+              droppedEdges.begin(), droppedEdges.end(), [&](const DroppedEdge& e) {
+                return e.pred == predIdx && (e.occurrence < 0 || e.occurrence == occ);
+              });
+          if (!drop) {
             keepIndices.push_back(pi);
           }
         }

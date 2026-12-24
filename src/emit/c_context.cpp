@@ -18,7 +18,12 @@ std::string intType(uint32_t width, bool isSigned) {
   if (width == 1) {
     return "bool";  // i1: conditions and sign bits
   }
-  return std::format("{}int{}_t", isSigned ? "" : "u", width);
+  const uint32_t storage = width <= 8    ? 8u
+                           : width <= 16 ? 16u
+                           : width <= 32 ? 32u
+                           : width <= 64 ? 64u
+                                         : 128u;
+  return std::format("{}int{}_t", isSigned ? "" : "u", storage);
 }
 
 CContext::CContext(const il::Function& theFunction, const analysis::VariableTable& theVariables,
@@ -29,6 +34,7 @@ CContext::CContext(const il::Function& theFunction, const analysis::VariableTabl
       frame(theFrame),
       structured(theStructured),
       options(theOptions),
+      abi(analysis::AbiSpec::defaultFor(theFunction)),
       literals(theOptions.imageReader, theOptions.memory),
       addressExpressions(theFunction, theVariables, theFrame,
                          theOptions.typedVariables, theOptions.types),
@@ -142,6 +148,7 @@ void CContext::useSyscall(const types::SyscallInfo& info) {
   // libc function of the same name would return. The declared type is the
   // *success* type, so it goes in the comment where it informs without
   // contradicting the code.
+  hlTypes.declare(name, HlType::integer(64, true));
   std::string prototype = std::format("long {}(", name);
   for (unsigned index = 0; index < info.argCount; ++index) {
     prototype += index == 0 ? "" : ", ";
@@ -189,6 +196,7 @@ const RegVar& CContext::registerVariable(il::RegId root) {
     const il::RegisterInfo& info = function.registers()[root];
     entry->second.name = std::string{info.name};
     entry->second.width = info.bits == 0 ? 64 : info.bits;
+    hlTypes.declare(entry->second.name, HlType::integer(entry->second.width, false));
   }
   return entry->second;
 }
@@ -428,6 +436,9 @@ HlExprPtr CContext::fieldAccessHl(il::ExprId address, uint32_t width,
   }
   if (result.valid() && binder_->pointeeRecord(accessedType) != nullptr) {
     valueTypes.emplace(result.index(), accessedType);
+    if (const std::string* name = tempFor(result)) {
+      hlTypes.declare(*name, hlTypes.fromImported(accessedType));
+    }
   }
   (void)spell(baseType);
   return cur;
@@ -448,6 +459,9 @@ std::string CContext::spellDeclaration(types::TypeId id, std::string_view name) 
 }
 
 int CContext::argumentPosition(const analysis::Variable& variable) {
+  if (variable.isFpArg) {
+    return -1;
+  }
   if (variable.name.size() != 2 || variable.name[0] != 'a') {
     return -1;
   }
@@ -455,18 +469,51 @@ int CContext::argumentPosition(const analysis::Variable& variable) {
   return digit >= '0' && digit <= '9' ? digit - '0' : -1;
 }
 
+int CContext::fpArgumentPosition(const analysis::Variable& variable) noexcept {
+  return variable.isFpArg ? variable.fpArgSlot : -1;
+}
+
+std::string CContext::positionalFpArgumentName(int slot) const {
+  return options.indexedArgumentNames ? std::format("farg{}", slot + 1)
+                                      : std::format("fa{}", slot);
+}
+
 types::TypeId CContext::argumentType(const analysis::Variable& variable) const {
   const types::TypeEntry* proto = prototype();
-  const int position = argumentPosition(variable);
-  if (proto == nullptr || position < 0 ||
-      static_cast<std::size_t>(position) >= proto->params.size()) {
+  if (proto == nullptr) {
     return {};
   }
-  const types::TypeId declared = proto->params[static_cast<std::size_t>(position)].type;
-  // Only a type the signature will actually carry: an aggregate by value is
-  // printed as the register it arrives in, so it is not a pointer here even
-  // when the header's spelling looks like one.
-  return binder_->registerShaped(declared) ? declared : types::TypeId{};
+  if (variable.isFpArg) {
+    int fpSeen = 0;
+    for (const types::FunctionParam& param : proto->params) {
+      const types::TypeEntry* pEntry =
+          options.types->get(options.types->resolveTypedef(param.type));
+      if (pEntry != nullptr && pEntry->kind == types::TypeKind::Float) {
+        if (fpSeen == variable.fpArgSlot) {
+          return param.type;
+        }
+        ++fpSeen;
+      }
+    }
+    return {};
+  }
+  const int position = argumentPosition(variable);
+  if (position < 0) {
+    return {};
+  }
+  int intSeen = 0;
+  for (const types::FunctionParam& param : proto->params) {
+    const types::TypeEntry* pEntry =
+        options.types->get(options.types->resolveTypedef(param.type));
+    if (pEntry != nullptr && pEntry->kind == types::TypeKind::Float) {
+      continue;
+    }
+    if (intSeen == position) {
+      return binder_->registerShaped(param.type) ? param.type : types::TypeId{};
+    }
+    ++intSeen;
+  }
+  return {};
 }
 
 types::TypeId CContext::functionReturnType() const {
@@ -490,12 +537,35 @@ types::TypeId CContext::functionReturnType() const {
 
 std::string CContext::argumentName(const analysis::Variable& variable) const {
   const types::TypeEntry* proto = prototype();
+  if (variable.isFpArg) {
+    if (proto != nullptr) {
+      int fpSeen = 0;
+      for (const types::FunctionParam& param : proto->params) {
+        const types::TypeEntry* pEntry =
+            options.types->get(options.types->resolveTypedef(param.type));
+        if (pEntry != nullptr && pEntry->kind == types::TypeKind::Float) {
+          if (fpSeen == variable.fpArgSlot && !param.name.empty()) {
+            return param.name;
+          }
+          ++fpSeen;
+        }
+      }
+    }
+    return positionalFpArgumentName(variable.fpArgSlot);
+  }
   const int position = argumentPosition(variable);
-  if (proto != nullptr && position >= 0 &&
-      static_cast<std::size_t>(position) < proto->params.size()) {
-    const std::string& declared = proto->params[static_cast<std::size_t>(position)].name;
-    if (!declared.empty()) {
-      return declared;
+  if (proto != nullptr && position >= 0) {
+    int intSeen = 0;
+    for (const types::FunctionParam& param : proto->params) {
+      const types::TypeEntry* pEntry =
+          options.types->get(options.types->resolveTypedef(param.type));
+      if (pEntry != nullptr && pEntry->kind == types::TypeKind::Float) {
+        continue;
+      }
+      if (intSeen == position && !param.name.empty()) {
+        return param.name;
+      }
+      ++intSeen;
     }
   }
   return position < 0 ? variable.name : positionalArgumentName(position);
@@ -568,6 +638,15 @@ HlExprPtr CContext::localFieldAccessHl(int64_t delta, uint32_t width) const {
   return cur;
 }
 
+HlType CContext::globalType(uint64_t va) const {
+  if (binder_) {
+    if (const types::Binding& bound = binder_->at(va); bound.valid() && !bound.isFunction) {
+      return hlTypes.fromImported(bound.type);
+    }
+  }
+  return hlTypes.parse("uint8_t*");
+}
+
 HlExprPtr CContext::stackSlotLvalueHl(int64_t delta, uint32_t width) const {
   if (HlExprPtr field = localFieldAccessHl(delta, width)) {
     return field;
@@ -590,7 +669,11 @@ HlExprPtr CContext::stackSlotLvalueHl(int64_t delta, uint32_t width) const {
                                       HlExpr::makeConst(static_cast<uint64_t>(off > 0 ? off : -off)));
     return HlExpr::makeDeref(intType(width), std::move(addr));
   }
-  if (local->type.width == width) {
+  // A slot declared as an aggregate is not assignable from a scalar, whatever
+  // its size, and no field matched above: the access is a view of its bytes.
+  const HlType declared = hlTypes.of(*HlExpr::makeVar(local->name));
+  const bool scalar = declared.kind != HlType::Kind::Record && !declared.isArray;
+  if (local->type.width == width && scalar) {
     return HlExpr::makeVar(local->name);
   }
   return HlExpr::makeDeref(intType(width), HlExpr::makeAddressOf(HlExpr::makeVar(local->name)));

@@ -188,9 +188,9 @@ class Printer {
         }
         break;
       case OpCode::Return:
-        if (!operands.empty()) {
-          out_ += " ";
-          appendExpr(operands[0]);
+        for (std::size_t i = 0; i < operands.size(); ++i) {
+          out_ += i == 0 ? " " : ", ";
+          appendExpr(operands[i]);
         }
         break;
       case OpCode::Unimplemented:

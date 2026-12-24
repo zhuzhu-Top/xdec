@@ -3,9 +3,9 @@
 // Exposes exactly three tools over stdio JSON-RPC 2.0 (supporting both
 // newline-delimited JSON and LSP-style `Content-Length` framing):
 //   1. `xdec_open` — open ELF / Mach-O / dyld shared cache / APK / DEX into
-//                    the persistent embedded Python session (`img`/`apk`/`targets`)
-//   2. `xdec_eval` — execute Python code in the persistent session with full
-//                    access to `xdec`, stdlib, and previously computed variables
+//                    the persistent embedded QuickJS-ng session (`img`/`apk`/`targets`)
+//   2. `xdec_eval` — execute ES2023 JavaScript in the persistent session with
+//                    full access to `xdec`, `fs`, `zlib`, and persisted variables
 //   3. `xdec_help` — return concise API overview map or topic recipes
 #include <cstdio>
 #include <iostream>
@@ -15,6 +15,7 @@
 
 #include "common.h"
 #include "js_engine.h"
+#include "mcp_framing.h"
 #include "xdec/support/json.h"
 
 namespace xdec::cli {
@@ -30,40 +31,6 @@ void writeJsonLine(const Value& msg, bool useContentLength) {
   } else {
     std::cout << body << '\n' << std::flush;
   }
-}
-
-[[nodiscard]] bool readJsonMessage(std::string& outPayload, bool& sawContentLength) {
-  outPayload.clear();
-  std::string line;
-  while (std::getline(std::cin, line)) {
-    if (!line.empty() && line.back() == '\r') {
-      line.pop_back();
-    }
-    if (line.empty()) {
-      continue;
-    }
-    if (line.starts_with("Content-Length:") || line.starts_with("content-length:")) {
-      sawContentLength = true;
-      const std::size_t colon = line.find(':');
-      std::size_t len = 0;
-      try {
-        len = static_cast<std::size_t>(std::stoull(line.substr(colon + 1)));
-      } catch (...) {
-        return false;
-      }
-      std::string hdr;
-      while (std::getline(std::cin, hdr)) {
-        if (!hdr.empty() && hdr.back() == '\r') hdr.pop_back();
-        if (hdr.empty()) break;
-      }
-      outPayload.resize(len);
-      std::cin.read(outPayload.data(), static_cast<std::streamsize>(len));
-      return std::cin.gcount() == static_cast<std::streamsize>(len);
-    }
-    outPayload = std::move(line);
-    return true;
-  }
-  return false;
 }
 
 Value makeTextToolResult(std::string text, bool isError = false) {
@@ -210,7 +177,21 @@ int commandServe(std::span<const std::string_view> args) {
 
   bool useContentLength = false;
   std::string payload;
-  while (readJsonMessage(payload, useContentLength)) {
+  while (true) {
+    const McpReadStatus status = readMcpJsonMessage(std::cin, payload, useContentLength);
+    if (status == McpReadStatus::Eof) {
+      break;
+    }
+    if (status != McpReadStatus::Ok) {
+      const char* reason =
+          status == McpReadStatus::MessageTooLarge
+              ? "Invalid request: Content-Length exceeds maximum message size"
+              : (status == McpReadStatus::InvalidHeader
+                     ? "Invalid request: malformed Content-Length header"
+                     : "Invalid request: truncated message body");
+      writeJsonLine(makeJsonRpcError(Value(nullptr), -32600, reason), useContentLength);
+      break;
+    }
     auto parsed = xdec::json::parse(payload);
     if (!parsed) {
       writeJsonLine(makeJsonRpcError(Value(nullptr), -32700, "Parse error"), useContentLength);

@@ -54,6 +54,8 @@ struct Binding {
   std::string name;
   TypeId type;
   bool isFunction = false;
+  /// See Declaration::source.
+  std::string source;
 
   [[nodiscard]] bool valid() const noexcept { return type.valid(); }
 };

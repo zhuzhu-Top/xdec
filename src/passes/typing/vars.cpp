@@ -2,6 +2,7 @@
 // header for the rule and what it rests on).
 #include "xdec/passes/vars.h"
 
+#include <algorithm>
 #include <format>
 #include <optional>
 #include <set>
@@ -50,8 +51,9 @@ class Vars final : public pass::FunctionPass {
   Result<bool> run(pass::Context& context) override {
     il::Function& function = context.function();
     const analysis::CallNameSources names = callNameSources(context);
-    const SlotSet untouched = untouchedSlots(function, names);
-    const std::unordered_set<uint32_t> readElsewhere = entryRegsReadOutside(function, untouched);
+    const SlotAnalysis analysis = analyzeSlots(function, names);
+    const std::unordered_set<uint32_t> readElsewhere =
+        entryRegsReadOutside(function, analysis);
 
     std::optional<types::TypeBinder> binder;
     const types::TypeEntry* self = nullptr;
@@ -63,22 +65,41 @@ class Vars final : public pass::FunctionPass {
       self = binder->prototypeAt(function.block(function.entryBlock()).va);
     }
 
+    std::size_t selfMaxArgSlot = 0;
+    for (const uint32_t regIdx : readElsewhere) {
+      const int slot = analysis::calleeArgumentIndex(function, il::RegId{regIdx});
+      if (slot >= 0) {
+        selfMaxArgSlot = std::max(selfMaxArgSlot, static_cast<std::size_t>(slot) + 1);
+      }
+    }
+
     bool changed = false;
     for (const il::BlockId blockId : function.blockHandles()) {
       for (const il::OpId opId : function.block(blockId).ops) {
         if (function.op(opId).code != il::OpCode::Call) {
           continue;
         }
-        std::size_t declared = 0;
+        // What the callee is known to read counts as declared.
+        std::size_t declared = function.callArgsRead(opId);
+        const auto operands = function.operands(function.op(opId));
         if (binder) {
-          const auto operands = function.operands(function.op(opId));
           if (const types::TypeEntry* callee = analysis::resolveCallee(
                   function, *binder, self, context.memoryFacts(), operands[0])) {
-            declared = callee->params.size();
+            declared = std::max(declared, callee->params.size());
           }
         }
-        changed |= recoverArity(function, opId, declared, untouched, readElsewhere);
+        std::optional<std::size_t> maxArity;
+        if (!operands.empty()) {
+          const il::Expr& target = function.expr(operands[0]);
+          if (target.op == il::ExprOp::Const && target.immediate == function.entryVa()) {
+            maxArity = std::max(selfMaxArgSlot, declared);
+          }
+        }
+        changed |= recoverArity(function, opId, declared, maxArity, analysis, readElsewhere);
       }
+    }
+    if (changed) {
+      pruneDeadPhis(function);
     }
     const analysis::AbiSpec* explicitAbi = context.abi();
     const analysis::AbiSpec defaultAbi =
@@ -216,12 +237,30 @@ class Vars final : public pass::FunctionPass {
     return !name.has_value() || !analysis::isRegisterPreservingHelper(*name);
   }
 
-  /// A slot holding its own register's entry value is ambiguous only where
-  /// nothing could have replaced that value first. After a clobbering call the
-  /// register is dead by the ABI, so the same entry value arriving there was
-  /// saved and put back on purpose: that is a set-up argument.
-  static SlotSet untouchedSlots(const il::Function& function,
-                                const analysis::CallNameSources& names) {
+  static void pushCallFpArgs(const il::Function& function, il::OpId opId,
+                             std::vector<il::ExprId>& out) {
+    if (!function.hasCallFpArgs(opId)) {
+      return;
+    }
+    for (unsigned slot = 0; slot < 8; ++slot) {
+      if (const auto fpArg = function.callFpArg(opId, slot)) {
+        out.push_back(fpArg->value);
+      }
+    }
+  }
+
+  struct SlotAnalysis {
+    SlotSet untouched;
+    SlotSet clobberedPhis;
+    std::unordered_set<uint32_t> slotOnlyPhiOps;
+  };
+
+  /// Classifies call/indirect-branch argument slots that hold either:
+  ///   1. Their own register's untouched entry value before any clobbering call, or
+  ///   2. A Phi joining untouched entry values with `Undef` from clobbering calls
+  ///      (never written on any path, and clobbered on at least one path).
+  static SlotAnalysis analyzeSlots(const il::Function& function,
+                                   const analysis::CallNameSources& names) {
     std::set<il::BlockId> callBlocks;
     for (const il::BlockId blockId : function.blockHandles()) {
       for (const il::OpId opId : function.block(blockId).ops) {
@@ -254,23 +293,161 @@ class Vars final : public pass::FunctionPass {
       }
     }
 
-    SlotSet out;
+    const auto blockExitAfterCall = [&](il::BlockId blockId) {
+      return afterCall.contains(blockId) || callBlocks.contains(blockId);
+    };
+
+    // Greatest fixpoint over Phi ops to find Phis that only merge untouched
+    // `EntryReg(regK)` (from predecessors whose exit is not after any clobbering
+    // call) with `Undef` (from clobbering calls) and other such Phis.
+    struct PhiState {
+      il::OpId opId{};
+      il::BlockId blockId{};
+      int argSlot = -1;
+      uint32_t regId = 0;
+      bool hasReg = false;
+      bool hasUndef = false;
+      bool disqualified = false;
+    };
+    std::unordered_map<uint32_t, PhiState> phiStates;
+    for (const il::BlockId blockId : function.blockHandles()) {
+      for (const il::OpId opId : function.block(blockId).ops) {
+        const il::Op& op = function.op(opId);
+        if (op.code == il::OpCode::Phi && op.result.valid()) {
+          phiStates.emplace(op.result.index(), PhiState{opId, blockId});
+        }
+      }
+    }
+
+    for (auto& [valIdx, state] : phiStates) {
+      const il::Op& op = function.op(state.opId);
+      const auto operands = function.operands(op);
+      const auto& preds = function.block(state.blockId).predecessors;
+      if (operands.empty() || operands.size() != preds.size()) {
+        state.disqualified = true;
+        continue;
+      }
+      for (std::size_t i = 0; i < operands.size(); ++i) {
+        const il::Expr& expr = function.expr(operands[i]);
+        if (expr.op == il::ExprOp::Undef) {
+          state.hasUndef = true;
+          continue;
+        }
+        if (expr.op == il::ExprOp::EntryReg) {
+          if (blockExitAfterCall(preds[i])) {
+            state.disqualified = true;
+            break;
+          }
+          const il::RegId root{static_cast<uint32_t>(expr.immediate)};
+          const int slot = analysis::calleeArgumentIndex(function, root);
+          if (slot < 0) {
+            state.disqualified = true;
+            break;
+          }
+          if (state.hasReg && state.regId != root.index()) {
+            state.disqualified = true;
+            break;
+          }
+          state.hasReg = true;
+          state.regId = root.index();
+          state.argSlot = slot;
+          continue;
+        }
+        if (expr.op == il::ExprOp::Value) {
+          const auto depIdx = static_cast<uint32_t>(expr.immediate);
+          if (phiStates.contains(depIdx)) {
+            continue;
+          }
+        }
+        state.disqualified = true;
+        break;
+      }
+    }
+
+    bool changed = true;
+    while (changed) {
+      changed = false;
+      for (auto& [valIdx, state] : phiStates) {
+        if (state.disqualified) {
+          continue;
+        }
+        const auto operands = function.operands(function.op(state.opId));
+        for (const il::ExprId arm : operands) {
+          const il::Expr& expr = function.expr(arm);
+          if (expr.op != il::ExprOp::Value) {
+            continue;
+          }
+          const auto depIt = phiStates.find(static_cast<uint32_t>(expr.immediate));
+          if (depIt == phiStates.end() || depIt->second.disqualified) {
+            state.disqualified = true;
+            changed = true;
+            break;
+          }
+          const PhiState& dep = depIt->second;
+          if (dep.hasReg) {
+            if (state.hasReg && state.regId != dep.regId) {
+              state.disqualified = true;
+              changed = true;
+              break;
+            }
+            if (!state.hasReg) {
+              state.hasReg = true;
+              state.regId = dep.regId;
+              state.argSlot = dep.argSlot;
+              changed = true;
+            }
+          }
+          if (dep.hasUndef && !state.hasUndef) {
+            state.hasUndef = true;
+            changed = true;
+          }
+        }
+      }
+    }
+
+    // Surviving Phis that represent either:
+    //   - Pure `Undef` (every non-Phi input is `Undef`, e.g. a loop-carried
+    //     clobbered register with no writes), or
+    //   - An unwritten entry argument register clobbered on at least one path.
+    std::unordered_map<uint32_t, int> clobberedPhiSlot;
+    std::unordered_set<uint32_t> pureUndefPhis;
+    for (const auto& [valIdx, state] : phiStates) {
+      if (state.disqualified || !state.hasUndef) {
+        continue;
+      }
+      if (!state.hasReg) {
+        pureUndefPhis.insert(valIdx);
+      } else if (state.argSlot >= 0) {
+        clobberedPhiSlot.emplace(valIdx, state.argSlot);
+      }
+    }
+
+    SlotAnalysis out;
     for (const il::BlockId blockId : function.blockHandles()) {
       bool preceded = afterCall.contains(blockId);
       for (const il::OpId opId : function.block(blockId).ops) {
         const il::Op& op = function.op(opId);
         const bool isCall = op.code == il::OpCode::Call;
-        if (!preceded && (isCall || op.code == il::OpCode::IndirectBranch)) {
+        if (isCall || op.code == il::OpCode::IndirectBranch) {
           const auto operands = function.operands(op);
           for (std::size_t index = kFirstArgOperand; index < operands.size(); ++index) {
+            const int slotIndex = static_cast<int>(index - kFirstArgOperand);
             const il::Expr& expr = function.expr(operands[index]);
-            if (expr.op != il::ExprOp::EntryReg) {
-              continue;
-            }
-            const il::RegId root{static_cast<uint32_t>(expr.immediate)};
-            if (analysis::calleeArgumentIndex(function, root) ==
-                static_cast<int>(index - kFirstArgOperand)) {
-              out.emplace(opId.index(), index);
+            if (!preceded && expr.op == il::ExprOp::EntryReg) {
+              const il::RegId root{static_cast<uint32_t>(expr.immediate)};
+              if (analysis::calleeArgumentIndex(function, root) == slotIndex) {
+                out.untouched.emplace(opId.index(), index);
+              }
+            } else if (expr.op == il::ExprOp::Value) {
+              const auto valIdx = static_cast<uint32_t>(expr.immediate);
+              if (pureUndefPhis.contains(valIdx)) {
+                out.untouched.emplace(opId.index(), index);
+                out.clobberedPhis.emplace(opId.index(), index);
+              } else if (const auto found = clobberedPhiSlot.find(valIdx);
+                         found != clobberedPhiSlot.end() && found->second == slotIndex) {
+                out.untouched.emplace(opId.index(), index);
+                out.clobberedPhis.emplace(opId.index(), index);
+              }
             }
           }
         }
@@ -279,24 +456,89 @@ class Vars final : public pass::FunctionPass {
         }
       }
     }
+
+    // Mark clobbered-entry Phis whose ONLY uses are matching call slots (or
+    // other such Phis for the same slot). Any other use means the function
+    // genuinely consumes the value outside untouched call slots.
+    std::unordered_set<uint32_t> escapedPhis;
+    std::vector<il::ExprId> escapeWork;
+    std::unordered_set<uint32_t> seenExpr;
+    for (const il::BlockId blockId : function.blockHandles()) {
+      for (const il::OpId opId : function.block(blockId).ops) {
+        const il::Op& op = function.op(opId);
+        const bool isSurvivingPhi =
+            op.code == il::OpCode::Phi && op.result.valid() &&
+            clobberedPhiSlot.contains(op.result.index());
+        const auto operands = function.operands(op);
+        for (std::size_t index = 0; index < operands.size(); ++index) {
+          if (out.clobberedPhis.contains({opId.index(), index})) {
+            continue;
+          }
+          if (isSurvivingPhi) {
+            const il::Expr& arm = function.expr(operands[index]);
+            if (arm.op == il::ExprOp::Value &&
+                clobberedPhiSlot.contains(static_cast<uint32_t>(arm.immediate))) {
+              continue;
+            }
+            if (arm.op == il::ExprOp::EntryReg || arm.op == il::ExprOp::Undef) {
+              continue;
+            }
+          }
+          escapeWork.push_back(operands[index]);
+        }
+        pushCallFpArgs(function, opId, escapeWork);
+      }
+    }
+    while (!escapeWork.empty()) {
+      const il::ExprId id = escapeWork.back();
+      escapeWork.pop_back();
+      if (!id.valid() || !seenExpr.insert(id.index()).second) {
+        continue;
+      }
+      const il::Expr& expr = function.expr(id);
+      if (expr.op == il::ExprOp::Value) {
+        const auto valIdx = static_cast<uint32_t>(expr.immediate);
+        if (clobberedPhiSlot.contains(valIdx) && escapedPhis.insert(valIdx).second) {
+          const il::OpId phiOp = phiStates.at(valIdx).opId;
+          for (const il::ExprId arm : function.operands(function.op(phiOp))) {
+            escapeWork.push_back(arm);
+          }
+        }
+        continue;
+      }
+      for (unsigned i = 0; i < expr.operandCount; ++i) {
+        escapeWork.push_back(expr.operand(i));
+      }
+    }
+    for (const auto& [valIdx, slot] : clobberedPhiSlot) {
+      (void)slot;
+      if (!escapedPhis.contains(valIdx)) {
+        out.slotOnlyPhiOps.insert(phiStates.at(valIdx).opId.index());
+      }
+    }
     return out;
   }
 
   /// The entry registers this function reads anywhere other than an untouched
-  /// argument slot: its own parameters, by the only evidence the body has.
+  /// argument slot (or a dead-only clobbered-entry Phi feeding only such slots):
+  /// its own parameters, by the only evidence the body has.
   static std::unordered_set<uint32_t> entryRegsReadOutside(const il::Function& function,
-                                                           const SlotSet& untouched) {
+                                                           const SlotAnalysis& analysis) {
     std::unordered_set<uint32_t> roots;
     std::unordered_set<uint32_t> seen;
     std::vector<il::ExprId> stack;
     for (const il::BlockId blockId : function.blockHandles()) {
       for (const il::OpId opId : function.block(blockId).ops) {
+        if (analysis.slotOnlyPhiOps.contains(opId.index())) {
+          continue;
+        }
         const auto operands = function.operands(function.op(opId));
         for (std::size_t index = 0; index < operands.size(); ++index) {
-          if (!untouched.contains({opId.index(), index})) {
+          if (!analysis.untouched.contains({opId.index(), index})) {
             stack.push_back(operands[index]);
           }
         }
+        pushCallFpArgs(function, opId, stack);
       }
     }
     while (!stack.empty()) {
@@ -317,6 +559,57 @@ class Vars final : public pass::FunctionPass {
     return roots;
   }
 
+  /// Removes Phi ops unreachable from any non-Phi op (including self-referential
+  /// dead Phi cycles left behind after trimming call arguments).
+  static void pruneDeadPhis(il::Function& function) {
+    std::unordered_map<uint32_t, std::pair<il::BlockId, il::OpId>> phiByValue;
+    std::vector<il::ExprId> work;
+    for (const il::BlockId blockId : function.blockHandles()) {
+      for (const il::OpId opId : function.block(blockId).ops) {
+        const il::Op& op = function.op(opId);
+        if (op.code == il::OpCode::Phi && op.result.valid()) {
+          phiByValue.emplace(op.result.index(), std::make_pair(blockId, opId));
+          continue;
+        }
+        for (const il::ExprId operand : function.operands(op)) {
+          work.push_back(operand);
+        }
+        pushCallFpArgs(function, opId, work);
+      }
+    }
+    if (phiByValue.empty()) {
+      return;
+    }
+    std::unordered_set<uint32_t> livePhis;
+    std::unordered_set<uint32_t> seenExpr;
+    while (!work.empty()) {
+      const il::ExprId id = work.back();
+      work.pop_back();
+      if (!id.valid() || !seenExpr.insert(id.index()).second) {
+        continue;
+      }
+      const il::Expr& expr = function.expr(id);
+      if (expr.op == il::ExprOp::Value) {
+        const auto valIdx = static_cast<uint32_t>(expr.immediate);
+        const auto it = phiByValue.find(valIdx);
+        if (it != phiByValue.end() && livePhis.insert(valIdx).second) {
+          for (const il::ExprId arm : function.operands(function.op(it->second.second))) {
+            work.push_back(arm);
+          }
+        }
+        continue;
+      }
+      for (unsigned i = 0; i < expr.operandCount; ++i) {
+        work.push_back(expr.operand(i));
+      }
+    }
+    for (const auto& [valIdx, loc] : phiByValue) {
+      if (!livePhis.contains(valIdx)) {
+        function.removeOp(loc.first, loc.second);
+      }
+    }
+  }
+
   /// Whether the expression in an argument slot is evidence that the caller put
   /// something there.
   ///
@@ -324,6 +617,10 @@ class Vars final : public pass::FunctionPass {
   /// construction writes it exactly where nothing on any path defines the
   /// register, which after a call is the ABI's own statement that the callee may
   /// have left anything in it.
+  ///
+  /// A Phi merging untouched entry values with `Undef` from clobbering calls
+  /// says no too: on the clobbered path the register holds garbage, so the
+  /// caller never set up this slot.
   ///
   /// An untouched slot says no too, unless the register is one of this
   /// function's own parameters. Before any call, x7 still holding whatever this
@@ -335,12 +632,16 @@ class Vars final : public pass::FunctionPass {
   /// arguments untouched is exactly what a header describes a call doing.
   static bool isSetUp(const il::Function& function, il::OpId opId, std::size_t index,
                       il::ExprId slot, std::size_t declared, const SlotSet& untouched,
+                      const SlotSet& clobberedPhis,
                       const std::unordered_set<uint32_t>& readElsewhere) {
     const il::Expr& expr = function.expr(slot);
     if (expr.op == il::ExprOp::Undef) {
       return false;
     }
     if (index - kFirstArgOperand >= declared) {
+      if (clobberedPhis.contains({opId.index(), index})) {
+        return false;
+      }
       if (untouched.contains({opId.index(), index})) {
         return readElsewhere.contains(static_cast<uint32_t>(expr.immediate));
       }
@@ -356,31 +657,38 @@ class Vars final : public pass::FunctionPass {
   /// Trims one call's argument list to what the caller set up, and reports the
   /// gaps it could not trim.
   static bool recoverArity(il::Function& function, il::OpId opId, std::size_t declared,
-                           const SlotSet& untouched,
+                           std::optional<std::size_t> maxArity,
+                           const SlotAnalysis& analysis,
                            const std::unordered_set<uint32_t>& readElsewhere) {
     const auto operands = function.operands(function.op(opId));
     if (operands.size() <= kFirstArgOperand) {
       return false;  // target only: nothing was ever attached
     }
     const std::size_t attached = operands.size() - 1;
+    const std::size_t limit = maxArity.has_value() ? std::min(attached, *maxArity) : attached;
     // Untouched slots are only told apart from forwarded ones where the caller
     // is visibly building an argument list of its own: above the last slot it
     // wrote. A call that writes none is a pure forwarder as far as this side
     // can see (`(*env)->FindClass(env, name)`), and cutting it would lose
     // arguments the callee really reads.
     std::size_t lastWritten = 0;
-    for (std::size_t index = kFirstArgOperand; index <= attached; ++index) {
-      if (!untouched.contains({opId.index(), index}) &&
-          isSetUp(function, opId, index, operands[index], declared, untouched, readElsewhere)) {
+    for (std::size_t index = kFirstArgOperand; index <= limit; ++index) {
+      if (!analysis.untouched.contains({opId.index(), index}) &&
+          isSetUp(function, opId, index, operands[index], declared, analysis.untouched,
+                  analysis.clobberedPhis, readElsewhere)) {
         lastWritten = index;
       }
     }
     const SlotSet noUntouched;
-    const SlotSet& ambiguous = lastWritten == 0 ? noUntouched : untouched;
+    const SlotSet& ambiguous =
+        (lastWritten == 0 && declared == 0 && !function.hasCallFpArgs(opId))
+            ? noUntouched
+            : analysis.untouched;
     std::size_t arity = 0;
     std::size_t gaps = 0;
-    for (std::size_t index = kFirstArgOperand; index <= attached; ++index) {
-      if (isSetUp(function, opId, index, operands[index], declared, ambiguous, readElsewhere)) {
+    for (std::size_t index = kFirstArgOperand; index <= limit; ++index) {
+      if (isSetUp(function, opId, index, operands[index], declared, ambiguous,
+                  analysis.clobberedPhis, readElsewhere)) {
         // Every unset slot before this one is a gap, now that something after
         // it turns out to be an argument.
         gaps += index - 1 - arity;

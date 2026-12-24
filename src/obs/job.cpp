@@ -146,16 +146,14 @@ Job* Job::current() noexcept { return tCurrent; }
 
 JobScope::JobScope(Job& job) noexcept : previous_(tCurrent) {
   tCurrent = &job;
-  detail::ThreadState& state = detail::threadState();
-  const std::lock_guard lock{state.mutex};
-  state.job = job.id();
+  const detail::ThreadStateAccess state;
+  state->job = job.id();
 }
 
 JobScope::~JobScope() {
   tCurrent = previous_;
-  detail::ThreadState& state = detail::threadState();
-  const std::lock_guard lock{state.mutex};
-  state.job = previous_ != nullptr ? previous_->id() : 0;
+  const detail::ThreadStateAccess state;
+  state->job = previous_ != nullptr ? previous_->id() : 0;
 }
 
 void checkpoint(std::string_view where) {

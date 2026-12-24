@@ -29,6 +29,7 @@
 #include "xdec/analysis/emit_redundancy.h"
 #include "xdec/analysis/execution_coverage.h"
 #include "xdec/analysis/expr_reuse.h"
+#include "xdec/analysis/image_write_free.h"
 #include "xdec/analysis/path_explorer.h"
 #include "xdec/analysis/plt_stub.h"
 #include "xdec/analysis/profile.h"
@@ -235,6 +236,8 @@ int commandObserve(std::string_view path, uint64_t address, std::span<const std:
   driverOptions.maxRounds = roundCap.value;
   driverOptions.extendWhileProving = !roundCap.pinned;
   driverOptions.memory = memoryFactsOf(image);
+  driverOptions.memory.returnSites =
+      xdec::analysis::returnSitesOf(engine, image, driverOptions.memory);
   if (const xdec::binary::Symbol* symbol = image.symbolAt(address);
       symbol != nullptr && symbol->size != 0) {
     driverOptions.fence = {address, address + symbol->size};
@@ -333,6 +336,7 @@ int commandDecompile(std::string_view path, std::span<const std::string_view> op
   unsigned batchThreads = 0;
   std::string syscallSource{xdec::types::SyscallTable::defaultName()};
   std::string helpersHeader{"xdec_helpers.h"};
+  bool forwardDecls = false;
   bool indexedArgumentNames = true;
   bool securityHintsAsComments = true;
   bool verboseNotes = false;
@@ -432,6 +436,8 @@ int commandDecompile(std::string_view path, std::span<const std::string_view> op
     } else if (option == "--helpers-header") {
       const std::string_view text = value();
       helpersHeader = text == "none" ? std::string{} : std::string{text};
+    } else if (option == "--forward-decls") {
+      forwardDecls = true;
     } else if (option == "--arg-naming") {
       const std::string_view text = value();
       if (text == "indexed") {
@@ -655,6 +661,12 @@ int commandDecompile(std::string_view path, std::span<const std::string_view> op
     note("matched {} function(s) for '{}'", targetAddresses.size(), matchPattern);
   }
 
+  // One function can be listed by both .symtab and .dynsym, or asked for twice.
+  std::unordered_set<uint64_t> requested;
+  std::erase_if(targetAddresses, [&requested](uint64_t address) {
+    return !requested.insert(address).second;
+  });
+
   // Plugins must outlive `registry` and `toCOptions.structure.astTransforms`
   // (see plugin/abi.h).
   auto bundle = loadPipelineBundle(image, pluginPaths, defaultPlugins, /*logLoaded=*/true);
@@ -789,6 +801,7 @@ int commandDecompile(std::string_view path, std::span<const std::string_view> op
     toCOptions.emit.entryRegs =
         session->entryRegFacts().empty() ? nullptr : &session->entryRegFacts();
     toCOptions.emit.helpersHeader = helpersHeader;
+    toCOptions.emit.emitForwardDecls = forwardDecls;
     toCOptions.emit.indexedArgumentNames = indexedArgumentNames;
     toCOptions.emit.securityHintsAsComments = securityHintsAsComments;
     toCOptions.emit.verboseNotes = verboseNotes;
@@ -877,6 +890,19 @@ int commandDecompile(std::string_view path, std::span<const std::string_view> op
     }
     const xdec::il::Function& function = *result->function;
     note("{}", driverSummary(result->driverReport, function.blockCount()));
+    if (allowUnresolved && function.blockCount() <= 2) {
+      for (const xdec::il::BlockId bid : function.blockHandles()) {
+        for (const xdec::il::OpId oid : function.block(bid).ops) {
+          const xdec::il::Op& op = function.op(oid);
+          if (op.code == xdec::il::OpCode::Unimplemented) {
+            const std::string_view desc = function.nameOf(op.payload);
+            if (desc.find("unresolved indirect branch") != std::string_view::npos) {
+              warn("{:#x} stopped after {} block(s) at {}", address, function.blockCount(), desc);
+            }
+          }
+        }
+      }
+    }
     recordDriverOutcome(result->driverReport);
     if (reuseReport) {
       const xdec::analysis::ExpressionReuseReport reuse =

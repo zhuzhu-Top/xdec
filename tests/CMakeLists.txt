@@ -62,6 +62,7 @@ add_executable(xdec_tests
   analysis/test_vtable_call.cpp
   analysis/test_write_free_data.cpp
   analysis/test_xrefs.cpp
+  decompile/test_callee_contracts.cpp
   decompile/test_driver.cpp
   decompile/test_decompile_to_c.cpp
   decompile/test_from_il.cpp
@@ -204,6 +205,11 @@ target_link_libraries(xdec_tests PRIVATE
   xdec_warnings
   xdec_options
   Catch2::Catch2WithMain)
+
+if(TARGET xdec_cli)
+  target_sources(xdec_tests PRIVATE tools/test_js_mcp.cpp)
+  target_link_libraries(xdec_tests PRIVATE xdec_cli)
+endif()
 
 if(XDEC_DISCOVER_TESTS)
   catch_discover_tests(xdec_tests)

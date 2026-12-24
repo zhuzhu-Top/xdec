@@ -38,6 +38,7 @@ class TypeDatabase;
 
 namespace xdec::analysis {
 struct AbiSpec;
+class CalleeContracts;
 class CallSiteFacts;
 class EntryRegFacts;
 struct PathExploreOptions;
@@ -189,6 +190,16 @@ class Context {
   void setAbi(const analysis::AbiSpec* abi) noexcept { abi_ = abi; }
   [[nodiscard]] const analysis::AbiSpec* abi() const noexcept { return abi_; }
 
+  /// Where the functions this one calls take their arguments and leave their
+  /// results (see analysis/abi_contract.h). Null leaves each call to what its
+  /// own site shows. Must outlive the pass run.
+  void setCalleeContracts(analysis::CalleeContracts* contracts) noexcept {
+    calleeContracts_ = contracts;
+  }
+  [[nodiscard]] analysis::CalleeContracts* calleeContracts() const noexcept {
+    return calleeContracts_;
+  }
+
   /// Declared memory regions (`PrivateRegFile`, `PrivateStack`, etc.) used by
   /// `RegionMem2Reg` and `RegionDSE`. Must outlive the pass run.
   void setRegions(const devirt::MemoryRegionMap* regions) noexcept { regions_ = regions; }
@@ -251,6 +262,7 @@ class Context {
   const analysis::CallSiteFacts* callSiteFacts_ = nullptr;
   const analysis::PathExploreOptions* pathExplore_ = nullptr;
   const analysis::AbiSpec* abi_ = nullptr;
+  analysis::CalleeContracts* calleeContracts_ = nullptr;
   const devirt::MemoryRegionMap* regions_ = nullptr;
 };
 

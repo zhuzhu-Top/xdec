@@ -241,6 +241,10 @@ bool simplifyPhis(il::Function& function) {
       if (touched) {
         function.setOperands(opId, rewritten);
       }
+      if (op.code == il::OpCode::Call) {
+        (void)rewriteCallFpArgs(function, opId,
+                                [&](il::ExprId e) { return subst.apply(function, e); });
+      }
     }
   }
   for (const PhiNode& phi : phis) {
@@ -525,6 +529,10 @@ bool narrowPhiWidths(il::Function& function) {
       }
       if (touched) {
         function.setOperands(opId, rewritten);
+      }
+      if (op.code == il::OpCode::Call) {
+        (void)rewriteCallFpArgs(function, opId,
+                                [&](il::ExprId e) { return rewriteExpr(rewriteExpr, e); });
       }
     }
   }

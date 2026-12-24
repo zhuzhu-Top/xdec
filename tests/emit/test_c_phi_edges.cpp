@@ -253,4 +253,30 @@ TEST_CASE("a dispatcher chain's cases carry their own edges", "[emit][phi]") {
   CHECK_FALSE(contains(text, "goto L_0x4000;"));
 }
 
+TEST_CASE("a do-while tests its exit before the back edge overwrites what it reads",
+          "[emit][phi][loop]") {
+  Fixture f;
+  // do { n' = n - 1 } while (n != 1): the branch reads the counter from before
+  // the decrement. Copying first and testing afterwards runs one round short.
+  const BlockId body = f.function.createBlock(0x2000);
+  const BlockId exit = f.function.createBlock(0x3000);
+  f.function.appendBranch(f.entry, 0x1000, body);
+  const il::OpId counter = f.function.appendPhi(body, 0x2000, Type::integer(64),
+                                                std::vector<ExprId>{f.entryReg("x0")});
+  const ExprId counterRef = f.function.valueRef(f.function.op(counter).result);
+  f.function.appendStore(body, 0x2004, Type::integer(64), f.i64(0x400000), counterRef);
+  f.function.appendCondBranch(body, 0x2008,
+                              f.function.binary(ExprOp::CmpNe, counterRef, f.i64(1)), body,
+                              exit);
+  f.function.setOperands(
+      counter, std::vector<ExprId>{f.entryReg("x0"),
+                                   f.function.binary(ExprOp::Sub, counterRef, f.i64(1))});
+  f.function.appendReturn(exit, 0x3000);
+
+  const std::string text = f.emit();
+  INFO(text);
+  CHECK(before(text, "== 0x1", "t0 = t0 - 0x1;"));
+  CHECK_FALSE(contains(text, "while (t0 != 0x1)"));
+}
+
 }  // namespace

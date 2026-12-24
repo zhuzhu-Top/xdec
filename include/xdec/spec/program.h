@@ -57,6 +57,7 @@ enum class Opcode : uint8_t {
   Undef,          ///< undefined value of width a -> d
   ExprUnary,      ///< aux is the ExprOp, a -> d
   ExprBinary,     ///< aux is the ExprOp, a, b -> d
+  ExprTernary,    ///< aux is the ExprOp, a, b, c -> d
   /// aux is the ExprOp, a resized to width b -> d. The 0x80 bit of aux marks a
   /// bitcast whose result is a float, which the ExprOp alone cannot say.
   Cast,

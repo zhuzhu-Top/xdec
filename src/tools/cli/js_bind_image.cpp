@@ -15,6 +15,7 @@
 #include <utility>
 #include <vector>
 
+#include "xdec/analysis/abi.h"
 #include "xdec/analysis/image_write_free.h"
 #include "xdec/analysis/lazy_table.h"
 #include "xdec/analysis/write_free_data.h"
@@ -90,6 +91,7 @@ struct JsImageData {
   std::unique_ptr<xdec::spec::SpecEngine> engine;
   std::shared_ptr<const xdec::analysis::WriteFreeDataIndex> writeFree;
   std::shared_ptr<const xdec::analysis::LazyTableIndex> lazyTables;
+  xdec::ReturnSitesQuery returnSites;
 
   xdec::Result<const xdec::spec::SpecEngine*> ensureEngine() {
     if (!engine) {
@@ -115,6 +117,15 @@ struct JsImageData {
           xdec::analysis::analyzeImageLazyTables(*eng, *image, wf.get()));
     }
     return lazyTables;
+  }
+
+  /// `eng` is what ensureEngine() returned, `facts` the image's other facts.
+  const xdec::ReturnSitesQuery& ensureReturnSites(const xdec::spec::SpecEngine& eng,
+                                                  const xdec::MemoryFacts& facts) {
+    if (!returnSites) {
+      returnSites = xdec::analysis::returnSitesOf(eng, *image, facts);
+    }
+    return returnSites;
   }
 };
 
@@ -144,7 +155,7 @@ void execResFinalizer(JSRuntime*, JSValue val) {
 JSValue jsExecResReadBytes(JSContext* ctx, JSValueConst thisVal, int argc, JSValueConst* argv) {
   auto* d = static_cast<JsExecResData*>(JS_GetOpaque2(ctx, thisVal, gExecResClassId));
   if (d == nullptr || !d->mem) {
-    return JS_ThrowInternalError(ctx, "exec result has no memory backing");
+    return throwError(ctx, "exec result has no memory backing");
   }
   uint64_t addr = 0;
   uint64_t len = 0;
@@ -247,95 +258,178 @@ JSValue hlStmtToJs(JSContext* ctx, const xdec::emit::HlStmt& st, JSValue switche
 JSValue jsDecompExec(JSContext* ctx, JSValueConst thisVal, int argc, JSValueConst* argv) {
   auto* d = static_cast<JsDecompData*>(JS_GetOpaque2(ctx, thisVal, gDecompClassId));
   if (d == nullptr || !d->fn) {
-    return JS_ThrowInternalError(ctx, "decompile result has no IL function");
+    return throwError(ctx, "decompile result has no IL function");
   }
+  const auto abi = xdec::analysis::AbiSpec::defaultFor(*d->fn);
   auto mem = std::make_shared<xdec::il::ExecMemory>();
   uint64_t maxSteps = 200000;
   xdec::il::Interpreter interp(*d->fn, mem.get());
 
-  if (argc >= 1 && JS_IsObject(argv[0])) {
+  if (argc >= 1 && !JS_IsUndefined(argv[0]) && !JS_IsNull(argv[0])) {
+    if (!JS_IsObject(argv[0]) || JS_IsArray(argv[0])) {
+      return JS_ThrowTypeError(ctx, "exec(opts?) expects an options object");
+    }
     JSValue opts = argv[0];
     JSValue maxV = JS_GetPropertyStr(ctx, opts, "max_steps");
-    if (JS_IsNumber(maxV)) {
-      (void)toUint64(ctx, maxV, maxSteps);
+    if (!JS_IsUndefined(maxV)) {
+      if (!toUint64(ctx, maxV, maxSteps)) {
+        JS_FreeValue(ctx, maxV);
+        return JS_ThrowTypeError(ctx, "exec: max_steps must be a non-negative integer");
+      }
     }
     JS_FreeValue(ctx, maxV);
 
     JSValue argsV = JS_GetPropertyStr(ctx, opts, "args");
-    if (JS_IsArray(argsV)) {
+    if (!JS_IsUndefined(argsV)) {
+      if (!JS_IsArray(argsV)) {
+        JS_FreeValue(ctx, argsV);
+        return JS_ThrowTypeError(ctx, "exec: args must be an array");
+      }
       JSValue lenV = JS_GetPropertyStr(ctx, argsV, "length");
       uint64_t n = 0;
-      if (toUint64(ctx, lenV, n)) {
-        for (uint64_t i = 0; i < n && i < 8; ++i) {
-          JSValue el = JS_GetPropertyUint32(ctx, argsV, static_cast<uint32_t>(i));
-          uint64_t v = 0;
-          if (toUint64(ctx, el, v)) {
-            const auto rid = d->fn->registers().find(std::format("x{}", i));
-            if (rid.valid()) interp.writeRegister(rid, {v, 0});
-          }
-          JS_FreeValue(ctx, el);
-        }
-      }
+      const bool hasLen = toUint64(ctx, lenV, n);
       JS_FreeValue(ctx, lenV);
+      if (!hasLen) {
+        JS_FreeValue(ctx, argsV);
+        return JS_ThrowTypeError(ctx, "exec: invalid args length");
+      }
+      if (n > abi.intArgRegs.size()) {
+        JS_FreeValue(ctx, argsV);
+        return JS_ThrowRangeError(ctx, "exec: args length %llu exceeds %zu ABI argument registers",
+                                  static_cast<unsigned long long>(n), abi.intArgRegs.size());
+      }
+      for (uint64_t i = 0; i < n; ++i) {
+        JSValue el = JS_GetPropertyUint32(ctx, argsV, static_cast<uint32_t>(i));
+        uint64_t v = 0;
+        const bool ok = toUint64(ctx, el, v);
+        JS_FreeValue(ctx, el);
+        if (!ok) {
+          JS_FreeValue(ctx, argsV);
+          return JS_ThrowTypeError(
+              ctx, "exec: args[%llu] must be a non-negative integer, BigInt, or numeric string",
+              static_cast<unsigned long long>(i));
+        }
+        const auto rid = abi.intArgRegs[static_cast<std::size_t>(i)];
+        if (rid.valid()) interp.writeRegister(rid, {v, 0});
+      }
     }
     JS_FreeValue(ctx, argsV);
 
     JSValue regsV = JS_GetPropertyStr(ctx, opts, "regs");
-    if (JS_IsObject(regsV)) {
+    if (!JS_IsUndefined(regsV)) {
+      if (!JS_IsObject(regsV) || JS_IsArray(regsV)) {
+        JS_FreeValue(ctx, regsV);
+        return JS_ThrowTypeError(ctx, "exec: regs must be an object");
+      }
       JSPropertyEnum* props = nullptr;
       uint32_t propCount = 0;
-      if (JS_GetOwnPropertyNames(ctx, &props, &propCount, regsV, JS_GPN_STRING_MASK | JS_GPN_ENUM_ONLY) == 0) {
-        for (uint32_t i = 0; i < propCount; ++i) {
-          const char* rname = JS_AtomToCString(ctx, props[i].atom);
-          JSValue rv = JS_GetProperty(ctx, regsV, props[i].atom);
-          uint64_t val = 0;
-          if (rname != nullptr && toUint64(ctx, rv, val)) {
-            const auto rid = d->fn->registers().find(rname);
-            if (rid.valid()) interp.writeRegister(rid, {val, 0});
-          }
-          if (rname != nullptr) JS_FreeCString(ctx, rname);
-          JS_FreeValue(ctx, rv);
-        }
-        JS_FreePropertyEnum(ctx, props, propCount);
+      if (JS_GetOwnPropertyNames(ctx, &props, &propCount, regsV,
+                                 JS_GPN_STRING_MASK | JS_GPN_ENUM_ONLY) != 0) {
+        JS_FreeValue(ctx, regsV);
+        return JS_EXCEPTION;
       }
+      for (uint32_t i = 0; i < propCount; ++i) {
+        const char* rname = JS_AtomToCString(ctx, props[i].atom);
+        JSValue rv = JS_GetProperty(ctx, regsV, props[i].atom);
+        if (rname == nullptr) {
+          JS_FreeValue(ctx, rv);
+          JS_FreePropertyEnum(ctx, props, propCount);
+          JS_FreeValue(ctx, regsV);
+          return JS_ThrowTypeError(ctx, "exec: invalid register key");
+        }
+        const auto rid = d->fn->registers().find(rname);
+        if (!rid.valid()) {
+          const std::string badName{rname};
+          JS_FreeCString(ctx, rname);
+          JS_FreeValue(ctx, rv);
+          JS_FreePropertyEnum(ctx, props, propCount);
+          JS_FreeValue(ctx, regsV);
+          return JS_ThrowRangeError(ctx, "exec: unknown register '%s'", badName.c_str());
+        }
+        uint64_t val = 0;
+        const bool ok = toUint64(ctx, rv, val);
+        JS_FreeValue(ctx, rv);
+        if (!ok) {
+          const std::string badName{rname};
+          JS_FreeCString(ctx, rname);
+          JS_FreePropertyEnum(ctx, props, propCount);
+          JS_FreeValue(ctx, regsV);
+          return JS_ThrowTypeError(ctx, "exec: invalid value for register '%s'", badName.c_str());
+        }
+        interp.writeRegister(rid, {val, 0});
+        JS_FreeCString(ctx, rname);
+      }
+      JS_FreePropertyEnum(ctx, props, propCount);
     }
     JS_FreeValue(ctx, regsV);
 
     JSValue memV = JS_GetPropertyStr(ctx, opts, "mem");
-    if (JS_IsObject(memV)) {
+    if (!JS_IsUndefined(memV)) {
+      if (!JS_IsObject(memV) || JS_IsArray(memV)) {
+        JS_FreeValue(ctx, memV);
+        return JS_ThrowTypeError(ctx, "exec: mem must be an object");
+      }
       JSPropertyEnum* props = nullptr;
       uint32_t propCount = 0;
-      if (JS_GetOwnPropertyNames(ctx, &props, &propCount, memV, JS_GPN_STRING_MASK | JS_GPN_ENUM_ONLY) == 0) {
-        for (uint32_t i = 0; i < propCount; ++i) {
-          const char* addrStr = JS_AtomToCString(ctx, props[i].atom);
-          JSValue mv = JS_GetProperty(ctx, memV, props[i].atom);
-          if (addrStr != nullptr) {
-            uint64_t addr = 0;
-            try {
-              addr = std::stoull(addrStr, nullptr, 0);
-            } catch (...) {
-              addr = 0;
-            }
-            std::size_t off = 0, len = 0, bpe = 0;
-            JSValue ab = JS_GetTypedArrayBuffer(ctx, mv, &off, &len, &bpe);
-            if (!JS_IsException(ab)) {
-              std::size_t abLen = 0;
-              const uint8_t* ptr = JS_GetArrayBuffer(ctx, &abLen, ab);
-              if (ptr != nullptr && off + len <= abLen) {
-                std::vector<std::byte> seed(len);
-                std::memcpy(seed.data(), ptr + off, len);
-                mem->seed(addr, seed);
-              }
-              JS_FreeValue(ctx, ab);
-            } else {
-              JS_FreeValue(ctx, JS_GetException(ctx));
-            }
-            JS_FreeCString(ctx, addrStr);
-          }
-          JS_FreeValue(ctx, mv);
-        }
-        JS_FreePropertyEnum(ctx, props, propCount);
+      if (JS_GetOwnPropertyNames(ctx, &props, &propCount, memV,
+                                 JS_GPN_STRING_MASK | JS_GPN_ENUM_ONLY) != 0) {
+        JS_FreeValue(ctx, memV);
+        return JS_EXCEPTION;
       }
+      for (uint32_t i = 0; i < propCount; ++i) {
+        const char* addrStr = JS_AtomToCString(ctx, props[i].atom);
+        JSValue mv = JS_GetProperty(ctx, memV, props[i].atom);
+        if (addrStr == nullptr) {
+          JS_FreeValue(ctx, mv);
+          JS_FreePropertyEnum(ctx, props, propCount);
+          JS_FreeValue(ctx, memV);
+          return JS_ThrowTypeError(ctx, "exec: invalid memory address key");
+        }
+        const std::string addrKey{addrStr};
+        JS_FreeCString(ctx, addrStr);
+        uint64_t addr = 0;
+        bool addrOk = false;
+        if (!addrKey.empty() && addrKey[0] != '-' && addrKey[0] != '+' &&
+            std::isspace(static_cast<unsigned char>(addrKey[0])) == 0) {
+          try {
+            std::size_t idx = 0;
+            addr = std::stoull(addrKey, &idx, 0);
+            addrOk = (idx == addrKey.size());
+          } catch (...) {
+            addrOk = false;
+          }
+        }
+        if (!addrOk) {
+          JS_FreeValue(ctx, mv);
+          JS_FreePropertyEnum(ctx, props, propCount);
+          JS_FreeValue(ctx, memV);
+          return JS_ThrowTypeError(ctx, "exec: invalid memory address '%s'", addrKey.c_str());
+        }
+        std::size_t off = 0, len = 0, bpe = 0;
+        JSValue ab = JS_GetTypedArrayBuffer(ctx, mv, &off, &len, &bpe);
+        JS_FreeValue(ctx, mv);
+        if (JS_IsException(ab)) {
+          JS_FreeValue(ctx, JS_GetException(ctx));
+          JS_FreePropertyEnum(ctx, props, propCount);
+          JS_FreeValue(ctx, memV);
+          return JS_ThrowTypeError(ctx, "exec: mem['%s'] must be a TypedArray (e.g. Uint8Array)",
+                                   addrKey.c_str());
+        }
+        std::size_t abLen = 0;
+        const uint8_t* ptr = JS_GetArrayBuffer(ctx, &abLen, ab);
+        if (ptr == nullptr || off + len > abLen) {
+          JS_FreeValue(ctx, ab);
+          JS_FreePropertyEnum(ctx, props, propCount);
+          JS_FreeValue(ctx, memV);
+          return JS_ThrowTypeError(ctx, "exec: mem['%s'] has an invalid backing buffer",
+                                   addrKey.c_str());
+        }
+        std::vector<std::byte> seed(len);
+        std::memcpy(seed.data(), ptr + off, len);
+        mem->seed(addr, seed);
+        JS_FreeValue(ctx, ab);
+      }
+      JS_FreePropertyEnum(ctx, props, propCount);
     }
     JS_FreeValue(ctx, memV);
   }
@@ -361,17 +455,18 @@ JSValue jsDecompExec(JSContext* ctx, JSValueConst thisVal, int argc, JSValueCons
   if (!outcome.detail.empty()) {
     JS_SetPropertyStr(ctx, res, "detail", makeString(ctx, outcome.detail));
   }
-  const uint64_t retVal = outcome.returnValue.has_value()
-                              ? outcome.returnValue->lo
-                              : (d->fn->registers().find("x0").valid()
-                                     ? interp.readRegister(d->fn->registers().find("x0")).lo
-                                     : 0);
+  const uint64_t retVal =
+      outcome.returnValue.has_value()
+          ? outcome.returnValue->lo
+          : (!abi.intRetRegs.empty() && abi.intRetRegs.front().valid()
+                 ? interp.readRegister(abi.intRetRegs.front()).lo
+                 : 0);
   JS_SetPropertyStr(ctx, res, "ret", JS_NewBigUint64(ctx, retVal));
 
   JSValue regsOut = JS_NewObject(ctx);
-  for (unsigned i = 0; i < 8; ++i) {
-    const std::string rn = std::format("x{}", i);
-    if (const auto rid = d->fn->registers().find(rn); rid.valid()) {
+  for (const auto rid : abi.intArgRegs) {
+    if (rid.valid() && d->fn->registers().contains(rid)) {
+      const std::string rn{d->fn->registers().nameOf(rid)};
       JS_SetPropertyStr(ctx, regsOut, rn.c_str(),
                         JS_NewBigUint64(ctx, interp.readRegister(rid).lo));
     }
@@ -704,13 +799,13 @@ JSValue jsImgCallees(JSContext* ctx, JSValueConst thisVal, int argc, JSValueCons
     return JS_ThrowTypeError(ctx, "callees(funcVa) requires an address");
   }
   auto engRes = d->ensureEngine();
-  if (!engRes) return JS_ThrowInternalError(ctx, "%s", engRes.error().format().c_str());
+  if (!engRes) return throwError(ctx, engRes.error().format());
   const auto reader = [img = d->image](uint64_t va, std::span<std::byte> b) { return img->read(va, b); };
   xdec::MemoryFacts facts;
   facts.immutable = [img = d->image](uint64_t va, uint64_t sz) { return img->isImmutable(va, sz); };
   facts.executable = [img = d->image](uint64_t va) { return img->isExecutable(va); };
   auto lifted = xdec::spec::liftFunction(**engRes, reader, funcVa, facts);
-  if (!lifted) return JS_ThrowInternalError(ctx, "%s", lifted.error().format().c_str());
+  if (!lifted) return throwError(ctx, lifted.error().format());
 
   JSValue arr = JS_NewArray(ctx);
   uint32_t idx = 0;
@@ -746,7 +841,7 @@ JSValue jsImgDisasm(JSContext* ctx, JSValueConst thisVal, int argc, JSValueConst
   uint64_t count = 20;
   if (argc >= 2 && !JS_IsUndefined(argv[1])) (void)toUint64(ctx, argv[1], count);
   auto engRes = d->ensureEngine();
-  if (!engRes) return JS_ThrowInternalError(ctx, "%s", engRes.error().format().c_str());
+  if (!engRes) return throwError(ctx, engRes.error().format());
   const auto& eng = **engRes;
   const unsigned width = std::max(1u, eng.program().insnWidth / 8u);
 
@@ -806,7 +901,7 @@ JSValue jsImgCoverage(JSContext* ctx, JSValueConst thisVal, int argc, JSValueCon
   uint64_t limit = 20;
   if (argc >= 1 && !JS_IsUndefined(argv[0])) (void)toUint64(ctx, argv[0], limit);
   auto engRes = d->ensureEngine();
-  if (!engRes) return JS_ThrowInternalError(ctx, "%s", engRes.error().format().c_str());
+  if (!engRes) return throwError(ctx, engRes.error().format());
   const auto& eng = **engRes;
   const unsigned width = std::max(1u, eng.program().insnWidth / 8u);
 
@@ -924,7 +1019,7 @@ JSValue jsImgIsWriteFree(JSContext* ctx, JSValueConst thisVal, int argc, JSValue
   if (argc < 1 || !toUint64(ctx, argv[0], va)) return JS_ThrowTypeError(ctx, "va required");
   if (argc >= 2 && !JS_IsUndefined(argv[1])) (void)toUint64(ctx, argv[1], sz);
   auto wf = d->ensureWriteFree();
-  if (!wf) return JS_ThrowInternalError(ctx, "%s", wf.error().format().c_str());
+  if (!wf) return throwError(ctx, wf.error().format());
   return JS_NewBool(ctx, (*wf)->isWriteFree(va, sz));
 }
 
@@ -999,7 +1094,7 @@ JSValue jsImgDecompile(JSContext* ctx, JSValueConst thisVal, int argc, JSValueCo
   }
 
   auto engRes = d->ensureEngine();
-  if (!engRes) return JS_ThrowInternalError(ctx, "%s", engRes.error().format().c_str());
+  if (!engRes) return throwError(ctx, engRes.error().format());
   std::shared_ptr<const xdec::analysis::WriteFreeDataIndex> wf;
   std::shared_ptr<const xdec::analysis::LazyTableIndex> lt;
   if (foldWriteFree) {
@@ -1012,7 +1107,8 @@ JSValue jsImgDecompile(JSContext* ctx, JSValueConst thisVal, int argc, JSValueCo
   const auto& img = *d->image;
   const xdec::binary::TargetProfile profile = xdec::binary::inferTargetProfile(img);
   const xdec::ByteReader reader = xdec::cli::imageReaderOf(img, lt);
-  const xdec::MemoryFacts facts = xdec::cli::memoryFactsOf(img, wf, lt);
+  xdec::MemoryFacts facts = xdec::cli::memoryFactsOf(img, wf, lt);
+  facts.returnSites = d->ensureReturnSites(**engRes, facts);
 
   xdec::pass::Registry registry;
   xdec::passes::registerBuiltinPasses(registry);
@@ -1031,7 +1127,7 @@ JSValue jsImgDecompile(JSContext* ctx, JSValueConst thisVal, int argc, JSValueCo
   opts.emit.addresses = xdec::cli::addressDescriberOf(img);
 
   auto res = xdec::decompileToC(**engRes, reader, entryVa, registry, opts);
-  if (!res) return JS_ThrowInternalError(ctx, "%s", res.error().format().c_str());
+  if (!res) return throwError(ctx, res.error().format());
 
   JSValue outObj = JS_NewObjectClass(ctx, gDecompClassId);
   auto* holder = new JsDecompData{std::move(res->function)};

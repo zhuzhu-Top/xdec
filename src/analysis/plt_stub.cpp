@@ -174,4 +174,17 @@ std::optional<std::string> importNameForPltStub(uint64_t stubVa, const ByteReade
   return bound.importName;
 }
 
+std::optional<uint64_t> definitionBehind(uint64_t target, const ByteReader& reader,
+                                         const MemoryFacts& facts) {
+  const std::optional<uint64_t> got = pltGotSlot(reader, target);
+  if (!got.has_value()) {
+    return target;
+  }
+  const LoaderValue bound = facts.loaderValueAt(*got);
+  if (!bound.hasAddress || !facts.isExecutable(bound.address)) {
+    return std::nullopt;
+  }
+  return bound.address;
+}
+
 }  // namespace xdec::analysis

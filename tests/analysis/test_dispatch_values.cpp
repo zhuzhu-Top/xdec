@@ -3,6 +3,10 @@
 // constant/select structure -- no memory involved.
 #include <catch2/catch_test_macros.hpp>
 
+#include <cstddef>
+#include <span>
+#include <vector>
+
 #include "il/il_test_support.h"
 #include "xdec/analysis/dispatch_values.h"
 #include "xdec/il/function.h"
@@ -113,4 +117,51 @@ TEST_CASE("a value count that does not match the target count is not a match",
   const ExprId index = f.function.select(cond, f.i64(0x10), f.i64(0x20));
 
   CHECK(!matchDispatchValues(f.function, index, 3).has_value());
+}
+
+TEST_CASE("a table read back gives every index that reaches each target",
+          "[analysis][dispatch-values]") {
+  Fixture f;
+  const BlockId even = f.function.createBlock(0x2000);
+  const BlockId odd = f.function.createBlock(0x3000);
+  // (x0 & 3) + 4: the domain is 4..7, so nothing here starts at zero.
+  const ExprId index = f.function.binary(
+      ExprOp::Add, f.function.binary(ExprOp::And, f.entryReg("x0"), f.i64(3)), f.i64(4));
+  const ExprId address = f.function.binary(ExprOp::Add, f.i64(0x8000),
+                                           f.function.binary(ExprOp::Shl, index, f.i64(3)));
+  const ExprId loaded = f.function.valueRef(
+      f.function.appendLoad(f.entry, 0x1000, Type::integer(64), address));
+  const il::OpId branch = f.function.appendIndirectBranch(f.entry, 0x1004, loaded);
+  const std::vector<BlockId> targets{even, odd};
+  f.function.setTargets(branch, targets);
+  f.function.appendReturn(even, 0x2000);
+  f.function.appendReturn(odd, 0x3000);
+  f.function.rebuildEdges();
+  const auto dominators = xdec::analysis::Dominators::compute(f.function);
+  const auto table = xdec::analysis::matchJumpTable(f.function, loaded);
+  REQUIRE(table.has_value());
+
+  uint64_t lastEntry = 0x3000;
+  const xdec::ByteReader image = [&](uint64_t va, std::span<std::byte> out) -> xdec::Result<void> {
+    if (va < 0x8020 || va >= 0x8040 || va % 8 != 0) {
+      return xdec::err(xdec::DiagCode::UnmappedAddress, "unmapped");
+    }
+    const uint64_t slot = (va - 0x8000) / 8;
+    const uint64_t entry = slot == 7 ? lastEntry : slot % 2 == 0 ? 0x2000 : 0x3000;
+    for (std::size_t i = 0; i < out.size(); ++i) {
+      out[i] = static_cast<std::byte>((entry >> (i * 8)) & 0xffu);
+    }
+    return {};
+  };
+  const auto match = [&] {
+    return xdec::analysis::matchTableCases(f.function, dominators, f.entry, *table, targets, image);
+  };
+
+  const auto cases = match();
+  REQUIRE(cases.has_value());
+  CHECK(cases->values == std::vector<std::vector<uint64_t>>{{4, 6}, {5, 7}});
+
+  // One entry that leads somewhere else, and no label can be trusted.
+  lastEntry = 0x4000;
+  CHECK(!match().has_value());
 }

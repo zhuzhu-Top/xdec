@@ -528,10 +528,18 @@ class Parser {
       }
       case OpCode::Return: {
         opId = function_->appendReturn(block, address);
-        // Optional SSA-level annotation: `return value`.
-        if (!cursor.atEnd()) {
+        // Optional SSA-level annotation: `return value`, or one value per
+        // member of a float aggregate.
+        std::vector<ExprId> values;
+        while (!cursor.atEnd()) {
+          if (!values.empty() && !cursor.consume(',')) {
+            return fail(line.number, "expected ',' between returned values");
+          }
           XDEC_TRY(const ExprId value, parseExpr(line, cursor));
-          function_->setOperands(opId, std::span<const ExprId>{&value, 1});
+          values.push_back(value);
+        }
+        if (!values.empty()) {
+          function_->setOperands(opId, values);
         }
         break;
       }

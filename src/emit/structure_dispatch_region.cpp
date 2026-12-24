@@ -64,6 +64,13 @@ std::size_t Structurizer::collapseRegionDispatchTree(Stmt& stmt,
       continue;
     }
     const std::size_t innerCount = inner.cases.size();
+    if (!stmt.caseAliases.empty() || !inner.caseAliases.empty()) {
+      stmt.caseAliases.resize(stmt.cases.size());
+      inner.caseAliases.resize(innerCount);
+      const auto slot = stmt.caseAliases.begin() + static_cast<std::ptrdiff_t>(index);
+      stmt.caseAliases.insert(stmt.caseAliases.erase(slot), inner.caseAliases.begin(),
+                              inner.caseAliases.end());
+    }
     stmt.cases[index] = inner.cases[0];
     stmt.casePreds[index] = inner.casePreds.empty() ? target : inner.casePreds[0];
     stmt.caseBodies[index] = std::move(inner.caseBodies[0]);

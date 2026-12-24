@@ -4,6 +4,7 @@
 #include <atomic>
 #include <cctype>
 #include <chrono>
+#include <cmath>
 #include <condition_variable>
 #include <cstdio>
 #include <cstring>
@@ -66,11 +67,19 @@ bool globMatchCI(std::string_view pattern, std::string_view text) noexcept {
 
 bool toUint64(JSContext* ctx, JSValueConst val, uint64_t& out) noexcept {
   if (JS_IsBigInt(val)) {
+    // Reject negative BigInts (`JS_ToBigUint64` wraps mod 2^64).
+    int64_t s = 0;
+    if (JS_ToBigInt64(ctx, &s, val) == 0 && s < 0) {
+      return false;
+    }
     return JS_ToBigUint64(ctx, &out, val) == 0;
   }
   if (JS_IsNumber(val)) {
     double d = 0.0;
-    if (JS_ToFloat64(ctx, &d, val) != 0 || d < 0.0) return false;
+    if (JS_ToFloat64(ctx, &d, val) != 0 || !std::isfinite(d) || d < 0.0 ||
+        std::trunc(d) != d || d >= 18446744073709551616.0) {
+      return false;
+    }
     out = static_cast<uint64_t>(d);
     return true;
   }
@@ -79,12 +88,15 @@ bool toUint64(JSContext* ctx, JSValueConst val, uint64_t& out) noexcept {
     if (s == nullptr) return false;
     bool ok = false;
     try {
-      std::size_t idx = 0;
       const std::string str{s};
-      const uint64_t v = std::stoull(str, &idx, 0);
-      if (idx == str.size()) {
-        out = v;
-        ok = true;
+      if (!str.empty() && str[0] != '-' && str[0] != '+' &&
+          std::isspace(static_cast<unsigned char>(str[0])) == 0) {
+        std::size_t idx = 0;
+        const uint64_t v = std::stoull(str, &idx, 0);
+        if (idx == str.size()) {
+          out = v;
+          ok = true;
+        }
       }
     } catch (...) {
       ok = false;
@@ -113,6 +125,14 @@ std::string toStdString(JSContext* ctx, JSValueConst val) {
 
 JSValue makeString(JSContext* ctx, std::string_view s) {
   return JS_NewStringLen(ctx, s.data(), s.size());
+}
+
+JSValue throwError(JSContext* ctx, std::string_view message) {
+  JSValue err = JS_NewError(ctx);
+  if (JS_IsException(err)) return err;
+  JS_DefinePropertyValueStr(ctx, err, "message", makeString(ctx, message),
+                            JS_PROP_WRITABLE | JS_PROP_CONFIGURABLE);
+  return JS_Throw(ctx, err);
 }
 
 JSValue makeUint8Array(JSContext* ctx, const uint8_t* data, std::size_t len) {
@@ -467,7 +487,7 @@ JSValue jsZlibInflate(JSContext* ctx, JSValueConst, int argc, JSValueConst* argv
   auto res = xdec::dex::inflateRawDeflate(std::span<const uint8_t>{ptr + off, len}, out);
   JS_FreeValue(ctx, ab);
   if (!res) {
-    return JS_ThrowInternalError(ctx, "%s", res.error().format().c_str());
+    return js::throwError(ctx, res.error().format());
   }
   return js::makeUint8Array(ctx, out.data(), out.size());
 }
@@ -533,6 +553,9 @@ globalThis.img = null;
 globalThis.apk = null;
 globalThis._last_out = "";
 globalThis.__xdec_fmt = function(v) {
+  if (v instanceof Error) {
+    return String(v);
+  }
   try {
     return JSON.stringify(v, (_, val) => typeof val === "bigint" ? ("0x" + val.toString(16)) : val, 2);
   } catch (_) {
@@ -557,7 +580,15 @@ struct JsEngine::Impl {
 JsEngine::JsEngine() : impl_(std::make_unique<Impl>()) {
   impl_->rt = JS_NewRuntime();
   JS_SetMemoryLimit(impl_->rt, 1024ULL * 1024ULL * 1024ULL);  // 1 GiB generous ceiling
-  JS_SetMaxStackSize(impl_->rt, 8ULL * 1024ULL * 1024ULL);
+  // Keep QuickJS's virtual stack budget safely below the OS thread stack
+  // (1 MiB default on Windows, 8 MiB on Linux) so infinite recursion throws a
+  // catchable RangeError instead of crashing with an OS stack overflow.
+#if defined(_WIN32)
+  constexpr std::size_t kMaxJsStackSize = 256ULL * 1024ULL;
+#else
+  constexpr std::size_t kMaxJsStackSize = 1024ULL * 1024ULL;
+#endif
+  JS_SetMaxStackSize(impl_->rt, kMaxJsStackSize);
   JS_SetInterruptHandler(impl_->rt, qjsInterruptHandler, &impl_->state);
 
   impl_->ctx = JS_NewContext(impl_->rt);
@@ -616,6 +647,7 @@ JsEngine::~JsEngine() = default;
 
 JsOpenResult JsEngine::openTarget(std::string_view path, std::string_view alias) {
   JsOpenResult res;
+  JS_UpdateStackTop(impl_->rt);
   JSContext* ctx = impl_->ctx;
 
   JSValue global = JS_GetGlobalObject(ctx);
@@ -655,12 +687,13 @@ JsOpenResult JsEngine::openTarget(std::string_view path, std::string_view alias)
   return res;
 }
 
-JsEvalResult JsEngine::eval(std::string_view code, uint64_t timeoutMs,
-                            std::size_t maxOutputBytes) {
-  JsEvalResult res;
-  std::string captured;
-  impl_->state.activeOut = &captured;
-  impl_->state.interrupted.store(false, std::memory_order_relaxed);
+namespace {
+
+[[nodiscard]] JSValue evalAndDrainJobs(JSRuntime* rt, JSContext* ctx, EngineState& state,
+                                       std::string_view code, const char* filename,
+                                       uint64_t timeoutMs) {
+  JS_UpdateStackTop(rt);
+  state.interrupted.store(false, std::memory_order_relaxed);
 
   obs::Job job{"xdec_eval"};
   if (timeoutMs > 0) {
@@ -677,14 +710,33 @@ JsEvalResult JsEngine::eval(std::string_view code, uint64_t timeoutMs,
       std::unique_lock<std::mutex> lock(stopMu);
       if (!stopCv.wait_for(lock, std::chrono::milliseconds{timeoutMs}, [&] { return finished; })) {
         job.requestCancel();
-        impl_->state.interrupted.store(true, std::memory_order_relaxed);
+        state.interrupted.store(true, std::memory_order_relaxed);
       }
     });
   }
 
-  JSContext* ctx = impl_->ctx;
   const std::string src{code};
-  JSValue val = JS_Eval(ctx, src.c_str(), src.size(), "<xdec_eval>", JS_EVAL_TYPE_GLOBAL);
+  JSValue val = JS_Eval(ctx, src.c_str(), src.size(), filename, JS_EVAL_TYPE_GLOBAL);
+
+  if (!JS_IsException(val)) {
+    JSContext* pctx = nullptr;
+    while (true) {
+      if (state.interrupted.load(std::memory_order_relaxed)) {
+        JS_FreeValue(ctx, val);
+        val = JS_EXCEPTION;
+        break;
+      }
+      const int jobRc = JS_ExecutePendingJob(rt, &pctx);
+      if (jobRc < 0) {
+        JS_FreeValue(ctx, val);
+        val = JS_EXCEPTION;
+        break;
+      }
+      if (jobRc == 0) {
+        break;
+      }
+    }
+  }
 
   if (watchdog.joinable()) {
     {
@@ -694,13 +746,29 @@ JsEvalResult JsEngine::eval(std::string_view code, uint64_t timeoutMs,
     stopCv.notify_all();
     watchdog.join();
   }
+  return val;
+}
+
+}  // namespace
+
+JsEvalResult JsEngine::eval(std::string_view code, uint64_t timeoutMs,
+                            std::size_t maxOutputBytes) {
+  JsEvalResult res;
+  std::string captured;
+  impl_->state.activeOut = &captured;
+
+  JSContext* ctx = impl_->ctx;
+  JSValue val = evalAndDrainJobs(impl_->rt, ctx, impl_->state, code, "<xdec_eval>", timeoutMs);
   impl_->state.activeOut = nullptr;
 
   if (JS_IsException(val)) {
     res.ok = false;
-    res.error = impl_->state.interrupted.load(std::memory_order_relaxed)
-                    ? "TimeoutError: xdec_eval interrupted after timeout_ms"
-                    : extractExceptionText(ctx);
+    if (impl_->state.interrupted.load(std::memory_order_relaxed)) {
+      JS_FreeValue(ctx, JS_GetException(ctx));
+      res.error = "TimeoutError: xdec_eval interrupted after timeout_ms";
+    } else {
+      res.error = extractExceptionText(ctx);
+    }
   } else {
     res.ok = true;
     if (!JS_IsUndefined(val)) {
@@ -734,7 +802,8 @@ JsEvalResult JsEngine::eval(std::string_view code, uint64_t timeoutMs,
 }
 
 int JsEngine::runFile(std::string_view scriptPath,
-                      std::span<const std::string_view> scriptArgs) {
+                      std::span<const std::string_view> scriptArgs,
+                      uint64_t timeoutMs) {
   std::ifstream in(std::filesystem::path{scriptPath}, std::ios::binary);
   if (!in) {
     std::fprintf(stderr, "error: cannot open script '%.*s'\n",
@@ -755,8 +824,13 @@ int JsEngine::runFile(std::string_view scriptPath,
   JS_FreeValue(ctx, global);
 
   const std::string fileStr{scriptPath};
-  JSValue val = JS_Eval(ctx, src.c_str(), src.size(), fileStr.c_str(), JS_EVAL_TYPE_GLOBAL);
+  JSValue val = evalAndDrainJobs(impl_->rt, ctx, impl_->state, src, fileStr.c_str(), timeoutMs);
   if (JS_IsException(val)) {
+    if (impl_->state.interrupted.load(std::memory_order_relaxed)) {
+      JS_FreeValue(ctx, JS_GetException(ctx));
+      std::fprintf(stderr, "TimeoutError: script interrupted after timeout_ms\n");
+      return 124;
+    }
     const std::string err = extractExceptionText(ctx);
     std::fprintf(stderr, "%s\n", err.c_str());
     return 1;

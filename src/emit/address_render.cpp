@@ -92,6 +92,9 @@ std::optional<AddressRenderResult> AddressRenderer::renderPointerOffset(
     const uint64_t mag = address.byteOffset > 0
                              ? static_cast<uint64_t>(address.byteOffset)
                              : static_cast<uint64_t>(-address.byteOffset);
+    if (const HlType type = ctx_.hlTypes.of(*pointer); type.isPointer() && !type.countsBytes()) {
+      pointer = HlExpr::makeCast("uint8_t*", std::move(pointer));
+    }
     pointer = HlExpr::makeBinary(address.byteOffset > 0 ? "+" : "-",
                                  std::move(pointer), HlExpr::makeConst(mag));
   }

@@ -77,7 +77,7 @@ function @<entryVa> name="<name>" arch=<arch> maturity=<level> {
 | `brind <expr> -> unresolved` | 计算跳转，目标未解析。这是真实状态，不是缺字段 |
 | `brind <expr> -> [b1, b2]` | 已解析的目标集 |
 | `call <expr>` | **不是**终结符：控制流通常会回来。已证明不返回的调用后面跟 `unreachable` |
-| `ret` | |
+| `ret` / `ret <expr>` / `ret <expr>, <expr>, …` | `ssa` 起带返回值：一个操作数；同构浮点聚合（HFA）每个成员一个，至多 4 个且类型相同 |
 | `nop` | |
 | `unreachable` | |
 | `unimplemented "<mnemonic>"` | 无法解码或提升的指令。是终结符，因为它之后同块内的一切都不可信 |
@@ -103,7 +103,8 @@ extract:i8(a, 24)          ; 从第 24 位起取 8 位
 concat:i64(hi, lo)
 clz  ctz  popcount  bswap  brev
 select:i64(cond, ifTrue, ifFalse)
-fadd:f64  fsub  fmul  fdiv  fneg  fabs  fsqrt
+fadd:f64  fsub  fmul  fdiv  fneg  fabs  fsqrt  fceil
+fmuladd:f64 %a, %b, %c   // rounded once, unlike an fadd of an fmul
 fcmp.eq:i1  fcmp.lt:i1  fcmp.le:i1  fcmp.uno:i1
 inttofp.s:f64(a)  fptoint.s:i64(a)  fpconvert:f32(a)
 ```
@@ -144,7 +145,7 @@ pass 之后就跑，不是偏执：反编译 pass 的失败方式不是崩溃而
 
 - 溯源：`lifted` 级 `va` 必须存在；`origin` 必须是已注册的 pass
 - 表达式：元数为声明范围内；结果类型符合该 op 的 `ResultRule`；`const` 装得进声明宽度；
-  `extract` 不越界；`concat` 位数相加等于结果；`zext`/`sext` 不变窄、`trunc` 不变宽；
+  `extract` 不越界，结果为浮点时必须恰好是浮点向量的一个通道；`concat` 位数相加等于结果；`zext`/`sext` 不变窄、`trunc` 不变宽；
   `flagdef` 操作数个数与 `op` 匹配；`flagcond`/`flagbit` 的操作数是 `flags`；
   操作数下标严格小于使用者下标（无环）
 - 块：非空；终结符只出现在末尾；`cfg` 级起必须有终结符；phi 是块首前缀；地址不重复

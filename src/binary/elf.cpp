@@ -704,7 +704,6 @@ class ElfLoader {
   void parseSymbolRange(uint64_t tableOffset, uint64_t count, unsigned entrySize,
                         FieldReader& strings, bool fromDynamic) {
     const auto& layout = is64Bit_ ? kSymbol64 : kSymbol32;
-    symbols_.reserve(symbols_.size() + static_cast<std::size_t>(count));
 
     for (uint64_t index = 0; index < count; ++index) {
       const uint64_t base = tableOffset + index * entrySize;

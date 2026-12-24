@@ -71,6 +71,7 @@ Result<std::vector<RunStats>> Manager::run(
     context.setCallSiteFacts(callSiteFacts_);
     context.setPathExploreOptions(pathExplore_);
     context.setAbi(abi_);
+    context.setCalleeContracts(calleeContracts_);
     context.setRegions(regions_);
     if (names_) {
       context.setNames(names_);

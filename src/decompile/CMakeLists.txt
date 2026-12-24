@@ -9,6 +9,7 @@
 xdec_add_library(xdec_decompile
   SOURCES
     analysis_cache_observer.cpp
+    callee_contracts.cpp
     driver.cpp
     emit.cpp
     from_il.cpp

@@ -93,7 +93,7 @@ int commandJs(std::span<const std::string_view> args) {
   }
 
   if (!scriptPath.empty()) {
-    return engine.runFile(scriptPath, args.subspan(scriptArgsStart));
+    return engine.runFile(scriptPath, args.subspan(scriptArgsStart), timeoutMs);
   }
 
   return engine.runRepl();

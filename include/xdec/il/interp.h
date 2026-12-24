@@ -155,6 +155,9 @@ struct ExecOutcome {
   uint64_t fallthrough = 0;
   bool condition = false;
   std::optional<ConcreteValue> returnValue;
+  /// Every member when a float aggregate is returned (`returnValue` is the
+  /// first); empty for a single value.
+  std::vector<ConcreteValue> returnMembers;
   std::string detail;
 };
 

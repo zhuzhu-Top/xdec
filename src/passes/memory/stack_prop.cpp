@@ -106,8 +106,9 @@ class StackProp {
   }
 
   bool run() {
+    const std::vector<il::BlockId> reachable = function_.reversePostOrder();
     if (spLeaf_.valid()) {
-      for (const il::BlockId blockId : function_.blockHandles()) {
+      for (const il::BlockId blockId : reachable) {
         walkBlock(blockId);
       }
     }
@@ -265,7 +266,7 @@ class StackProp {
       bool isOpaque = false;
       bool isOtherStore = false;
       bool isDynEscape = false;
-      il::ExprId stackAddress;
+      int64_t stackDelta = 0;
       unsigned size = 0;
       std::optional<int64_t> callSpDelta;
       std::optional<int64_t> lowerBoundDelta;
@@ -295,11 +296,60 @@ class StackProp {
     std::vector<std::vector<MemEvent>> blockEvents(numBlockSlots);
     const analysis::StackEscapeMap escapes =
         analysis::StackEscapeMap::compute(function_, frame_);
+    buildSlotStoreIndex();
+    nonStackMemo_.clear();
 
     std::vector<StackStoreInfo> stores;
     std::unordered_map<il::ExprId, std::vector<StackLoadInfo>> loadsByAddr;
     std::vector<uint8_t> blockHasDynEscape(numBlockSlots, 0);
     std::vector<int64_t> blockMinEscape(numBlockSlots, 0);
+
+    struct ExprEscapeInfo {
+      uint8_t state = 0;  // 0=unvisited, 1=none, 2=minDelta, 3=dynSp
+      int64_t minDelta = 0;
+    };
+    std::vector<ExprEscapeInfo> exprEscapeCache(function_.exprCount());
+    auto classifyEscape = [&](il::ExprId exprId, bool includeNonOther) -> ExprEscapeInfo {
+      if (!exprId.valid() || exprId.index() >= exprEscapeCache.size()) {
+        return {1, 0};
+      }
+      ExprEscapeInfo& cached = exprEscapeCache[exprId.index()];
+      if (cached.state != 0) {
+        return cached;
+      }
+      const analysis::AddressInfo opInfo = frame_.classify(exprId);
+      if (opInfo.kind == analysis::AddressKind::StackSlot) {
+        cached = opInfo.delta < 0 ? ExprEscapeInfo{2, opInfo.delta} : ExprEscapeInfo{1, 0};
+        return cached;
+      }
+      if (!includeNonOther && opInfo.kind != analysis::AddressKind::Other) {
+        cached = {1, 0};
+        return cached;
+      }
+      const auto phiDeltas = frame_.exactStackPhiDeltas(exprId);
+      if (!phiDeltas.empty()) {
+        int64_t minD = 0;
+        bool hasNeg = false;
+        for (const int64_t d : phiDeltas) {
+          if (d < 0) {
+            minD = hasNeg ? std::min(minD, d) : d;
+            hasNeg = true;
+          }
+        }
+        cached = hasNeg ? ExprEscapeInfo{2, minD} : ExprEscapeInfo{1, 0};
+        return cached;
+      }
+      if (const auto lb = frame_.lowerBoundedStackDelta(exprId); lb.has_value()) {
+        cached = *lb < 0 ? ExprEscapeInfo{2, *lb} : ExprEscapeInfo{1, 0};
+        return cached;
+      }
+      if (frame_.mayDeriveSpPointer(exprId)) {
+        cached = {3, 0};
+        return cached;
+      }
+      cached = {1, 0};
+      return cached;
+    };
 
     for (const il::BlockId blockId : rpo) {
       const auto& ops = function_.block(blockId).ops;
@@ -339,9 +389,8 @@ class StackProp {
         };
         if (opCanEscapeOperand) {
           for (std::size_t i = 0; i < operands.size(); ++i) {
-            const analysis::AddressInfo opInfo = frame_.classify(operands[i]);
             if (op.code == il::OpCode::Store && i == 0 &&
-                opInfo.kind == analysis::AddressKind::StackSlot) {
+                frame_.classify(operands[i]).kind == analysis::AddressKind::StackSlot) {
               continue;
             }
             if (op.code == il::OpCode::Store && i == 1 && storeDestIsUnescapedStack) {
@@ -350,33 +399,24 @@ class StackProp {
               // Call is checked at that sink.
               continue;
             }
-            if (opInfo.kind == analysis::AddressKind::StackSlot) {
-              recordEscape(opInfo.delta);
-            } else if (op.code == il::OpCode::Phi ||
-                       opInfo.kind == analysis::AddressKind::Other) {
-              const auto phiDeltas = frame_.exactStackPhiDeltas(operands[i]);
-              if (!phiDeltas.empty()) {
-                for (const int64_t d : phiDeltas) {
-                  recordEscape(d);
-                }
-              } else if (const auto lb = frame_.lowerBoundedStackDelta(operands[i]);
-                         lb.has_value()) {
-                recordEscape(*lb);
-              } else if (frame_.mayDeriveSpPointer(operands[i])) {
-                opCreatesDynSpEscape = true;
-              }
+            const ExprEscapeInfo esc =
+                classifyEscape(operands[i], op.code == il::OpCode::Phi);
+            if (esc.state == 2) {
+              recordEscape(esc.minDelta);
+            } else if (esc.state == 3) {
+              opCreatesDynSpEscape = true;
             }
           }
         }
         if (opEscapeDelta.has_value()) {
           blockMinEscape[blockId.index()] =
               std::min(blockMinEscape[blockId.index()], *opEscapeDelta);
-          events.push_back({opIdx, false, false, false, false, il::ExprId{}, 0,
+          events.push_back({opIdx, false, false, false, false, 0, 0,
                             std::nullopt, std::nullopt, {}, opEscapeDelta});
         }
         if (opCreatesDynSpEscape) {
           blockHasDynEscape[blockId.index()] = 1;
-          events.push_back({opIdx, false, false, false, /*isDynEscape=*/true, il::ExprId{}, 0,
+          events.push_back({opIdx, false, false, false, /*isDynEscape=*/true, 0, 0,
                             std::nullopt, std::nullopt, {}, std::nullopt});
         }
 
@@ -387,11 +427,11 @@ class StackProp {
             preservesStack = calleeName.has_value() && isStackPreservingLibcName(*calleeName);
           }
           if (!preservesStack) {
-            events.push_back({opIdx, /*isCall=*/true, /*isOpaque=*/false, false, false, il::ExprId{},
+            events.push_back({opIdx, /*isCall=*/true, /*isOpaque=*/false, false, false, 0,
                               0, function_.callSpDelta(opId), std::nullopt, {}, std::nullopt});
           }
         } else if (op.code == il::OpCode::Intrinsic || op.code == il::OpCode::Unimplemented) {
-          events.push_back({opIdx, /*isCall=*/false, /*isOpaque=*/true, false, false, il::ExprId{},
+          events.push_back({opIdx, /*isCall=*/false, /*isOpaque=*/true, false, false, 0,
                             0, std::nullopt, std::nullopt, {}, std::nullopt});
         } else if (op.code == il::OpCode::Store && operands.size() >= 2) {
           const analysis::AddressInfo info = frame_.classify(operands[0]);
@@ -403,11 +443,11 @@ class StackProp {
             auto phiDeltas = frame_.exactStackPhiDeltas(operands[0]);
             const auto lb =
                 phiDeltas.empty() ? frame_.lowerBoundedStackDelta(operands[0]) : std::nullopt;
-            events.push_back({opIdx, false, false, /*isOtherStore=*/true, false, il::ExprId{},
+            events.push_back({opIdx, false, false, /*isOtherStore=*/true, false, 0,
                               size, std::nullopt, lb, std::move(phiDeltas), std::nullopt});
           } else if (info.kind == analysis::AddressKind::StackSlot && size > 0) {
             events.push_back(
-                {opIdx, false, false, false, false, operands[0], size, std::nullopt, std::nullopt,
+                {opIdx, false, false, false, false, info.delta, size, std::nullopt, std::nullopt,
                  {}, std::nullopt});
             stores.push_back({blockId, opIdx, operands[0], operands[1], info.delta, size});
           }
@@ -501,7 +541,7 @@ class StackProp {
       return delta + static_cast<int64_t>(size) <= minEsc;
     };
 
-    auto eventClobbers = [&](const MemEvent& ev, il::ExprId slotAddr, int64_t slotDelta,
+    auto eventClobbers = [&](const MemEvent& ev, int64_t slotDelta,
                              unsigned slotSize, bool unescapedSpill,
                              bool hasDynEscapeAtEv, int64_t minEscAtEv) -> bool {
       if (ev.isOpaque) {
@@ -541,8 +581,11 @@ class StackProp {
         }
         return !safeUnescaped;
       }
-      return frame_.mayAlias(ev.stackAddress, ev.size, slotAddr, slotSize) !=
-             analysis::AliasResult::No;
+      return ev.stackDelta < slotDelta
+                 ? (static_cast<uint64_t>(slotDelta) - static_cast<uint64_t>(ev.stackDelta)) <
+                       ev.size
+                 : (static_cast<uint64_t>(ev.stackDelta) - static_cast<uint64_t>(slotDelta)) <
+                       slotSize;
     };
 
     // Scans `blockEvents[bid]` in program order, tracking dynamic/min escape
@@ -566,7 +609,7 @@ class StackProp {
         if (afterOpIdx.has_value() && ev.opIndex <= *afterOpIdx) {
           continue;
         }
-        if (eventClobbers(ev, st.address, st.delta, st.size, unescapedSpill, curDyn, curMinEsc)) {
+        if (eventClobbers(ev, st.delta, st.size, unescapedSpill, curDyn, curMinEsc)) {
           return true;
         }
       }
@@ -734,9 +777,15 @@ class StackProp {
   /// which is what lets an MBA idiom see two occurrences of the same operand
   /// instead of two different loads of it.
   bool forwardStoreFreeGlobals() {
+    const std::vector<il::BlockId> rpo = function_.reversePostOrder();
+    if (rpo.empty()) {
+      return false;
+    }
+    const analysis::Dominators dominators = analysis::Dominators::compute(function_);
+
     bool clobbered = false;
     std::unordered_set<il::ExprId> storedAddresses;
-    for (const il::BlockId blockId : function_.blockHandles()) {
+    for (const il::BlockId blockId : rpo) {
       for (const il::OpId opId : function_.block(blockId).ops) {
         const il::Op& op = function_.op(opId);
         if (op.code == il::OpCode::Call || op.code == il::OpCode::Intrinsic ||
@@ -758,6 +807,7 @@ class StackProp {
     }
 
     struct Source {
+      il::BlockId block;
       il::ExprId address;
       il::ExprId data;
     };
@@ -769,7 +819,7 @@ class StackProp {
     // stale, unsubstituted answers forever. A fresh map has no such history.
     ValueSubst globalSubst;
     std::vector<std::pair<il::BlockId, il::OpId>> globallyForwarded;
-    for (const il::BlockId blockId : function_.blockHandles()) {
+    for (const il::BlockId blockId : rpo) {
       for (const il::OpId opId : function_.block(blockId).ops) {
         const il::Op& op = function_.op(opId);
         if (op.code != il::OpCode::Load) {
@@ -780,24 +830,25 @@ class StackProp {
             storedAddresses.contains(address)) {
           continue;
         }
-        const auto found = std::find_if(sources.begin(), sources.end(),
-                                        [&](const Source& source) {
-                                          return source.address == address;
-                                        });
+        const il::Type loadType = op.type;
+        const auto found = std::find_if(sources.begin(), sources.end(), [&](const Source& source) {
+          if (source.address != address || !dominators.dominates(source.block, blockId)) {
+            return false;
+          }
+          const il::Type sourceType = function_.expr(source.data).type;
+          return sourceType == loadType ||
+                 (sourceType.isScalarInteger() && loadType.isScalarInteger() &&
+                  sourceType.bits() > loadType.bits());
+        });
         if (found == sources.end()) {
-          sources.push_back({address, function_.valueRef(op.result)});
+          sources.push_back({blockId, address, function_.valueRef(op.result)});
           continue;
         }
-        const il::Type loadType = op.type;
         const il::Type sourceType = function_.expr(found->data).type;
         if (sourceType == loadType) {
           globalSubst.set(op.result, found->data);
-        } else if (sourceType.isScalarInteger() && loadType.isScalarInteger() &&
-                   sourceType.bits() > loadType.bits()) {
-          globalSubst.set(op.result, function_.cast(il::ExprOp::Trunc, loadType, found->data));
         } else {
-          sources.push_back({address, function_.valueRef(op.result)});
-          continue;
+          globalSubst.set(op.result, function_.cast(il::ExprOp::Trunc, loadType, found->data));
         }
         globallyForwarded.push_back({blockId, opId});
       }
@@ -808,7 +859,11 @@ class StackProp {
   /// Rewrites every use of a forwarded load's value with the stored
   /// expression, then removes the loads themselves.
   bool applySubstAndRemove(ValueSubst& subst,
-                           const std::vector<std::pair<il::BlockId, il::OpId>>& toRemove) {
+                           std::vector<std::pair<il::BlockId, il::OpId>>& toRemove) {
+    if (toRemove.empty()) {
+      return false;
+    }
+    breakSubstitutionCycles(function_, subst, toRemove);
     if (toRemove.empty()) {
       return false;
     }
@@ -819,45 +874,85 @@ class StackProp {
     for (const auto& [vid, repl] : subst.entries()) {
       transitive.set(vid, repl);
     }
-    for (const il::BlockId blockId : function_.blockHandles()) {
-      for (const il::OpId opId : function_.block(blockId).ops) {
-        const auto operands = function_.operands(function_.op(opId));
-        if (operands.empty()) {
+    return applySubstAndRemoveOps(function_, transitive, toRemove);
+  }
+
+  struct IndexedSlotStore {
+    int64_t delta = 0;
+    int64_t end = 0;
+    il::Type type;
+    il::ExprId data;
+  };
+
+  void buildSlotStoreIndex() {
+    slotStores_.clear();
+    for (const il::BlockId bid : function_.blockHandles()) {
+      for (const il::OpId oid : function_.block(bid).ops) {
+        const il::Op& sop = function_.op(oid);
+        if (sop.code != il::OpCode::Store) {
           continue;
         }
-        std::vector<il::ExprId> rewritten(operands.begin(), operands.end());
-        bool touched = false;
-        for (il::ExprId& operand : rewritten) {
-          const il::ExprId next = transitive.apply(function_, operand);
-          touched |= next != operand;
-          operand = next;
+        const auto sops = function_.operands(sop);
+        if (sops.size() < 2) {
+          continue;
         }
-        if (touched) {
-          function_.setOperands(opId, rewritten);
+        const analysis::AddressInfo sInfo = frame_.classify(sops[0]);
+        if (sInfo.kind != analysis::AddressKind::StackSlot) {
+          continue;
         }
+        slotStores_.push_back({sInfo.delta,
+                               sInfo.delta + static_cast<int64_t>(sop.type.bits() / 8),
+                               sop.type, sops[1]});
       }
     }
-    for (const auto& [blockId, opId] : toRemove) {
-      function_.removeOp(blockId, opId);
-    }
-    return true;
+    std::sort(slotStores_.begin(), slotStores_.end(),
+              [](const IndexedSlotStore& a, const IndexedSlotStore& b) {
+                return a.delta < b.delta;
+              });
   }
 
   /// True when `addr` is provably a heap allocation or null/global pointer
   /// (and therefore cannot alias any local stack slot in the caller's frame).
   [[nodiscard]] bool isProvablyNonStackPointer(il::ExprId addr,
                                                const analysis::StackEscapeMap& escapes) const {
+    if (!addr.valid()) {
+      return false;
+    }
+    if (const auto it = nonStackMemo_.find(addr.index()); it != nonStackMemo_.end()) {
+      return it->second;
+    }
     std::unordered_set<uint32_t> active;
-    return isProvablyNonStackPointerRec(addr, escapes, active, 0);
+    unsigned visited = 0;
+    bool hitCycleOrBudget = false;
+    const bool ok =
+        isProvablyNonStackPointerRec(addr, escapes, active, 0, visited, hitCycleOrBudget);
+    if (!hitCycleOrBudget) {
+      nonStackMemo_.emplace(addr.index(), ok);
+    }
+    return ok;
   }
 
   [[nodiscard]] bool isProvablyNonStackPointerRec(il::ExprId addr,
                                                   const analysis::StackEscapeMap& escapes,
                                                   std::unordered_set<uint32_t>& active,
-                                                  unsigned depth) const {
-    if (!addr.valid() || depth > 12 || !active.insert(addr.index()).second) {
+                                                  unsigned depth, unsigned& visited,
+                                                  bool& hitCycleOrBudget) const {
+    if (!addr.valid() || depth > 12) {
       return false;
     }
+    if (const auto it = nonStackMemo_.find(addr.index()); it != nonStackMemo_.end()) {
+      return it->second;
+    }
+    if (visited >= 128) {
+      hitCycleOrBudget = true;
+      return false;
+    }
+    if (!active.insert(addr.index()).second) {
+      hitCycleOrBudget = true;
+      return false;
+    }
+    ++visited;
+    bool localUncacheable = false;
     const il::Expr& expr = function_.expr(addr);
     bool ok = false;
     if (expr.op == il::ExprOp::Const) {
@@ -884,32 +979,21 @@ class StackProp {
               bool sawStore = false;
               bool allNonStack = true;
               const int64_t loadEnd = loadInfo.delta + static_cast<int64_t>(def.type.bits() / 8);
-              for (const il::BlockId bid : function_.blockHandles()) {
-                for (const il::OpId oid : function_.block(bid).ops) {
-                  const il::Op& sop = function_.op(oid);
-                  if (sop.code != il::OpCode::Store) {
-                    continue;
+              // Any overlapping store has `delta < loadEnd` and `end > loadInfo.delta`.
+              // A store is at most 16 bytes wide, so lower_bound at `loadInfo.delta - 32`
+              // skips every non-overlapping earlier slot in O(log N).
+              auto it = std::lower_bound(
+                  slotStores_.begin(), slotStores_.end(), loadInfo.delta - 32,
+                  [](const IndexedSlotStore& s, int64_t bound) { return s.delta < bound; });
+              for (; it != slotStores_.end() && it->delta < loadEnd; ++it) {
+                if (loadInfo.delta < it->end && it->delta < loadEnd) {
+                  sawStore = true;
+                  if (it->delta != loadInfo.delta || it->type != def.type ||
+                      !isProvablyNonStackPointerRec(it->data, escapes, active, depth + 1,
+                                                    visited, localUncacheable)) {
+                    allNonStack = false;
+                    break;
                   }
-                  const auto sops = function_.operands(sop);
-                  if (sops.size() < 2) {
-                    continue;
-                  }
-                  const analysis::AddressInfo sInfo = frame_.classify(sops[0]);
-                  if (sInfo.kind != analysis::AddressKind::StackSlot) {
-                    continue;
-                  }
-                  const int64_t sEnd = sInfo.delta + static_cast<int64_t>(sop.type.bits() / 8);
-                  if (loadInfo.delta < sEnd && sInfo.delta < loadEnd) {
-                    sawStore = true;
-                    if (sInfo.delta != loadInfo.delta || sop.type != def.type ||
-                        !isProvablyNonStackPointerRec(sops[1], escapes, active, depth + 1)) {
-                      allNonStack = false;
-                      break;
-                    }
-                  }
-                }
-                if (!allNonStack) {
-                  break;
                 }
               }
               ok = sawStore && allNonStack;
@@ -924,7 +1008,8 @@ class StackProp {
               continue;
             }
             anyArm = true;
-            if (!isProvablyNonStackPointerRec(arm, escapes, active, depth + 1)) {
+            if (!isProvablyNonStackPointerRec(arm, escapes, active, depth + 1, visited,
+                                              localUncacheable)) {
               allNonStack = false;
               break;
             }
@@ -934,14 +1019,21 @@ class StackProp {
       }
     } else if ((expr.op == il::ExprOp::Add || expr.op == il::ExprOp::Sub) &&
                expr.operandCount == 2 && !frame_.mayDeriveSpPointer(addr)) {
-      if (isProvablyNonStackPointerRec(expr.operands[0], escapes, active, depth + 1)) {
+      if (isProvablyNonStackPointerRec(expr.operands[0], escapes, active, depth + 1, visited,
+                                       localUncacheable)) {
         ok = true;
       } else if (expr.op == il::ExprOp::Add &&
-                 isProvablyNonStackPointerRec(expr.operands[1], escapes, active, depth + 1)) {
+                 isProvablyNonStackPointerRec(expr.operands[1], escapes, active, depth + 1,
+                                              visited, localUncacheable)) {
         ok = true;
       }
     }
     active.erase(addr.index());
+    if (localUncacheable) {
+      hitCycleOrBudget = true;
+    } else {
+      nonStackMemo_.emplace(addr.index(), ok);
+    }
     return ok;
   }
 
@@ -952,6 +1044,8 @@ class StackProp {
   ValueSubst subst_;
   std::vector<std::pair<il::BlockId, il::OpId>> forwarded_;
   bool canonicalized_ = false;
+  std::vector<IndexedSlotStore> slotStores_;
+  mutable std::unordered_map<uint32_t, bool> nonStackMemo_;
 };
 
 class StackPropPass final : public pass::FunctionPass {

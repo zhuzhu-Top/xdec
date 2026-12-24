@@ -6,6 +6,7 @@
 // C precedence table, parenthesization rules, and statement emitter.
 #pragma once
 
+#include <span>
 #include <string>
 #include <string_view>
 
@@ -38,23 +39,21 @@ class CBackend {
     Primary = 13,
   };
 
-  static constexpr unsigned kMaxRenderDepth = 256;
-
-  [[nodiscard]] std::string renderExpr(const HlExpr& expr, unsigned depth = 0) const;
-  [[nodiscard]] std::string renderChild(const HlExpr& child, Prec parentPrec,
-                                        std::string_view parentOp = {},
-                                        bool isRightChild = false,
-                                        unsigned depth = 0) const;
+  [[nodiscard]] std::string renderExpr(const HlExpr& expr) const;
 
   [[nodiscard]] virtual std::string renderCFString(const HlExpr& expr) const;
-  [[nodiscard]] virtual std::string renderObjcMsg(const HlExpr& expr, unsigned depth) const;
+  [[nodiscard]] virtual std::string formatObjcMsg(const HlExpr& expr,
+                                                  std::string_view receiver,
+                                                  std::span<const std::string> args) const;
   [[nodiscard]] virtual std::string callTrailingNote(const HlExpr& expr) const;
 
  private:
   void line(std::string& out, std::string_view text) const;
-  void emitStmt(const HlStmt& stmt, std::string& out, unsigned depth);
-  void emitIfChain(const HlStmt& stmt, std::string& out, bool isElseIf, unsigned depth);
+  void emitStmt(const HlStmt& root, std::string& out);
 
+  [[nodiscard]] static std::string wrapRenderedChild(const HlExpr& child, std::string rendered,
+                                                     Prec parentPrec, std::string_view parentOp,
+                                                     bool isRightChild);
   [[nodiscard]] static Prec binaryPrec(std::string_view op) noexcept;
   [[nodiscard]] static bool isAssociativeOp(std::string_view op) noexcept;
   [[nodiscard]] static bool rawNeedsUnaryParens(std::string_view text) noexcept;

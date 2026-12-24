@@ -195,6 +195,15 @@ class Verifier {
           error(std::format("expression #{} extracts {} bits at offset {} from a {} bit value",
                             id.index(), expr.type.bits(), expr.immediate, source.bits()));
         }
+        // Bits taken as a float need a Bitcast; only a lane already is one.
+        if (expr.type.isFloat() &&
+            (source.kind() != TypeKind::FloatVector ||
+             source.elementBits() != expr.type.bits() ||
+             expr.immediate % expr.type.bits() != 0)) {
+          error(std::format("expression #{} extracts {} at offset {}, which is no lane of {}",
+                            id.index(), expr.type.toString(), expr.immediate,
+                            source.toString()));
+        }
         break;
       }
       case ExprOp::Concat: {
@@ -461,12 +470,22 @@ class Verifier {
         }
         break;
       case OpCode::Return:
-        // SSA construction annotates the return value as operand zero.
+        // SSA construction annotates the return value: one operand, or the
+        // members of a homogeneous float aggregate, one register each.
         if (atLeast(Maturity::Ssa)) {
-          if (operands.size() > 1) {
-            error(std::format("op #{} return has {} operands, want 0..1", opId.index(),
-                              operands.size()),
+          if (operands.size() > kMaxReturnOperands) {
+            error(std::format("op #{} return has {} operands, want 0..{}", opId.index(),
+                              operands.size(), kMaxReturnOperands),
                   op.va);
+          }
+          for (std::size_t i = 0; operands.size() > 1 && i < operands.size(); ++i) {
+            const Type type = function_.expr(operands[i]).type;
+            if (!type.isFloat() || type != function_.expr(operands[0]).type) {
+              error(std::format("op #{} return aggregate member {} is {}, want one float type "
+                                "throughout",
+                                opId.index(), i, type.toString()),
+                    op.va);
+            }
           }
         } else {
           expectOperands(0);

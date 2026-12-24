@@ -44,12 +44,11 @@ Span::Span(std::string_view category, std::string name, Fields fields)
     : category_(category), name_(std::move(name)), fields_(std::move(fields)) {
   id_ = gNextSpanId.fetch_add(1, std::memory_order_relaxed);
   startNs_ = monotonicNs();
-  detail::ThreadState& state = detail::threadState();
   {
-    const std::lock_guard lock{state.mutex};
-    parent_ = state.spans.empty() ? 0 : state.spans.back().id;
-    depth_ = static_cast<uint32_t>(state.spans.size());
-    state.spans.push_back(detail::OpenSpan{id_, category_, name_, startNs_, 0});
+    const detail::ThreadStateAccess state;
+    parent_ = state->spans.empty() ? 0 : state->spans.back().id;
+    depth_ = static_cast<uint32_t>(state->spans.size());
+    state->spans.push_back(detail::OpenSpan{id_, category_, name_, startNs_, 0});
   }
   if (Job* job = Job::current(); job != nullptr) {
     job->touch();
@@ -80,16 +79,15 @@ void Span::end() {
   const uint64_t endNs = monotonicNs();
   const uint64_t duration = endNs - startNs_;
   uint64_t childNs = 0;
-  detail::ThreadState& state = detail::threadState();
   {
-    const std::lock_guard lock{state.mutex};
-    const auto it = std::ranges::find(state.spans, id_, &detail::OpenSpan::id);
-    if (it != state.spans.end()) {
+    const detail::ThreadStateAccess state;
+    const auto it = std::ranges::find(state->spans, id_, &detail::OpenSpan::id);
+    if (it != state->spans.end()) {
       childNs = it->childNs;
-      state.spans.erase(it);
+      state->spans.erase(it);
     }
-    if (!state.spans.empty() && state.spans.back().id == parent_) {
-      state.spans.back().childNs += duration;
+    if (!state->spans.empty() && state->spans.back().id == parent_) {
+      state->spans.back().childNs += duration;
     }
   }
   Job* job = Job::current();

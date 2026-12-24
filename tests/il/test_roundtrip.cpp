@@ -58,6 +58,17 @@ TEST_CASE("a call with a result and SSA arguments round-trips", "[il][roundtrip]
 )");
 }
 
+TEST_CASE("a float aggregate round-trips through a call and a return", "[il][roundtrip]") {
+  requireCanonical(R"(function @0x1000 name="" arch=arm64 maturity=ssa {
+  block b0 @0x1000..0x1008 entry preds=[] {
+    @0x1000
+    %0 = call:f32x3 const:i64(0x2000)
+    ret extract:f32(val:f32x3(%0), 0), extract:f32(val:f32x3(%0), 32), extract:f32(val:f32x3(%0), 64)
+  }
+}
+)");
+}
+
 TEST_CASE("a lifted subtract with lazy flags round-trips", "[il][roundtrip]") {
   Function function{xdec::Arch::AArch64, arm64Registers(), 0x1000};
   function.setName("sub_flags");

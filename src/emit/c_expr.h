@@ -36,6 +36,10 @@ class ExprPrinter {
   /// cast to `uint64_t` first.
   [[nodiscard]] HlExprPtr integerToHlExpr(il::ExprId id);
 
+  /// `integerToHlExpr` for a use that reads the value as unsigned (widening,
+  /// `/`, `>>`, ordering): converts first when C would see a negative number.
+  [[nodiscard]] HlExprPtr unsignedToHlExpr(il::ExprId id);
+
   /// Lowers `id` as a pointer to `width` bits (for dereferences and atomic/call
   /// pointer arguments). Uses IDA-style byte-offset syntax (`base + 0x50`)
   /// without noisy `(uint8_t*)` intermediate casts.
@@ -84,19 +88,32 @@ class ExprPrinter {
   [[nodiscard]] HlExprPtr hlSignedOperand(il::ExprId id, uint32_t width);
   [[nodiscard]] HlExprPtr hlEqualityOperand(il::ExprId id,
                                             std::optional<uint64_t> comparedConstant);
+  /// A float operation C spells with an operator.
+  [[nodiscard]] HlExprPtr floatBinary(std::string op, const il::Expr& expr);
+  /// A call to the `xdec_helpers.h` function that reads `operand`'s bits as the
+  /// other kind of number. A C cast would convert the value instead.
+  [[nodiscard]] HlExprPtr reinterpretBits(const std::string& helper, HlType result,
+                                          HlExprPtr operand);
   [[nodiscard]] HlExprPtr hlWidthWrap(const il::Expr& expr, HlExprPtr node, bool sign);
   [[nodiscard]] HlExprPtr hlStamp(il::ExprId id, HlExprPtr node) const;
 
+  /// The FP parameter `expr` reads directly, or null: its bits as they arrived,
+  /// taken as the float the parameter is declared to be.
+  [[nodiscard]] const analysis::Variable* floatParameter(const il::Expr& expr) const;
+  /// Whether `expr` prints as a name, one cast of a name or one member of it,
+  /// which reads better repeated than hoisted into a `_cseN` temporary.
+  [[nodiscard]] bool isTrivialLeaf(const il::Expr& expr) const;
   [[nodiscard]] bool isRedundantRootZext(const il::Expr& expr) const;
   void countReferences(il::ExprId root);
+  void materializeHoistedDescendants(il::ExprId root);
+  void materializeOne(il::ExprId id);
   [[nodiscard]] bool isShared(il::ExprId id, const il::Expr& expr) const;
 
-  static constexpr unsigned kMaxExprDepth = 256;
   static constexpr unsigned kMaxInlineExprCost = 40;
+  static constexpr unsigned kMaxInlineExprDepth = 32;
 
   CContext& ctx_;
   unsigned cseCounter_ = 0;
-  unsigned exprDepth_ = 0;
   std::unordered_map<uint32_t, unsigned> referenceCounts_;
   std::unordered_set<uint32_t> heavyHoist_;
   std::unordered_map<uint32_t, MaterializedEntry> materialized_;

@@ -4,13 +4,16 @@
 #include <array>
 #include <format>
 #include <functional>
+#include <iterator>
 #include <optional>
+#include <span>
 #include <string>
 #include <string_view>
 #include <vector>
 
 #include "address_render.h"
 #include "dead_ops.h"
+#include "hl_coerce.h"
 #include "hl_simplify.h"
 #include "phi_lowering.h"
 #include "xdec/analysis/import_callee.h"
@@ -182,7 +185,8 @@ class AstLowerer {
     fn.body = HlStmt::makeSequence();
     lowerStmt(ctx_.structured.root, fn.body->items);
     pruneUnusedLabels(*fn.body);
-    simplifyHlAst(fn);
+    simplifyHlAst(fn, &ctx_.hlTypes);
+    coerceHlAst(fn, ctx_);
     return fn;
   }
 
@@ -194,6 +198,8 @@ class AstLowerer {
     };
     std::vector<Arm> arms;
     il::ExprId fallbackId;
+    /// Width conversions wrapped around the select, innermost first.
+    std::vector<il::ExprId> conversions;
   };
 
   using StmtList = std::vector<HlStmtPtr>;
@@ -305,7 +311,7 @@ class AstLowerer {
       const il::Expr& e = ctx_.function.expr(id);
       if (e.op == il::ExprOp::EntryReg) {
         const il::RegId root{static_cast<uint32_t>(e.immediate)};
-        if (ctx_.function.registers()[root].name == "x8" &&
+        if (ctx_.abi.isIndirectResult(root) &&
             ctx_.variables.argumentFor(root) == nullptr) {
           return true;
         }
@@ -317,6 +323,26 @@ class AstLowerer {
       }
     }
     return false;
+  }
+
+  [[nodiscard]] bool isVoidReturn() const {
+    const types::TypeEntry* declared = ctx_.prototype();
+    const types::TypeId typedReturn = ctx_.functionReturnType();
+    const SymbolRef entrySym =
+        ctx_.symbolAt(ctx_.function.block(ctx_.function.entryBlock()).va);
+    const bool objcVoid =
+        entrySym.exact() && !entrySym.typeEncoding.empty() &&
+        entrySym.typeEncoding.front() == 'v';
+    const bool hasSret = ctx_.hasSret || hasLiveSretX8();
+    if (hasSret) {
+      ctx_.hasSret = true;
+    }
+    return objcVoid || hasSret ||
+           (declared != nullptr &&
+            ctx_.options.types->format(declared->returnType) == "void") ||
+           (typedReturn.valid() &&
+            ctx_.options.types->format(typedReturn) == "void") ||
+           (!typedReturn.valid() && !ctx_.variables.returnType().has_value());
   }
 
   void lowerStmt(const StmtPtr& stmt, StmtList& out) {
@@ -462,17 +488,36 @@ class AstLowerer {
       out.push_back(HlStmt::makeWhile(nullptr, makeSeq(std::move(bodyItems))));
       return;
     }
+    // The condition is re-evaluated on every iteration, so a temporary it needs
+    // has to be computed inside the loop: hoisted ahead of a `while (cond)` it
+    // would freeze at its first value.
     expressions_.beginScope({stmt.cond});
-    HlExprPtr condition = condHl(stmt.cond, stmt.invertCond, out);
+    StmtList testItems;
+    HlExprPtr condition = condHl(stmt.cond, stmt.invertCond, testItems);
+    StmtList bodyItems;
+    if (!testItems.empty()) {
+      expressions_.beginScope({stmt.cond});
+      bodyItems = lowerLoopExitTest(stmt.cond, !stmt.invertCond);
+      condition = nullptr;
+    }
 
     pending_ = header;
-    StmtList bodyItems;
     lowerStmt(stmt.body, bodyItems);
     auto whileStmt = HlStmt::makeWhile(std::move(condition), makeSeq(std::move(bodyItems)));
     whileStmt->ilBlock = header;
     out.push_back(std::move(whileStmt));
     pending_ = header;
     last_ = header;
+  }
+
+  /// `if (exit) { break; }`, preceded by whatever temporaries the test needs.
+  [[nodiscard]] StmtList lowerLoopExitTest(il::ExprId cond, bool exitWhenFalse) {
+    StmtList items;
+    HlExprPtr exitCondition = condHl(cond, exitWhenFalse, items);
+    StmtList breakItems;
+    breakItems.push_back(HlStmt::makeSimple(HlStmtKind::Break));
+    items.push_back(HlStmt::makeIf(std::move(exitCondition), makeSeq(std::move(breakItems))));
+    return items;
   }
 
   [[nodiscard]] HlExprPtr doWhileConditionHl(il::ExprId cond, bool invertCond, StmtList& out) {
@@ -504,16 +549,21 @@ class AstLowerer {
     lowerStmt(stmt.body, bodyItems);
     const il::BlockId latch = last_;
     expressions_.beginScope({stmt.cond});
+    HlStmtPtr loop;
     if (header.valid() && !collectEdgeCopies(ctx_, latch, header).empty()) {
-      StmtList backEdgeItems;
-      lowerEdge(latch, header, backEdgeItems);
-      bodyItems.push_back(HlStmt::makeIf(doWhileConditionHl(stmt.cond, stmt.invertCond, bodyItems),
-                                         makeSeq(std::move(backEdgeItems))));
+      // The branch tests the values this iteration produced; the back edge's phi
+      // copies then overwrite them. A trailing `while (cond)` would test the
+      // overwritten ones, so the exit goes between the test and the copies.
+      StmtList exitTest = lowerLoopExitTest(stmt.cond, !stmt.invertCond);
+      std::move(exitTest.begin(), exitTest.end(), std::back_inserter(bodyItems));
+      lowerEdge(latch, header, bodyItems);
+      loop = HlStmt::makeWhile(nullptr, makeSeq(std::move(bodyItems)));
+    } else {
+      HlExprPtr condition = doWhileConditionHl(stmt.cond, stmt.invertCond, bodyItems);
+      loop = HlStmt::makeDoWhile(makeSeq(std::move(bodyItems)), std::move(condition));
     }
-    auto dw = HlStmt::makeDoWhile(makeSeq(std::move(bodyItems)),
-                                  doWhileConditionHl(stmt.cond, stmt.invertCond, bodyItems));
-    dw->ilBlock = header;
-    out.push_back(std::move(dw));
+    loop->ilBlock = header;
+    out.push_back(std::move(loop));
     pending_ = latch;
     last_ = latch;
   }
@@ -541,7 +591,8 @@ class AstLowerer {
                    const std::string& assignDiscriminantTo = {}) {
     if (stmt.block.valid()) {
       consumePending(stmt.block, out);
-      if (ctx_.structured.isLabeled(stmt.block) && last_ != stmt.block) {
+      if (ctx_.structured.isLabeled(stmt.block) && last_ != stmt.block &&
+          emittedLabels_.insert(stmt.block.index()).second) {
         out.push_back(HlStmt::makeLabel(labelName(stmt.block)));
       }
     }
@@ -621,6 +672,9 @@ class AstLowerer {
       if (stmt.tableMode) {
         c.value = index < stmt.caseValues.size() ? stmt.caseValues[index] : index;
         c.comment = std::format("handler @0x{:x}", ctx_.function.block(stmt.cases[index]).va);
+        if (index < stmt.caseAliases.size()) {
+          c.aliases = stmt.caseAliases[index];
+        }
       } else {
         c.value = stmt.caseValues[index];
       }
@@ -677,7 +731,7 @@ class AstLowerer {
     const il::Block& block = ctx_.function.block(stmt.block);
     XDEC_SPAN(blockSpan, "emit", "block", "va", obs::hex(block.va), "ops", block.ops.size());
     const bool labeled = ctx_.structured.isLabeled(stmt.block);
-    if (labeled) {
+    if (labeled && emittedLabels_.insert(stmt.block.index()).second) {
       out.push_back(HlStmt::makeLabel(labelName(stmt.block)));
     }
     const std::optional<std::size_t> commentIndex =
@@ -781,7 +835,13 @@ class AstLowerer {
     const auto operands = ctx_.function.operands(op);
     auto callExpr = HlExpr::makeCall(HlExpr::makeVar(callee), {});
     callExpr->isDirectCall = true;
-    auto lhs = HlExpr::makeUnary("*", std::move(callExpr));
+    callExpr->ilOp = definition;
+    // Only a header can say the callee returns a pointer; without one its
+    // result is a number, and the store supplies the width.
+    HlExprPtr lhs =
+        ctx_.calleeType(ctx_.function.operands(call)[0]) != nullptr
+            ? HlExpr::makeUnary("*", std::move(callExpr))
+            : HlExpr::makeDeref(intType(op.type.bits()), std::move(callExpr));
     out.push_back(HlStmt::makeAssign(std::move(lhs), assignedHl(operands[1], out)));
     return true;
   }
@@ -901,25 +961,10 @@ class AstLowerer {
                                          std::string{ctx_.function.nameOf(op.payload)}));
         break;
       case il::OpCode::Return: {
-        const types::TypeEntry* declared = ctx_.prototype();
-        const types::TypeId typedReturn = ctx_.functionReturnType();
-        const SymbolRef entrySym =
-            ctx_.symbolAt(ctx_.function.block(ctx_.function.entryBlock()).va);
-        const bool objcVoid =
-            entrySym.exact() && !entrySym.typeEncoding.empty() &&
-            entrySym.typeEncoding.front() == 'v';
-        const bool hasSret = hasLiveSretX8();
-        const bool isVoid =
-            objcVoid || hasSret ||
-            (declared != nullptr &&
-             ctx_.options.types->format(declared->returnType) == "void") ||
-            (typedReturn.valid() &&
-             ctx_.options.types->format(typedReturn) == "void") ||
-            (!typedReturn.valid() && !ctx_.variables.returnType().has_value());
-        if (isVoid || operands.empty()) {
+        if (isVoidReturn() || operands.empty()) {
           out.push_back(HlStmt::makeReturn());
-        } else if (!lowerSelectReturn(operands[0], out)) {
-          out.push_back(HlStmt::makeReturn(assignedHl(operands[0], out)));
+        } else if (operands.size() > 1 || !lowerSelectReturn(operands[0], out)) {
+          out.push_back(HlStmt::makeReturn(returnedHl(operands, out)));
         }
         break;
       }
@@ -943,13 +988,24 @@ class AstLowerer {
     if (!ctx_.options.preferIfOverTernary) {
       return std::nullopt;
     }
+    std::vector<il::ExprId> conversions;
     while (true) {
       const il::Expr& expr = ctx_.function.expr(value);
       if (expr.op != il::ExprOp::ZExt && expr.op != il::ExprOp::SExt &&
           expr.op != il::ExprOp::Trunc) {
         break;
       }
+      conversions.insert(conversions.begin(), value);
       value = expr.operands[0];
+    }
+    const auto isBitConversion = [this](il::ExprId id) {
+      const il::Expr& conversion = ctx_.function.expr(id);
+      return conversion.op == il::ExprOp::SExt
+                 ? ctx_.function.expr(conversion.operands[0]).type.bits() < 8
+                 : conversion.type.bits() < 8;
+    };
+    if (std::any_of(conversions.begin(), conversions.end(), isBitConversion)) {
+      return std::nullopt;  // C has no integer type to convert each arm through.
     }
     if (ctx_.function.expr(value).op != il::ExprOp::Select) {
       return std::nullopt;
@@ -967,7 +1023,71 @@ class AstLowerer {
       chain.arms.push_back({cond, taken});
     }
     chain.fallbackId = rest;
+    chain.conversions = std::move(conversions);
     return chain;
+  }
+
+  /// One arm of a flattened select, converted the way the select's result was.
+  [[nodiscard]] HlExprPtr armHl(const SelectChain& chain, il::ExprId arm, StmtList& out) {
+    if (chain.conversions.empty()) {
+      return assignedHl(arm, out);
+    }
+    HlExprPtr node = assignedIntHl(arm, out);
+    for (const il::ExprId id : chain.conversions) {
+      const il::Expr& conversion = ctx_.function.expr(id);
+      const uint32_t to = conversion.type.bits();
+      const uint32_t from = ctx_.function.expr(conversion.operands[0]).type.bits();
+      const bool last = id == chain.conversions.back();
+      if (conversion.op == il::ExprOp::SExt) {
+        node = HlExpr::makeCast(intType(to, true),
+                                HlExpr::makeCast(intType(from, true), std::move(node)));
+      } else if (conversion.op == il::ExprOp::ZExt) {
+        if (!ctx_.hlTypes.widensAsUnsigned(*node)) {
+          node = HlExpr::makeCast(intType(from), std::move(node));
+        }
+      } else if (!last && ctx_.hlTypes.of(*node).bits > to) {
+        node = HlExpr::makeCast(intType(to), std::move(node));
+      }  // The destination itself performs a final truncation.
+    }
+    return node;
+  }
+
+  /// The value of a `return`: one expression, or a struct of floats.
+  [[nodiscard]] HlExprPtr returnedHl(std::span<const il::ExprId> operands, StmtList& out) {
+    if (operands.size() == 1) {
+      return assignedHl(operands[0], out);
+    }
+    if (const il::ExprId whole = structReturnedWhole(operands); whole.valid()) {
+      return assignedHl(whole, out);
+    }
+    const il::Type member = ctx_.function.expr(operands[0]).type;
+    const auto lanes = static_cast<unsigned>(operands.size());
+    std::vector<HlExprPtr> elements;
+    elements.reserve(operands.size());
+    for (const il::ExprId operand : operands) {
+      elements.push_back(assignedHl(operand, out));
+    }
+    return HlExpr::makeAggregate(
+        analysis::CType::of(il::Type::floatVector(member.bits(), lanes)).format(),
+        std::move(elements));
+  }
+
+  /// The struct whose members `operands` are, all of them and in order: another
+  /// call's result, handed on.
+  [[nodiscard]] il::ExprId structReturnedWhole(std::span<const il::ExprId> operands) const {
+    il::ExprId whole;
+    for (std::size_t index = 0; index < operands.size(); ++index) {
+      const il::Expr& lane = ctx_.function.expr(operands[index]);
+      if (lane.op != il::ExprOp::Extract || lane.immediate != index * lane.type.bits() ||
+          (whole.valid() && lane.operand(0) != whole)) {
+        return {};
+      }
+      whole = lane.operand(0);
+    }
+    const il::Type type = ctx_.function.expr(whole).type;
+    return type.kind() == il::TypeKind::FloatVector && type.lanes() == operands.size()
+               ? whole
+               : il::ExprId{};
   }
 
   [[nodiscard]] bool lowerSelectReturn(il::ExprId value, StmtList& out) {
@@ -980,10 +1100,10 @@ class AstLowerer {
       // condition and body is materialized before the `if`, never inside it.
       HlExprPtr condExpr = assignedHl(arm.condId, out);
       StmtList body;
-      body.push_back(HlStmt::makeReturn(assignedHl(arm.takenId, body)));
+      body.push_back(HlStmt::makeReturn(armHl(*chain, arm.takenId, body)));
       out.push_back(HlStmt::makeIf(std::move(condExpr), makeSeq(std::move(body))));
     }
-    out.push_back(HlStmt::makeReturn(assignedHl(chain->fallbackId, out)));
+    out.push_back(HlStmt::makeReturn(armHl(*chain, chain->fallbackId, out)));
     return true;
   }
 
@@ -1001,7 +1121,7 @@ class AstLowerer {
       // condition and body is materialized before the `if`, never inside it.
       HlExprPtr condExpr = assignedHl(arm.condId, out);
       StmtList armBody;
-      armBody.push_back(buildAssign(assignedHl(arm.takenId, armBody)));
+      armBody.push_back(buildAssign(armHl(*chain, arm.takenId, armBody)));
       HlStmtPtr armIf =
           HlStmt::makeIf(std::move(condExpr), makeSeq(std::move(armBody)));
       if (!rootIf) {
@@ -1013,7 +1133,7 @@ class AstLowerer {
       }
     }
     StmtList elseBody;
-    elseBody.push_back(buildAssign(assignedHl(chain->fallbackId, elseBody)));
+    elseBody.push_back(buildAssign(armHl(*chain, chain->fallbackId, elseBody)));
     tailIf->elseArm = makeSeq(std::move(elseBody));
     out.push_back(std::move(rootIf));
     return true;
@@ -1059,21 +1179,77 @@ class AstLowerer {
     return exprHl(operand, out);
   }
 
-  [[nodiscard]] std::string calleeCast(const types::TypeEntry* callee, std::size_t argCount,
+  /// The arguments of a call, in the order C wants them, and the type each has
+  /// when no prototype says otherwise.
+  struct LoweredArguments {
+    std::vector<HlExprPtr> values;
+    std::vector<std::string> types;
+  };
+
+  /// With a prototype its parameters decide the order. Without one the integer
+  /// arguments come first: each register file numbers its own, so how the two
+  /// interleaved in the source is not recoverable.
+  [[nodiscard]] LoweredArguments lowerArguments(il::OpId opId, const types::TypeEntry* callee,
+                                                std::span<const il::ExprId> ints, StmtList& out) {
+    std::vector<std::optional<il::Function::CallFpArg>> floats;
+    for (unsigned slot = 0; slot < 8; ++slot) {
+      if (auto passed = ctx_.function.callFpArg(opId, slot)) {
+        floats.resize(slot + 1);
+        floats.back() = passed;
+      }
+    }
+    LoweredArguments args;
+    std::size_t nextInt = 0;
+    std::size_t nextFloat = 0;
+    const auto passInt = [&](std::size_t paramIndex) {
+      args.values.push_back(lowerCallArgument(callee, paramIndex, ints[nextInt++], out));
+      args.types.emplace_back("uint64_t");
+    };
+    const auto passFloat = [&] {
+      const auto& passed = floats[nextFloat++];
+      args.values.push_back(passed.has_value() ? exprHl(passed->value, out)
+                                               : HlExpr::makeRaw("/*undef*/0x0"));
+      args.types.push_back(
+          analysis::CType::of(il::Type::floating(passed.has_value() ? passed->bits : 64)).format());
+    };
+    const std::size_t declared = callee != nullptr ? callee->params.size() : 0;
+    for (std::size_t param = 0; param < declared; ++param) {
+      const types::TypeEntry* type =
+          ctx_.options.types->get(ctx_.options.types->resolveTypedef(callee->params[param].type));
+      if (type != nullptr && type->kind == types::TypeKind::Float) {
+        floats.resize(std::max(floats.size(), nextFloat + 1));
+        passFloat();
+      } else if (nextInt < ints.size()) {
+        passInt(param);
+      }
+    }
+    while (nextInt < ints.size()) {
+      passInt(declared + nextInt);
+    }
+    while (nextFloat < floats.size()) {
+      passFloat();
+    }
+    return args;
+  }
+
+  /// `R (*)(A, B)` for a call through a pointer, from the prototype where there
+  /// is one and from what is passed and received where there is not.
+  [[nodiscard]] std::string calleeCast(const types::TypeEntry* callee,
+                                       std::span<const std::string> passed, il::Type result,
                                        bool hasResult) {
-    std::string returns = hasResult ? "uint64_t" : "void";
+    std::string returns = hasResult ? analysis::CType::of(result).format() : "void";
     if (callee != nullptr && hasResult && ctx_.binder()->registerShaped(callee->returnType) &&
         ctx_.options.types->format(callee->returnType) != "void") {
       returns = ctx_.spell(callee->returnType);
     }
     std::string out = returns + " (*)(";
-    for (std::size_t index = 0; index < argCount; ++index) {
+    for (std::size_t index = 0; index < passed.size(); ++index) {
       out += index == 0 ? "" : ", ";
       const bool declared = callee != nullptr && index < callee->params.size() &&
                             ctx_.binder()->registerShaped(callee->params[index].type);
-      out += declared ? ctx_.spell(callee->params[index].type) : "uint64_t";
+      out += declared ? ctx_.spell(callee->params[index].type) : passed[index];
     }
-    if (argCount == 0 && callee != nullptr && callee->params.empty()) {
+    if (passed.empty() && callee != nullptr && callee->params.empty()) {
       out += "void";
     }
     return out + ")";
@@ -1089,15 +1265,17 @@ class AstLowerer {
     }
     const bool trimmed = argCount + 1 < operands.size();
     const types::TypeEntry* callee = ctx_.calleeType(operands[0]);
-    std::vector<HlExprPtr> args;
-    args.reserve(argCount);
-    for (std::size_t index = 1; index <= argCount; ++index) {
-      args.push_back(lowerCallArgument(callee, index - 1, operands[index], out));
-    }
+    auto [args, passedTypes] =
+        lowerArguments(opId, callee, operands.subspan(1, argCount), out);
     const std::string suffix = trimmed ? " /* + unknown arg(s) */" : "";
     const std::string* temp = ctx_.tempFor(op.result);
+    uint64_t selfCheck = 0;
+    const bool isVoidSelfCall =
+        isVoidReturn() && ctx_.function.asConstant(operands[0], selfCheck) &&
+        selfCheck == ctx_.function.entryVa();
     const bool returnsVoid =
-        callee != nullptr && ctx_.options.types->format(callee->returnType) == "void";
+        isVoidSelfCall ||
+        (callee != nullptr && ctx_.options.types->format(callee->returnType) == "void");
 
     const auto emitCallStmt = [&](HlExprPtr callExpr) {
       callExpr->ilOp = opId;
@@ -1147,7 +1325,7 @@ class AstLowerer {
       }
     }
 
-    const std::string prototype = calleeCast(callee, argCount, temp != nullptr);
+    const std::string prototype = calleeCast(callee, passedTypes, op.type, temp != nullptr);
     HlExprPtr target = exprIntHl(operands[0], out);
     std::string note = imported.has_value() ? std::format(" /* import: {} */", *imported) : "";
     if (note.empty()) {
@@ -1448,6 +1626,7 @@ class AstLowerer {
                                                  HlExpr::makeVar(copy->name),
                                                  /*constQual=*/true));
         ctx_.snapshots.emplace(copy->destination.index(), snapshot);
+        ctx_.hlTypes.declare(snapshot, ctx_.hlTypes.parse(copy->type));
       }
     }
 
@@ -1547,12 +1726,15 @@ class AstLowerer {
     const il::OpId termId = ctx_.function.block(retBlock).terminator();
     const il::Op& term = ctx_.function.op(termId);
     const auto operands = ctx_.function.operands(term);
-    if (operands.empty() || ctx_.function.expr(operands[0]).op == il::ExprOp::Undef) {
+    const bool undefined = std::all_of(operands.begin(), operands.end(), [this](il::ExprId id) {
+      return ctx_.function.expr(id).op == il::ExprOp::Undef;
+    });
+    if (isVoidReturn() || undefined) {
       out.push_back(HlStmt::makeReturn());
       return;
     }
-    expressions_.beginScope({operands[0]});
-    HlExprPtr retExpr = assignedHl(operands[0], out);
+    expressions_.beginScope({operands.begin(), operands.end()});
+    HlExprPtr retExpr = returnedHl(operands, out);
     // Collapse `tN = expr; return tN;` into `return expr;` when `tN` was just
     // assigned by the incoming Phi edge immediately before this return.
     if (retExpr && retExpr->kind == HlExprKind::Var && !out.empty() &&
@@ -1654,6 +1836,7 @@ class AstLowerer {
   il::BlockId last_{};
   il::BlockId pending_{};
   std::optional<ActiveFrame> activeFrame_;
+  std::unordered_set<uint32_t> emittedLabels_;
 };
 
 }  // namespace

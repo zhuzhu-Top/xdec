@@ -576,6 +576,9 @@ ValueSet ImageEval::unionEntryRegAware(std::span<const il::ExprId> arms) {
       continue;
     }
     result.unite(eval(arm));
+    if (result.isTop()) {
+      break;
+    }
   }
   return result;
 }

@@ -418,9 +418,167 @@ TEST_CASE("reassociated indexed stack arrays and sp-offset null checks stay free
 
   const std::string text = f.emit();
   INFO(text);
-  CHECK(contains(text, "*(uint64_t*)(&var_40 + arg1)"));
+  CHECK(contains(text, "*(uint64_t*)((uint8_t*)&var_40 + arg1)"));
   CHECK(contains(text, "&var_40 != 0x0"));
   CHECK_FALSE(contains(text, "__entry_sp"));
+}
+
+TEST_CASE("multiple pointer temporaries attach '*' to every declarator",
+          "[emit][print]") {
+  Fixture f;
+  // Two pointer-typed Phi temporaries (both dereferenced in the merge block)
+  // bucket under `void*` and must emit `void *t0, *t1;`, never `void* t0, t1;`.
+  const BlockId left = f.function.createBlock(0x2000);
+  const BlockId right = f.function.createBlock(0x3000);
+  const BlockId merge = f.function.createBlock(0x4000);
+  const ExprId cond = f.function.binary(ExprOp::CmpNe, f.entryReg("x0"), f.i64(0));
+  f.function.appendCondBranch(f.entry, 0x1000, cond, left, right);
+  f.function.appendBranch(left, 0x2000, merge);
+  f.function.appendBranch(right, 0x3000, merge);
+  const il::ValueId p0 = f.function.prependPhi(merge, 0x4000, Type::integer(64));
+  const il::ValueId p1 = f.function.prependPhi(merge, 0x4000, Type::integer(64));
+  f.function.setOperands(f.function.value(p0).definition,
+                         std::vector<ExprId>{f.entryReg("x1"), f.entryReg("x2")});
+  f.function.setOperands(f.function.value(p1).definition,
+                         std::vector<ExprId>{f.entryReg("x3"), f.entryReg("x4")});
+  const il::ValueId l0 =
+      f.function.appendLoad(merge, 0x4004, Type::integer(64), f.function.valueRef(p0));
+  const il::ValueId l1 =
+      f.function.appendLoad(merge, 0x4008, Type::integer(64), f.function.valueRef(p1));
+  const il::OpId ret = f.function.appendReturn(merge, 0x400c);
+  f.function.setOperands(ret, std::vector<ExprId>{f.function.binary(
+                                  ExprOp::Add, f.function.valueRef(l0),
+                                  f.function.valueRef(l1))});
+
+  const std::string text = f.emit();
+  INFO(text);
+  CHECK(contains(text, "uint64_t *t0, *t1;"));
+  CHECK_FALSE(contains(text, "uint64_t* t0, t1;"));
+}
+
+TEST_CASE("sret functions emit void return type matching bare return",
+          "[emit][print]") {
+  il::RegisterFile rf;
+  for (unsigned i = 0; i <= 8; ++i) {
+    rf.add("x" + std::to_string(i), 64, il::RegClass::General);
+  }
+  rf.add("sp", 64, il::RegClass::StackPointer);
+  Function fn(Arch::AArch64, rf, 0x1000);
+  const BlockId entry = fn.createBlock(0x1000);
+  fn.setEntryBlock(entry);
+  const ExprId sret = fn.entryReg(rf.find("x8"));
+  const ExprId x0 = fn.entryReg(rf.find("x0"));
+  fn.appendStore(entry, 0x1000, Type::integer(64), sret, x0);
+  const il::OpId ret = fn.appendReturn(entry, 0x1004);
+  fn.setOperands(ret, std::vector<ExprId>{x0});
+  fn.rebuildEdges();
+
+  const StackFrame frame = StackFrame::compute(fn);
+  const VariableTable variables = VariableTable::recover(fn, frame);
+  const Dominators dominators = Dominators::compute(fn);
+  const PostDominators postDominators = PostDominators::compute(fn);
+  const std::vector<NaturalLoop> loops = naturalLoops(fn, dominators);
+  const std::string text = printFunction(
+      fn, variables, frame,
+      structureFunction(fn, dominators, postDominators, loops), xdec::emit::COptions{});
+  INFO(text);
+  CHECK(contains(text, "void sub_1000(uint64_t arg1, void* _sret /* x8 sret */)"));
+  CHECK(contains(text, "  return;\n"));
+}
+
+TEST_CASE("400-round deep expression splits into temporaries without losing constants",
+          "[emit][print]") {
+  Fixture f;
+  ExprId acc = f.entryReg("x0");
+  for (uint64_t i = 0; i < 400; ++i) {
+    const uint64_t k = 0x10001ULL + i;
+    acc = f.function.binary((i & 1u) == 0 ? ExprOp::Add : ExprOp::Xor, acc, f.i64(k));
+  }
+  const il::OpId ret = f.function.appendReturn(f.entry, 0x1000);
+  f.function.setOperands(ret, std::vector<ExprId>{acc});
+
+  const std::string text = f.emit();
+  INFO(text);
+  CHECK_FALSE(contains(text, "expr-depth-limit"));
+  CHECK(contains(text, "_cse0"));
+  for (uint64_t i = 0; i < 400; ++i) {
+    CHECK(contains(text, std::format("0x{:x}", 0x10001ULL + i)));
+  }
+}
+
+TEST_CASE("HFA returns emit compound literals and indirect calls carry FP parameter types",
+          "[emit][print]") {
+  il::RegisterFile rf;
+  for (unsigned i = 0; i <= 8; ++i) {
+    rf.add("x" + std::to_string(i), 64, il::RegClass::General);
+  }
+  rf.add("q0", 128, il::RegClass::Vector);
+  rf.add("q1", 128, il::RegClass::Vector);
+  rf.add("sp", 64, il::RegClass::StackPointer);
+  Function fn(Arch::AArch64, rf, 0x1000);
+  const BlockId entry = fn.createBlock(0x1000);
+  fn.setEntryBlock(entry);
+  const ExprId fnPtr = fn.entryReg(rf.find("x0"));
+  const ExprId f0 = fn.cast(ExprOp::Bitcast, Type::floating(64),
+                            fn.extract(Type::integer(64), fn.entryReg(rf.find("q0")), 0));
+  const ExprId f1 = fn.cast(ExprOp::Bitcast, Type::floating(32),
+                            fn.extract(Type::integer(32), fn.entryReg(rf.find("q1")), 0));
+  const il::OpId call = fn.appendCall(entry, 0x1000, fnPtr, Type::floatVector(64, 2));
+  fn.setCallFpArg(call, 0, f0, 64);
+  fn.setCallFpArg(call, 1, f1, 32);
+  const ExprId res = fn.valueRef(fn.op(call).result);
+  const il::OpId ret = fn.appendReturn(entry, 0x1004);
+  fn.setOperands(ret, std::vector<ExprId>{fn.extract(Type::floating(64), res, 64),
+                                          fn.extract(Type::floating(64), res, 0)});
+  fn.rebuildEdges();
+
+  const StackFrame frame = StackFrame::compute(fn);
+  const VariableTable variables = VariableTable::recover(fn, frame);
+  const Dominators dominators = Dominators::compute(fn);
+  const PostDominators postDominators = PostDominators::compute(fn);
+  const std::vector<NaturalLoop> loops = naturalLoops(fn, dominators);
+  const std::string text = printFunction(
+      fn, variables, frame,
+      structureFunction(fn, dominators, postDominators, loops), xdec::emit::COptions{});
+  INFO(text);
+  CHECK(contains(text, "xdec_hfa2_f64 sub_1000(uint64_t arg1, double farg1, float farg2)"));
+  CHECK(contains(text, "(xdec_hfa2_f64 (*)(double, float))"));
+  CHECK(contains(text, "(xdec_hfa2_f64){"));
+  CHECK(contains(text, "t0.v[0x1]"));
+}
+
+TEST_CASE("non-standard integer widths, recursive self-calls, and pointer select arithmetic emit valid C",
+          "[emit][print]") {
+  Fixture f;
+  const ExprId x0 = f.entryReg("x0");
+  const ExprId x1 = f.entryReg("x1");
+  const ExprId x2 = f.entryReg("x2");
+  // Dereference x0 and x1 so both are inferred as pointers, then subtract
+  // `(x2 != 0 ? x0 : x1)` from an integer.
+  const ExprId l0 =
+      f.function.valueRef(f.function.appendLoad(f.entry, 0x1000, Type::integer(64), x0));
+  const ExprId l1 =
+      f.function.valueRef(f.function.appendLoad(f.entry, 0x1004, Type::integer(64), x1));
+  const ExprId cond = f.function.binary(ExprOp::CmpNe, x2, f.i64(0));
+  const ExprId sel = f.function.select(cond, x0, x1);
+  const ExprId diff = f.function.binary(ExprOp::Sub, l0, sel);
+  // Extract a non-standard 96-bit slice from a 128-bit ZExt (must not emit `uint96_t`).
+  const ExprId wide = f.function.cast(ExprOp::ZExt, Type::integer(128), l1);
+  const ExprId ext96 = f.function.extract(Type::integer(96), wide, 0);
+  const ExprId trunc64 = f.function.cast(ExprOp::Trunc, Type::integer(64), ext96);
+  // Recursive self-call passing fewer args (2 instead of 3) and an integer for pointer arg1.
+  const il::OpId selfCall =
+      f.function.appendCall(f.entry, 0x1008, f.i64(0x1000), Type::integer(64));
+  f.function.setOperands(selfCall, std::vector<ExprId>{f.i64(0x1000), diff, trunc64});
+  const ExprId callRes = f.function.valueRef(f.function.op(selfCall).result);
+  const il::OpId ret = f.function.appendReturn(f.entry, 0x100c);
+  f.function.setOperands(ret, std::vector<ExprId>{callRes});
+
+  const std::string text = f.emit();
+  INFO(text);
+  CHECK_FALSE(contains(text, "uint96_t"));
+  CHECK(contains(text, "sub_1000((uint64_t*)"));
+  CHECK(contains(text, "(uint64_t)("));
 }
 
 }  // namespace

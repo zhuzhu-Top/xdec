@@ -18,6 +18,8 @@
 #include <utility>
 #include <vector>
 
+#include "hl_types.h"
+#include "xdec/analysis/abi.h"
 #include "xdec/analysis/address_expr.h"
 #include "xdec/analysis/dynamic_alloca.h"
 #include "xdec/analysis/image_literals.h"
@@ -37,6 +39,40 @@ struct SyscallInfo;
 }  // namespace xdec::types
 
 namespace xdec::emit {
+
+/// Sanitizes an arbitrary ELF/Mach-O symbol name (e.g. `_GLOBAL__sub_I_foo.cpp`,
+/// `gVar.0`, `fn.part.0`) into a valid C identifier while leaving ordinary C
+/// identifiers untouched.
+[[nodiscard]] inline std::string sanitizeCIdent(std::string_view raw) {
+  if (raw.empty()) {
+    return "_";
+  }
+  bool clean = !((raw[0] >= '0' && raw[0] <= '9'));
+  if (clean) {
+    for (const char ch : raw) {
+      const bool ok = (ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z') ||
+                      (ch >= '0' && ch <= '9') || ch == '_';
+      if (!ok) {
+        clean = false;
+        break;
+      }
+    }
+  }
+  if (clean) {
+    return std::string{raw};
+  }
+  std::string out;
+  out.reserve(raw.size() + 1);
+  if (raw[0] >= '0' && raw[0] <= '9') {
+    out.push_back('_');
+  }
+  for (const char ch : raw) {
+    const bool ok = (ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z') ||
+                    (ch >= '0' && ch <= '9') || ch == '_';
+    out.push_back(ok ? ch : '_');
+  }
+  return out;
+}
 
 /// C integer type for a width. Width 1 is `bool`, which matters beyond
 /// spelling: a 1-bit value's operations are logical, not bitwise.
@@ -91,6 +127,7 @@ struct CseTemp {
   std::string name;
   uint32_t width = 0;
   bool pointer = false;
+  bool isFloat = false;
 };
 
 class CContext {
@@ -105,6 +142,7 @@ class CContext {
   const analysis::StackFrame& frame;
   const StructuredFunction& structured;
   const COptions& options;
+  analysis::AbiSpec abi;
   /// Recovers a constant address's referent as a literal, where `options`
   /// supplied an image to read it from (see AddressRenderer, the only
   /// consumer). Built with an absent reader when it did not, so `at()`
@@ -165,6 +203,9 @@ class CContext {
   /// any other temp; c_stmt.cpp prints the assignment that fills each one
   /// as an ordinary statement right before the code that first needs it.
   std::vector<CseTemp> cseTemps;
+
+  /// What C type each emitted name and expression has.
+  HlTypeEnv hlTypes{*this};
   /// Ops the body will never print -- today, exactly `deadJumpTableLoad`'s
   /// finds (see c_stmt.h). Computed once, in the constructor, from the
   /// already-built structured tree: before `Assembler::nameResultTemps`
@@ -311,6 +352,12 @@ class CContext {
   /// back off the name variable recovery gave it (`a3`), or -1.
   [[nodiscard]] static int argumentPosition(const analysis::Variable& variable);
 
+  /// An FP argument variable's 0-based FP register slot (`fa0..fa7`), or -1.
+  [[nodiscard]] static int fpArgumentPosition(const analysis::Variable& variable) noexcept;
+
+  /// What to call FP parameter `slot` (0-based) when no prototype names it.
+  [[nodiscard]] std::string positionalFpArgumentName(int slot) const;
+
   /// What to call one recovered argument: the name the prototype gave that
   /// position, when a header named it, and inference's `aN` otherwise. Both
   /// the signature and every use in the body go through here, or the body
@@ -388,11 +435,11 @@ class CContext {
   [[nodiscard]] std::string calleeName(uint64_t va) const {
     const SymbolRef symbol = symbolAt(va);
     if (symbol.exact() && symbol.isFunction) {
-      return symbol.name;
+      return sanitizeCIdent(symbol.name);
     }
     if (options.names) {
       if (const types::BoundName named = options.names(va); !named.empty() && named.isFunction) {
-        return named.name;
+        return sanitizeCIdent(named.name);
       }
     }
     return std::format("sub_{:x}", va);
@@ -424,20 +471,24 @@ class CContext {
     const SymbolRef symbol = symbolAt(va);
     global.fromSymbol = symbol.exact() && !symbol.isFunction;
     if (global.fromSymbol) {
-      global.name = symbol.name;
+      global.name = sanitizeCIdent(symbol.name);
     } else if (!facts.importName.empty()) {
       // A slot holding an import is not that import, so it does not get its name
       // unqualified: the reader needs to see a pointer being read.
-      global.name = std::format("ptr_{}", facts.importName);
+      global.name = std::format("ptr_{}", sanitizeCIdent(facts.importName));
       global.fromSymbol = true;
     } else {
       global.name = std::format("g_{:x}", va);
     }
     global.facts = std::move(facts);
+    hlTypes.declare(global.name, globalType(va));
     return &globals.emplace(va, std::move(global)).first->second.name;
   }
 
  private:
+  /// What `extern` declaration a fixed address gets.
+  [[nodiscard]] HlType globalType(uint64_t va) const;
+
   std::optional<types::TypeBinder> binder_;
 };
 
