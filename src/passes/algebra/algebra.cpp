@@ -296,9 +296,12 @@ class Algebra {
           }
         }
       }
-      if (const auto vals = analysis::enumerateSmallDomainValues(function_, id, 8, 64, 2);
-          vals.has_value() && vals->size() == 1) {
-        return function_.constant(expr.type, (*vals)[0]);
+      if (smallDomainProbes_ < 2048) {
+        ++smallDomainProbes_;
+        if (const auto vals = analysis::enumerateSmallDomainValues(function_, id, 8, 64, 2);
+            vals.has_value() && vals->size() == 1) {
+          return function_.constant(expr.type, (*vals)[0]);
+        }
       }
     }
     return function_.intern(expr);
@@ -502,6 +505,7 @@ class Algebra {
   il::Function& function_;
   std::vector<il::ExprId> memo_;
   Stats stats_;
+  unsigned smallDomainProbes_ = 0;
 };
 
 }  // namespace
