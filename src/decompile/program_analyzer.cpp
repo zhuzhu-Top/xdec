@@ -9,6 +9,7 @@
 
 #include "xdec/analysis/call_abi.h"
 #include "xdec/analysis/plt_stub.h"
+#include "xdec/obs/job.h"
 #include "xdec/obs/log.h"
 
 namespace xdec::decompile {
@@ -148,9 +149,14 @@ Result<ProgramAnalysisResult> analyzeProgram(const spec::SpecEngine& engine,
   };
 
   while (!worklist.empty()) {
+    obs::checkpoint("program-analysis");
     const auto [fnVa, depth] = worklist.front();
     worklist.pop_front();
     queued.erase(fnVa);
+    obs::reportProgress("program-analysis",
+                        std::format("WPA {}/{} function(s), current {:#x}",
+                                    result.functions.size(), options.maxFunctions, fnVa),
+                        result.functions.size(), options.maxFunctions);
 
     auto& summary = result.functions[fnVa];
     if (summary.visits >= options.maxRevisitsPerFunction) {

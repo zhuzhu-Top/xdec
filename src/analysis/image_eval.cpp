@@ -292,28 +292,30 @@ ValueSet ImageEval::evalUnescapedStackLoad(il::ValueId loadVal, il::OpId loadOp,
   if (matching.empty()) {
     return ValueSet::top();
   }
+  // Seed `valueMemo_[loadVal] = top()` BEFORE recursing into `eval(s->data)`
+  // for BOTH single-store and multi-store slots so any self-referential loop
+  // counter (`slot = load(slot) + 1`) immediately yields `top()` instead of
+  // recursing infinitely into an OS stack overflow.
+  valueMemo_.emplace(loadVal, ValueSet::top());
+  struct MemoGuard {
+    std::unordered_map<il::ValueId, ValueSet>& memo;
+    il::ValueId key;
+    ~MemoGuard() { memo.erase(key); }
+  } guard{valueMemo_, loadVal};
+
   if (matching.size() == 1) {
     return map(eval(matching[0]->data), [](uint64_t v) { return v; }, loadType.bits());
   }
-  // Multi-store union over an unescaped slot (e.g. a subroutine return-address
-  // spill written by multiple callers before jumping to a shared helper):
-  // seed `valueMemo_[loadVal] = top()` during recursive evaluation so any
-  // self-referential loop counter (`slot = load(slot) + 1`) immediately yields
-  // `top()`, while `.rodata`-loaded return addresses (`sub(load(const), 8)`)
-  // evaluate cleanly to their exact concrete VAs.
-  valueMemo_.emplace(loadVal, ValueSet::top());
   ValueSet out = ValueSet::empty();
   for (const auto* s : matching) {
     const ValueSet sv = eval(s->data);
     if (sv.isTop() || sv.values().empty()) {
-      valueMemo_.erase(loadVal);
       return ValueSet::top();
     }
     for (const uint64_t v : sv.values()) {
       out.insert(maskTo(loadType.bits(), v));
     }
   }
-  valueMemo_.erase(loadVal);
   return out;
 }
 

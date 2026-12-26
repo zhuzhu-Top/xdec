@@ -123,6 +123,33 @@ class SsaFastOptimize final : public pass::FunctionPass {
   }
 };
 
+class SsaProbeOptimize final : public pass::FunctionPass {
+ public:
+  explicit SsaProbeOptimize(std::string name)
+      : FunctionPass([&name] {
+          pass::PassInfo info;
+          info.name = std::move(name);
+          info.level = il::Maturity::Ssa;
+          info.produces = il::Maturity::Ssa;
+          info.fixpoint = false;
+          info.invalidates = {"dominators", "scc"};
+          return info;
+        }()) {}
+
+  Result<bool> run(pass::Context& context) override {
+    il::Function& function = context.function();
+    bool changed = false;
+    changed |= subPhase("flags", [&] { return foldFlagConditions(function); });
+    changed |= subPhase("sccp", [&] {
+      return runSccp(function, context.image(), &context.memoryFacts());
+    });
+    changed |= subPhase("algebra", [&] { return simplifyAlgebra(function); });
+    changed |= subPhase("phis", [&] { return simplifyPhis(function); });
+    changed |= subPhase("dce", [&] { return ssaDce(function); });
+    return changed;
+  }
+};
+
 }  // namespace
 
 std::unique_ptr<pass::Pass> makeSsaOptimizePass(std::string name) {
@@ -131,6 +158,10 @@ std::unique_ptr<pass::Pass> makeSsaOptimizePass(std::string name) {
 
 std::unique_ptr<pass::Pass> makeSsaFastOptimizePass(std::string name) {
   return std::make_unique<SsaFastOptimize>(std::move(name));
+}
+
+std::unique_ptr<pass::Pass> makeSsaProbeOptimizePass(std::string name) {
+  return std::make_unique<SsaProbeOptimize>(std::move(name));
 }
 
 }  // namespace xdec::passes

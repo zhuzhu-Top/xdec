@@ -128,4 +128,29 @@ std::unique_ptr<pass::Pass> makeLocalSimplifyPass() {
   return std::make_unique<LocalSimplify>();
 }
 
+void simplifyLocalBlocks(il::Function& function, std::span<const il::BlockId> blocks) {
+  if (blocks.empty()) {
+    return;
+  }
+  analysis::recordWriteTraits(function);
+  for (unsigned iter = 0; iter < 6; ++iter) {
+    obs::checkpoint("local-simplify blocks");
+    bool changed = false;
+    for (const il::BlockId blockId : blocks) {
+      if (!function.hasBlock(blockId)) {
+        continue;
+      }
+      const bool isMega = function.block(blockId).ops.size() > kMegaBlockOpThreshold;
+      if (!isMega) {
+        changed |= copyPropagateBlock(function, blockId);
+        changed |= forwardRedundantLoads(function, blockId);
+      }
+      changed |= dceBlock(function, blockId);
+    }
+    if (!changed) {
+      break;
+    }
+  }
+}
+
 }  // namespace xdec::passes

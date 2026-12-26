@@ -9,11 +9,19 @@
 #pragma once
 
 #include <memory>
+#include <span>
 
+#include "xdec/il/function.h"
 #include "xdec/pass/pass.h"
 
 namespace xdec::passes {
 
 [[nodiscard]] std::unique_ptr<pass::Pass> makeLocalSimplifyPass();
+
+/// Runs the intra-block local-simplify fixpoint (copy propagation, redundant
+/// load forwarding, and block-local DCE) exclusively on `blocks`. Used by
+/// incremental CFG expansion to simplify newly lifted blocks in O(|new|)
+/// without re-scanning already-simplified blocks.
+void simplifyLocalBlocks(il::Function& function, std::span<const il::BlockId> blocks);
 
 }  // namespace xdec::passes

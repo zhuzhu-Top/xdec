@@ -103,19 +103,10 @@ namespace xdec::decompile {
 struct FunctionFence {
   uint64_t start = 0;
   uint64_t end = 0;  // exclusive; start == end means "no fence"
-  /// Whether an address outside the extent is *dropped* rather than logged.
-  ///
-  /// The advisory reading above assumes the fence is a symbol's recorded size,
-  /// which might undershoot the real function. A caller that set the fence to
-  /// bound its own work rather than to describe a symbol means the opposite:
-  /// on a flattened binary whose dispatch tables are shared image-wide,
-  /// following every discovery is not "finding the rest of this function", it
-  /// is decompiling the program -- absd's `start()` reaches tens of thousands
-  /// of lines that way, none of them the entry anyone asked about. Such a
-  /// caller says so here, and accepts the missing blocks that come with it:
-  /// output is partial by construction, and honest about it, rather than
-  /// complete and unreadable.
   bool enforce = false;
+  /// Optional hard cap on lifted basic blocks (0 = unlimited). Allows bounded
+  /// subgraph slicing across non-contiguous jump-table targets.
+  std::size_t maxBlocks = 0;
 
   [[nodiscard]] bool active() const noexcept { return end > start; }
   [[nodiscard]] bool contains(uint64_t va) const noexcept {

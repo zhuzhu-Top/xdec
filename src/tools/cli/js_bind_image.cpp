@@ -18,6 +18,7 @@
 #include <vector>
 
 #include "xdec/analysis/abi.h"
+#include "xdec/analysis/entry_reg.h"
 #include "xdec/analysis/image_write_free.h"
 #include "xdec/analysis/lazy_table.h"
 #include "xdec/analysis/plt_stub.h"
@@ -26,6 +27,7 @@
 #include "xdec/api.h"
 #include "xdec/binary/image.h"
 #include "xdec/binary/macho_metadata.h"
+#include "xdec/decompile/program_analyzer.h"
 #include "xdec/emit/ast.h"
 #include "xdec/il/interp.h"
 #include "xdec/obs/job.h"
@@ -384,6 +386,7 @@ struct JsImageData {
   std::optional<xdec::types::TypeDatabase> types;
   bool pluginsAttempted = false;
   std::optional<xdec::cli::PipelineBundle> pluginBundle;
+  std::optional<xdec::decompile::ProgramAnalysisResult> programAnalysis;
 
   const xdec::binary::TargetProfile& ensureProfile() {
     if (!profile.has_value()) {
@@ -454,12 +457,80 @@ struct JsImageData {
   }
 };
 
+/// Copy-on-write execution memory layered over a read-only `BinaryImage`
+/// backing store: reads check the mutable `ExecMemory` overlay first (stack,
+/// user-seeded buffers, guest writes) and fall back to `BinaryImage::read`
+/// so jump tables, `__const`, and `.rodata` work out of the box without ever
+/// mutating the loaded image.
+class ImageBackedExecMemory final : public xdec::il::ExecMemoryBackend {
+ public:
+  explicit ImageBackedExecMemory(std::shared_ptr<const xdec::binary::BinaryImage> image)
+      : image_(std::move(image)) {}
+
+  void seed(uint64_t address, std::span<const std::byte> bytes) { overlay_.seed(address, bytes); }
+
+  [[nodiscard]] bool mapped(uint64_t address, uint64_t size) const override {
+    if (size == 0) return true;
+    if (overlay_.mapped(address, size)) return true;
+    if (!image_) return false;
+    for (uint64_t i = 0; i < size; ++i) {
+      if (!overlay_.mapped(address + i, 1) && !image_->isMapped(address + i)) {
+        return false;
+      }
+    }
+    return true;
+  }
+
+  [[nodiscard]] xdec::Result<xdec::il::ConcreteValue> read(uint64_t address,
+                                                           unsigned bytes) const override {
+    if (bytes == 0 || bytes > 16) {
+      return xdec::err(xdec::DiagCode::Internal, "invalid read width");
+    }
+    if (overlay_.mapped(address, bytes)) {
+      return overlay_.read(address, bytes);
+    }
+    xdec::il::ConcreteValue val{};
+    for (unsigned i = 0; i < bytes; ++i) {
+      const uint64_t va = address + i;
+      uint8_t byteVal = 0;
+      if (overlay_.mapped(va, 1)) {
+        XDEC_TRY(const auto b, overlay_.read(va, 1));
+        byteVal = static_cast<uint8_t>(b.lo & 0xffu);
+      } else if (image_) {
+        std::byte raw{};
+        if (!image_->read(va, std::span<std::byte>{&raw, 1}).hasValue()) {
+          return xdec::err(xdec::DiagCode::UnmappedAddress, "unmapped read at {:#x}", va);
+        }
+        byteVal = std::to_integer<uint8_t>(raw);
+      } else {
+        return xdec::err(xdec::DiagCode::UnmappedAddress, "unmapped read at {:#x}", va);
+      }
+      if (i < 8) {
+        val.lo |= static_cast<uint64_t>(byteVal) << (i * 8u);
+      } else {
+        val.hi |= static_cast<uint64_t>(byteVal) << ((i - 8u) * 8u);
+      }
+    }
+    return val;
+  }
+
+  [[nodiscard]] xdec::Result<void> write(uint64_t address, unsigned bytes,
+                                         xdec::il::ConcreteValue value) override {
+    return overlay_.write(address, bytes, value);
+  }
+
+ private:
+  xdec::il::ExecMemory overlay_;
+  std::shared_ptr<const xdec::binary::BinaryImage> image_;
+};
+
 struct JsDecompData {
   std::unique_ptr<xdec::il::Function> fn;
+  std::shared_ptr<const xdec::binary::BinaryImage> image;
 };
 
 struct JsExecResData {
-  std::shared_ptr<xdec::il::ExecMemory> mem;
+  std::shared_ptr<xdec::il::ExecMemoryBackend> mem;
 };
 
 void imageFinalizer(JSRuntime*, JSValue val) {
@@ -589,7 +660,7 @@ JSValue jsDecompExec(JSContext* ctx, JSValueConst thisVal, int argc, JSValueCons
       return throwError(ctx, "decompile result has no IL function");
     }
     const auto abi = xdec::analysis::AbiSpec::defaultFor(*d->fn);
-    auto mem = std::make_shared<xdec::il::ExecMemory>();
+    auto mem = std::make_shared<ImageBackedExecMemory>(d->image);
     // Seed a 128 KiB scratch stack [0x7ffe0000, 0x80000000) and 16-byte-aligned
     // SP at 0x7fffe000 so functions with standard prologues (`stp x29, x30,
     // [sp, #-0x10]!`) execute cleanly out of the box; caller-provided
@@ -601,7 +672,7 @@ JSValue jsDecompExec(JSContext* ctx, JSValueConst thisVal, int argc, JSValueCons
     mem->seed(kDefaultStackBase, stackSeed);
 
     uint64_t maxSteps = 200000;
-    xdec::il::Interpreter interp(*d->fn, mem.get());
+    xdec::il::Interpreter interp(*d->fn, *mem);
     if (abi.stackPointer.valid()) {
       interp.writeRegister(abi.stackPointer, {kDefaultStackTop, 0});
     }
@@ -895,6 +966,7 @@ JSValue jsImgFunctionAt(JSContext* ctx, JSValueConst thisVal, int argc, JSValueC
     if (b.start == 0) return JS_NULL;
     const uint64_t size = (b.end > b.start) ? (b.end - b.start) : 0;
     JSValue o = JS_NewObject(ctx);
+    JS_SetPropertyStr(ctx, o, "va", fromUint64Addr(ctx, b.start));
     JS_SetPropertyStr(ctx, o, "start", fromUint64Addr(ctx, b.start));
     JS_SetPropertyStr(ctx, o, "end", b.end != 0 ? fromUint64Addr(ctx, b.end) : JS_NULL);
     JS_SetPropertyStr(ctx, o, "size", fromUint64Addr(ctx, size));
@@ -961,6 +1033,7 @@ JSValue jsImgFunctions(JSContext* ctx, JSValueConst thisVal, int argc, JSValueCo
       seen.emplace(va, true);
       JSValue o = JS_NewObject(ctx);
       JS_SetPropertyStr(ctx, o, "va", fromUint64Addr(ctx, va));
+      JS_SetPropertyStr(ctx, o, "start", fromUint64Addr(ctx, va));
       JS_SetPropertyStr(ctx, o, "size", fromUint64Addr(ctx, size));
       JS_SetPropertyStr(ctx, o, "name", makeString(ctx, name));
       JS_SetPropertyStr(ctx, o, "kind", makeString(ctx, kind));
@@ -1527,11 +1600,211 @@ JSValue jsImgReadBytes(JSContext* ctx, JSValueConst thisVal, int argc, JSValueCo
     if (argc < 2 || !toUint64(ctx, argv[0], va) || !toUint64(ctx, argv[1], sz)) {
       return JS_ThrowTypeError(ctx, "readBytes(va, size) requires address and size");
     }
+    if (sz > (64ULL << 20)) {
+      return JS_ThrowRangeError(
+          ctx, "readBytes size exceeds 64 MiB limit; use img.findBytes() for large scans");
+    }
     std::vector<uint8_t> buf(static_cast<std::size_t>(sz));
     auto r = d->image->read(
         va, std::span<std::byte>(reinterpret_cast<std::byte*>(buf.data()), buf.size()));
     if (!r) return JS_ThrowRangeError(ctx, "%s", r.error().format().c_str());
     return makeUint8Array(ctx, buf.data(), buf.size());
+  });
+}
+
+JSValue jsImgFindBytes(JSContext* ctx, JSValueConst thisVal, int argc, JSValueConst* argv) {
+  return runChecked(ctx, [&] {
+    auto* d = getImg(ctx, thisVal);
+    if (d == nullptr) return JS_EXCEPTION;
+    if (argc < 1) {
+      return JS_ThrowTypeError(
+          ctx, "findBytes(pattern, opts?) requires a hex pattern string or Uint8Array");
+    }
+
+    std::vector<uint8_t> patBytes;
+    std::vector<uint8_t> patMask;  // 0xff = exact match, 0x00 = wildcard
+
+    if (JS_IsString(argv[0])) {
+      const std::string raw = toStdString(ctx, argv[0]);
+      auto hexVal = [](char c) noexcept -> int {
+        if (c >= '0' && c <= '9') return c - '0';
+        if (c >= 'a' && c <= 'f') return 10 + (c - 'a');
+        if (c >= 'A' && c <= 'F') return 10 + (c - 'A');
+        return -1;
+      };
+      std::size_t i = 0;
+      while (i < raw.size()) {
+        while (i < raw.size() && std::isspace(static_cast<unsigned char>(raw[i]))) ++i;
+        if (i >= raw.size()) break;
+        if (raw[i] == '?') {
+          if (i + 1 < raw.size() && raw[i + 1] == '?') {
+            i += 2;
+          } else {
+            ++i;
+          }
+          patBytes.push_back(0);
+          patMask.push_back(0);
+          continue;
+        }
+        if (i + 1 >= raw.size()) {
+          return JS_ThrowTypeError(ctx, "findBytes: odd number of hex digits in pattern");
+        }
+        const int hi = hexVal(raw[i]);
+        const int lo = hexVal(raw[i + 1]);
+        if (hi < 0 || lo < 0) {
+          return JS_ThrowTypeError(ctx, "findBytes: invalid hex byte in pattern");
+        }
+        patBytes.push_back(static_cast<uint8_t>((hi << 4) | lo));
+        patMask.push_back(0xffu);
+        i += 2;
+      }
+    } else {
+      std::size_t off = 0, len = 0, bpe = 0;
+      JSValue ab = JS_GetTypedArrayBuffer(ctx, argv[0], &off, &len, &bpe);
+      if (JS_IsException(ab)) {
+        JS_FreeValue(ctx, JS_GetException(ctx));
+        return JS_ThrowTypeError(ctx, "findBytes: pattern must be a hex string or TypedArray");
+      }
+      std::size_t abLen = 0;
+      const uint8_t* ptr = JS_GetArrayBuffer(ctx, &abLen, ab);
+      if (ptr == nullptr || off + len > abLen) {
+        JS_FreeValue(ctx, ab);
+        return JS_ThrowTypeError(ctx, "findBytes: invalid TypedArray backing buffer");
+      }
+      patBytes.assign(ptr + off, ptr + off + len);
+      patMask.assign(len, 0xffu);
+      JS_FreeValue(ctx, ab);
+    }
+
+    if (patBytes.empty()) {
+      return JS_ThrowTypeError(ctx, "findBytes: pattern must not be empty");
+    }
+
+    std::string sectionFilter;
+    uint64_t rangeStart = 0, rangeEnd = 0;
+    bool hasStart = false, hasEnd = false;
+    uint64_t limit = 200;
+    if (argc >= 2 && JS_IsObject(argv[1]) && !JS_IsNull(argv[1]) && !JS_IsArray(argv[1])) {
+      JSValue opt = argv[1];
+      JSValue secV = JS_GetPropertyStr(ctx, opt, "section");
+      if (JS_IsString(secV)) sectionFilter = toStdString(ctx, secV);
+      JS_FreeValue(ctx, secV);
+      JSValue sV = JS_GetPropertyStr(ctx, opt, "start");
+      if (!JS_IsUndefined(sV) && !JS_IsNull(sV)) {
+        if (!toUint64(ctx, sV, rangeStart)) {
+          JS_FreeValue(ctx, sV);
+          return JS_ThrowTypeError(ctx, "findBytes: invalid 'start' address");
+        }
+        hasStart = true;
+      }
+      JS_FreeValue(ctx, sV);
+      JSValue eV = JS_GetPropertyStr(ctx, opt, "end");
+      if (!JS_IsUndefined(eV) && !JS_IsNull(eV)) {
+        if (!toUint64(ctx, eV, rangeEnd)) {
+          JS_FreeValue(ctx, eV);
+          return JS_ThrowTypeError(ctx, "findBytes: invalid 'end' address");
+        }
+        hasEnd = true;
+      }
+      JS_FreeValue(ctx, eV);
+      JSValue lV = JS_GetPropertyStr(ctx, opt, "limit");
+      if (!JS_IsUndefined(lV) && !JS_IsNull(lV)) (void)toUint64(ctx, lV, limit);
+      JS_FreeValue(ctx, lV);
+    }
+    if (hasStart && hasEnd && rangeEnd <= rangeStart) {
+      return JS_ThrowRangeError(ctx, "findBytes: 'end' must be strictly greater than 'start'");
+    }
+
+    // Find first non-wildcard anchor byte for fast `std::memchr` skipping.
+    std::size_t anchorIdx = patBytes.size();
+    for (std::size_t k = 0; k < patBytes.size(); ++k) {
+      if (patMask[k] != 0) {
+        anchorIdx = k;
+        break;
+      }
+    }
+
+    const auto& img = *d->image;
+    const std::size_t patLen = patBytes.size();
+    JSValue arr = JS_NewArray(ctx);
+    uint32_t outIdx = 0;
+    bool matchedSection = false;
+    xdec::obs::reportProgress("find-bytes", "scanning image bytes for pattern");
+
+    auto scanView = [&](uint64_t baseVa, std::string_view secName,
+                        std::span<const std::byte> view) -> bool {
+      if (view.size() < patLen) return false;
+      const auto* data = reinterpret_cast<const uint8_t*>(view.data());
+      const std::size_t maxPos = view.size() - patLen;
+      std::size_t pos = 0;
+      std::size_t nextCheck = 65536;
+      while (pos <= maxPos) {
+        if (pos >= nextCheck) {
+          xdec::obs::checkpoint("find-bytes");
+          nextCheck = pos + 65536;
+        }
+        if (anchorIdx < patLen) {
+          const void* found =
+              std::memchr(data + pos + anchorIdx, patBytes[anchorIdx], maxPos - pos + 1);
+          if (found == nullptr) break;
+          pos = static_cast<std::size_t>(static_cast<const uint8_t*>(found) - data) - anchorIdx;
+        }
+        bool ok = true;
+        for (std::size_t k = 0; k < patLen; ++k) {
+          if (patMask[k] != 0 && data[pos + k] != patBytes[k]) {
+            ok = false;
+            break;
+          }
+        }
+        if (ok) {
+          JSValue hit = JS_NewObject(ctx);
+          JS_SetPropertyStr(ctx, hit, "va", fromUint64Addr(ctx, baseVa + pos));
+          JS_SetPropertyStr(ctx, hit, "section", makeString(ctx, secName));
+          JS_SetPropertyUint32(ctx, arr, outIdx++, hit);
+          if (limit != 0 && outIdx >= limit) return true;
+        }
+        ++pos;
+      }
+      return false;
+    };
+
+    bool stop = false;
+    for (const auto& sec : img.sections()) {
+      if (sec.size == 0 || sec.zeroFilled) continue;
+      if (!sectionFilter.empty()) {
+        if (!sectionNameMatches(sec.name, sectionFilter)) continue;
+        matchedSection = true;
+      }
+      const uint64_t backed = fileBackedSpanSize(img, sec.va, sec.size);
+      if (backed == 0) continue;
+      uint64_t lo = sec.va, hi = sec.va + backed;
+      if (hasStart) lo = std::max(lo, rangeStart);
+      if (hasEnd) hi = std::min(hi, rangeEnd);
+      if (hi <= lo || hi - lo < patLen) continue;
+      const auto direct = img.memory().directView(lo, hi - lo);
+      if (!direct.empty()) {
+        stop = scanView(lo, sec.name, direct);
+        if (stop) break;
+      }
+    }
+    if (!stop && img.sections().empty()) {
+      for (const auto& reg : img.memory().regions()) {
+        if (reg.fileSize == 0) continue;
+        if (!sectionFilter.empty() && !sectionNameMatches(reg.name, sectionFilter)) continue;
+        matchedSection = true;
+        uint64_t lo = reg.va, hi = reg.va + reg.fileSize;
+        if (hasStart) lo = std::max(lo, rangeStart);
+        if (hasEnd) hi = std::min(hi, rangeEnd);
+        if (hi <= lo || hi - lo < patLen) continue;
+        const auto direct = img.memory().directView(lo, hi - lo);
+        if (!direct.empty() && scanView(lo, reg.name, direct)) break;
+      }
+    }
+    if (!sectionFilter.empty() && !matchedSection) {
+      JS_FreeValue(ctx, arr);
+      return JS_ThrowRangeError(ctx, "findBytes: no section matching '%s'", sectionFilter.c_str());
+    }
+    return arr;
   });
 }
 
@@ -1631,6 +1904,182 @@ JSValue jsImgBuildWriteFreeIndex(JSContext* ctx, JSValueConst thisVal, int, JSVa
   });
 }
 
+JSValue jsImgAnalyzeProgram(JSContext* ctx, JSValueConst thisVal, int argc, JSValueConst* argv) {
+  return runChecked(ctx, [&] {
+    auto* d = getImg(ctx, thisVal);
+    if (d == nullptr) return JS_EXCEPTION;
+
+    const auto& img = *d->image;
+    std::vector<uint64_t> roots;
+    JSValueConst optsVal = JS_UNDEFINED;
+
+    if (argc >= 1 && !JS_IsUndefined(argv[0]) && !JS_IsNull(argv[0])) {
+      if (JS_IsArray(argv[0])) {
+        JSValue lenV = JS_GetPropertyStr(ctx, argv[0], "length");
+        uint64_t n = 0;
+        (void)toUint64(ctx, lenV, n);
+        JS_FreeValue(ctx, lenV);
+        for (uint64_t i = 0; i < n; ++i) {
+          JSValue el = JS_GetPropertyUint32(ctx, argv[0], static_cast<uint32_t>(i));
+          uint64_t va = 0;
+          if (toUint64(ctx, el, va) && va != 0) {
+            roots.push_back(va);
+          } else if (JS_IsString(el)) {
+            const std::string name = toStdString(ctx, el);
+            for (const auto& sym : img.symbols()) {
+              if (sym.defined && sym.name == name) {
+                roots.push_back(sym.va);
+                break;
+              }
+            }
+          }
+          JS_FreeValue(ctx, el);
+        }
+        if (argc >= 2) optsVal = argv[1];
+      } else if (JS_IsObject(argv[0])) {
+        optsVal = argv[0];
+      } else {
+        uint64_t singleVa = 0;
+        if (toUint64(ctx, argv[0], singleVa) && singleVa != 0) {
+          roots.push_back(singleVa);
+        }
+        if (argc >= 2) optsVal = argv[1];
+      }
+    }
+
+    uint64_t maxFunctions = 128;
+    uint64_t maxDepth = 6;
+    uint64_t perFuncRounds = 4;
+    uint64_t maxRevisits = 3;
+    uint64_t maxBlocksPerFunc = 0;
+    if (JS_IsObject(optsVal) && !JS_IsNull(optsVal) && !JS_IsArray(optsVal)) {
+      auto readU64 = [&](const char* k, uint64_t& dst) {
+        JSValue v = JS_GetPropertyStr(ctx, optsVal, k);
+        if (!JS_IsUndefined(v) && !JS_IsNull(v)) (void)toUint64(ctx, v, dst);
+        JS_FreeValue(ctx, v);
+      };
+      readU64("max_functions", maxFunctions);
+      readU64("max_depth", maxDepth);
+      readU64("per_function_rounds", perFuncRounds);
+      readU64("max_revisits", maxRevisits);
+      readU64("max_blocks_per_func", maxBlocksPerFunc);
+    }
+
+    // Auto-discover top-level entry roots when caller omitted `roots`.
+    if (roots.empty()) {
+      std::unordered_map<uint64_t, bool> seen;
+      auto addRoot = [&](uint64_t va) {
+        if (va != 0 && img.isExecutable(va) && seen.emplace(va, true).second) {
+          roots.push_back(va);
+        }
+      };
+      if (img.hasEntryPoint()) addRoot(img.entryPoint());
+      if (const auto* machoMeta =
+              dynamic_cast<const xdec::binary::MachOMetadata*>(img.formatMetadata())) {
+        if (machoMeta->functionStarts().size() <= 512) {
+          for (const uint64_t va : machoMeta->discoverEntryRoots(img)) {
+            addRoot(va);
+            if (roots.size() >= maxFunctions) break;
+          }
+        }
+      }
+      for (const auto& sym : img.symbols()) {
+        if (roots.size() >= maxFunctions) break;
+        if (sym.defined && sym.exported && sym.kind == xdec::binary::SymbolKind::Function) {
+          addRoot(sym.va);
+        }
+      }
+    }
+
+    auto engRes = d->ensureEngine();
+    if (!engRes) return throwError(ctx, engRes.error().format());
+
+    const xdec::binary::TargetProfile& profile = d->ensureProfile();
+    const xdec::types::TypeDatabase* typeDb = d->ensureTypes();
+    const xdec::ByteReader reader = xdec::cli::imageReaderOf(img, d->lazyTables);
+    xdec::MemoryFacts facts = xdec::cli::memoryFactsOf(img, d->writeFree, d->lazyTables);
+
+    xdec::pass::Registry localRegistry;
+    xdec::pass::Registry* activeRegistry = &localRegistry;
+    if (auto* bundle = d->ensurePlugins(); bundle != nullptr) {
+      activeRegistry = &bundle->registry;
+    } else {
+      xdec::passes::registerBuiltinPasses(localRegistry);
+    }
+
+    xdec::decompile::ProgramAnalysisOptions opts;
+    opts.maxFunctions = static_cast<std::size_t>(maxFunctions);
+    opts.maxDepth = static_cast<unsigned>(maxDepth);
+    opts.perFunctionRounds = static_cast<unsigned>(perFuncRounds);
+    opts.maxRevisitsPerFunction = static_cast<unsigned>(maxRevisits);
+    opts.driver.memory = facts;
+    opts.driver.types = typeDb;
+    opts.driver.names = xdec::cli::nameResolverOf(img, reader, facts, profile, d->lazyTables);
+    opts.driver.sealUnresolvedBranches = true;
+    opts.fenceFor = [&img, maxBlocksPerFunc](uint64_t va) -> xdec::decompile::FunctionFence {
+      const FunctionBounds b = resolveFunctionBounds(img, va);
+      xdec::decompile::FunctionFence f;
+      if (b.end > va) {
+        f.start = va;
+        f.end = b.end;
+      }
+      f.maxBlocks = static_cast<std::size_t>(maxBlocksPerFunc);
+      return f;
+    };
+
+    auto wpaRes = xdec::decompile::analyzeProgram(**engRes, reader, *activeRegistry, roots, opts);
+    if (!wpaRes) return throwError(ctx, wpaRes.error().format());
+    d->programAnalysis = std::move(*wpaRes);
+    const auto& res = *d->programAnalysis;
+
+    JSValue out = JS_NewObject(ctx);
+    JS_SetPropertyStr(ctx, out, "iterations", fromUint64Addr(ctx, res.iterations));
+    JS_SetPropertyStr(ctx, out, "function_count",
+                      JS_NewUint32(ctx, static_cast<uint32_t>(res.functions.size())));
+    JS_SetPropertyStr(ctx, out, "edge_count",
+                      JS_NewUint32(ctx, static_cast<uint32_t>(res.edges.size())));
+
+    JSValue fnArr = JS_NewArray(ctx);
+    uint32_t fIdx = 0;
+    uint32_t factsCount = 0;
+    for (const auto& [va, sum] : res.functions) {
+      const bool hasFacts = sum.incomingFacts != nullptr && !sum.incomingFacts->empty();
+      if (hasFacts) ++factsCount;
+      JSValue fo = JS_NewObject(ctx);
+      JS_SetPropertyStr(ctx, fo, "va", fromUint64Addr(ctx, va));
+      JS_SetPropertyStr(ctx, fo, "depth", JS_NewUint32(ctx, sum.minDepth));
+      JS_SetPropertyStr(ctx, fo, "blocks",
+                        JS_NewUint32(ctx, static_cast<uint32_t>(sum.blockCount)));
+      JS_SetPropertyStr(ctx, fo, "unresolved",
+                        JS_NewUint32(ctx, static_cast<uint32_t>(sum.unresolvedBranches)));
+      JS_SetPropertyStr(ctx, fo, "converged", JS_NewBool(ctx, sum.converged));
+      JS_SetPropertyStr(ctx, fo, "has_facts", JS_NewBool(ctx, hasFacts));
+      JS_SetPropertyStr(ctx, fo, "outgoing_calls",
+                        JS_NewUint32(ctx, static_cast<uint32_t>(sum.outgoingCalls.size())));
+      JSValue imps = JS_NewArray(ctx);
+      for (std::size_t i = 0; i < sum.importedCalls.size(); ++i) {
+        JS_SetPropertyUint32(ctx, imps, static_cast<uint32_t>(i),
+                             makeString(ctx, sum.importedCalls[i]));
+      }
+      JS_SetPropertyStr(ctx, fo, "imports", imps);
+      JS_SetPropertyUint32(ctx, fnArr, fIdx++, fo);
+    }
+    JS_SetPropertyStr(ctx, out, "facts_count", JS_NewUint32(ctx, factsCount));
+    JS_SetPropertyStr(ctx, out, "functions", fnArr);
+
+    JSValue edgeArr = JS_NewArray(ctx);
+    for (std::size_t i = 0; i < res.edges.size(); ++i) {
+      JSValue eo = JS_NewObject(ctx);
+      JS_SetPropertyStr(ctx, eo, "caller", fromUint64Addr(ctx, res.edges[i].callerVa));
+      JS_SetPropertyStr(ctx, eo, "call_site", fromUint64Addr(ctx, res.edges[i].callSiteVa));
+      JS_SetPropertyStr(ctx, eo, "callee", fromUint64Addr(ctx, res.edges[i].calleeVa));
+      JS_SetPropertyUint32(ctx, edgeArr, static_cast<uint32_t>(i), eo);
+    }
+    JS_SetPropertyStr(ctx, out, "edges", edgeArr);
+    return out;
+  });
+}
+
 JSValue jsImgDecompile(JSContext* ctx, JSValueConst thisVal, int argc, JSValueConst* argv) {
   return runChecked(ctx, [&] {
     auto* d = getImg(ctx, thisVal);
@@ -1683,10 +2132,13 @@ JSValue jsImgDecompile(JSContext* ctx, JSValueConst thisVal, int argc, JSValueCo
     bool resolveEnclosing = false;
     bool useTypes = true;
     bool usePlugins = true;
+    bool useProgramFacts = true;
     bool captureAst = true;
     uint64_t maxRounds = 8;
     uint64_t maxSpan = 0;
+    uint64_t maxBlocks = 0;
     std::string lang = "c";
+    xdec::analysis::EntryRegFacts seededRegs;
 
     if (argc >= 2 && JS_IsObject(argv[1])) {
       JSValue opt = argv[1];
@@ -1706,12 +2158,35 @@ JSValue jsImgDecompile(JSContext* ctx, JSValueConst thisVal, int argc, JSValueCo
       getBoolOpt("resolve_enclosing", resolveEnclosing);
       getBoolOpt("use_types", useTypes);
       getBoolOpt("use_plugins", usePlugins);
+      getBoolOpt("use_program_facts", useProgramFacts);
       getBoolOpt("capture_ast", captureAst);
       getUintOpt("max_rounds", maxRounds);
       getUintOpt("max_span", maxSpan);
+      getUintOpt("max_blocks", maxBlocks);
       JSValue lv = JS_GetPropertyStr(ctx, opt, "lang");
       if (JS_IsString(lv)) lang = toStdString(ctx, lv);
       JS_FreeValue(ctx, lv);
+
+      JSValue srV = JS_GetPropertyStr(ctx, opt, "seed_regs");
+      if (JS_IsObject(srV) && !JS_IsNull(srV) && !JS_IsArray(srV)) {
+        JSPropertyEnum* props = nullptr;
+        uint32_t propCount = 0;
+        if (JS_GetOwnPropertyNames(ctx, &props, &propCount, srV,
+                                   JS_GPN_STRING_MASK | JS_GPN_ENUM_ONLY) == 0) {
+          for (uint32_t i = 0; i < propCount; ++i) {
+            const char* rname = JS_AtomToCString(ctx, props[i].atom);
+            JSValue rv = JS_GetProperty(ctx, srV, props[i].atom);
+            uint64_t val = 0;
+            if (rname != nullptr && toUint64(ctx, rv, val)) {
+              seededRegs.setBinding(rname, xdec::analysis::EntryRegBinding::fromLiteral(val));
+            }
+            if (rname != nullptr) JS_FreeCString(ctx, rname);
+            JS_FreeValue(ctx, rv);
+          }
+          JS_FreePropertyEnum(ctx, props, propCount);
+        }
+      }
+      JS_FreeValue(ctx, srV);
     }
 
     auto engRes = d->ensureEngine();
@@ -1769,9 +2244,23 @@ JSValue jsImgDecompile(JSContext* ctx, JSValueConst thisVal, int argc, JSValueCo
     opts.driver.maxRounds = static_cast<unsigned>(maxRounds);
     opts.driver.sealUnresolvedBranches = allowUnresolved;
     if (maxSpan != 0) {
-      opts.driver.fence = {entryVa, entryVa + maxSpan, /*enforce=*/true};
+      opts.driver.fence = {entryVa, entryVa + maxSpan, /*enforce=*/true,
+                           static_cast<std::size_t>(maxBlocks)};
     } else if (bounds.end > entryVa) {
-      opts.driver.fence = {entryVa, bounds.end, /*enforce=*/false};
+      opts.driver.fence = {entryVa, bounds.end, /*enforce=*/false,
+                           static_cast<std::size_t>(maxBlocks)};
+    } else if (maxBlocks != 0) {
+      opts.driver.fence = {0, 0, /*enforce=*/false, static_cast<std::size_t>(maxBlocks)};
+    }
+    if (!seededRegs.empty()) {
+      opts.driver.entryRegs = &seededRegs;
+      opts.emit.entryRegs = &seededRegs;
+    }
+    if (useProgramFacts && d->programAnalysis.has_value()) {
+      if (const auto* factsForEntry = d->programAnalysis->factsFor(entryVa);
+          factsForEntry != nullptr && !factsForEntry->empty()) {
+        opts.driver.callSiteFacts = factsForEntry;
+      }
     }
     opts.driver.isTailCall = [&img, machoMeta, &reader, entryVa](uint64_t /*branchVa*/,
                                                                  uint64_t target) -> bool {
@@ -1820,7 +2309,7 @@ JSValue jsImgDecompile(JSContext* ctx, JSValueConst thisVal, int argc, JSValueCo
     if (!res) return throwError(ctx, res.error().format());
 
     JSValue outObj = JS_NewObjectClass(ctx, gDecompClassId);
-    auto* holder = new JsDecompData{std::move(res->function)};
+    auto* holder = new JsDecompData{std::move(res->function), d->image};
     JS_SetOpaque(outObj, holder);
     JS_SetPropertyStr(ctx, outObj, "entry_va", fromUint64Addr(ctx, entryVa));
     if (bounds.start != 0) {
@@ -1868,6 +2357,7 @@ const JSCFunctionListEntry kImageFuncs[] = {
     JS_CFUNC_DEF("symbols", 3, jsImgSymbols),
     JS_CFUNC_DEF("functions", 2, jsImgFunctions),
     JS_CFUNC_DEF("strings", 3, jsImgStrings),
+    JS_CFUNC_DEF("findBytes", 2, jsImgFindBytes),
     JS_CFUNC_DEF("objc", 3, jsImgObjc),
     JS_CFUNC_DEF("xrefs", 2, jsImgXrefs),
     JS_CFUNC_DEF("callers", 3, jsImgCallers),
@@ -1886,6 +2376,7 @@ const JSCFunctionListEntry kImageFuncs[] = {
     JS_CFUNC_DEF("findSymbol", 1, jsImgFindSymbol),
     JS_CFUNC_DEF("isWriteFreeData", 2, jsImgIsWriteFree),
     JS_CFUNC_DEF("buildWriteFreeIndex", 0, jsImgBuildWriteFreeIndex),
+    JS_CFUNC_DEF("analyzeProgram", 2, jsImgAnalyzeProgram),
     JS_CFUNC_DEF("decompile", 2, jsImgDecompile),
 };
 

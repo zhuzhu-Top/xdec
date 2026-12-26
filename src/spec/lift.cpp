@@ -241,6 +241,10 @@ class Discovery {
       if (extents_.contains(start) || !fence_.contains(start)) {
         continue;
       }
+      if (fence_.maxBlocks != 0 && extents_.size() >= fence_.maxBlocks) {
+        external_.insert(start);
+        continue;
+      }
       tailCalls_.erase(start);
       if (trackImmutableBranches) {
         if (const auto sit = entryStates.find(start); sit != entryStates.end()) {

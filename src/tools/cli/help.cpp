@@ -60,19 +60,44 @@ constexpr auto kCommands = std::to_array<CommandHelp>({
         "  xdec js libfoo.so analyze.js",
     },
     {
-        "serve",
+        "run",
         HelpCategory::Server,
-        "serve [target] [--mcp]",
-        "run unified 3-tool MCP server (xdec_open, xdec_eval, xdec_help) over stdio",
-        "--mcp  (persistent embedded QuickJS-ng kernel; zero external runtime, ~1ms startup)",
-        "MCP tools exposed:\n"
-        "  xdec_open(path, alias?)           open ELF/Mach-O/dyld-cache/APK/DEX into session\n"
-        "  xdec_eval(code, timeout_ms?)      run ES2023 JS with persistent state & full xdec API\n"
-        "  xdec_help(topic?)                 API map & recipes (image/decompile/ast/dex/exec/fs)\n"
+        "run [target] [-c \"<code>\" | <script.js>] [--session <name>]",
+        "[RECOMMENDED] execute JS in a persistent zero-config local session (auto-starts daemon)",
+        "-s/--session <name> | -c \"<code>\" | --timeout-ms <ms> | --idle-sec <sec>",
+        "why use `xdec run`:\n"
+        "  Automatically starts and reuses a warm background QuickJS-ng session on 127.0.0.1.\n"
+        "  Loaded binaries (`img`/`apk`/`targets`), WPA CallSiteFacts, ObjC indices, and JS\n"
+        "  variables persist across calls (<1ms warm response). Stop anytime with `xdec stop`.\n"
+        "recommended workflow for AI & interactive RE:\n"
+        "  1) Mount once:         xdec run <binary>\n"
+        "  2) Inspect API:        xdec run -c \"xdec.help('image')\"\n"
+        "  3) Core libs (<32MB):  xdec run -c \"img.analyzeProgram()\"   (caches inter-procedural facts)\n"
+        "  4) Giant bins (>64MB): use img.findBytes()/img.strings()/img.functionAt(va),\n"
+        "                         never readBytes() multi-MB sections into JS loops;\n"
+        "                         slice huge/flattened funcs via { max_blocks: 32, seed_regs: {...} }\n"
+        "                         or simulate routes directly with out.exec({ args, regs }).\n"
+        "  5) Manage sessions:    xdec ps   |   xdec stop [session|--all]\n"
         "examples:\n"
-        "  xdec serve --mcp\n"
-        "  xdec serve libfoo.so --mcp\n"
-        "  xdec serve app.apk --mcp",
+        "  xdec run WeChat -c \"img.functionAt(0x10e8f46ec)\"\n"
+        "  xdec run -c \"img.decompile(0x10e8f46ec, {resolve_enclosing:true}).c_text\"\n"
+        "  xdec run -s fp fairplayd.H2 -c \"img.analyzeProgram()\"",
+    },
+    {
+        "ps",
+        HelpCategory::Server,
+        "ps",
+        "list active local xdec daemon sessions (PID, port, uptime, loaded targets)",
+        "",
+        "examples:\n  xdec ps",
+    },
+    {
+        "stop",
+        HelpCategory::Server,
+        "stop [session | --all]",
+        "cleanly stop a local xdec daemon session (or --all sessions)",
+        "--all",
+        "examples:\n  xdec stop\n  xdec stop --all",
     },
 });
 
@@ -90,7 +115,7 @@ const CommandHelp* findCommandHelp(std::string_view name) noexcept {
 }
 
 void printGeneralHelp() {
-  printLine("xdec — self-contained multi-level IL decompiler with embedded QuickJS-ng & MCP\n");
+  printLine("xdec — self-contained multi-level IL decompiler with embedded QuickJS-ng\n");
   printLine("usage: xdec <command> [args...] [global opts]\n");
   printLine("commands:");
   for (const CommandHelp& cmd : kCommands) {
@@ -99,11 +124,15 @@ void printGeneralHelp() {
       print("      {}", cmd.briefOptions);
     }
   }
-  printLine("\nquick start:");
-  printLine("  xdec info libfoo.so");
-  printLine("  xdec decompile libfoo.so 0x1000 --allow-unresolved");
-  printLine("  xdec js libfoo.so -c \"console.log(xdec.help('image'))\"");
-  printLine("  xdec serve --mcp");
+  printLine("\nrecommended mode (for AI agents & interactive RE):");
+  printLine("  Use `xdec run` — zero config, persistent warm session (`img`/`apk`/`targets`/vars),");
+  printLine("  instant Ctrl+C cancel, and clean shutdown via `xdec ps` / `xdec stop`.");
+  printLine("  1. Mount once:        xdec run <binary>");
+  printLine("  2. API reference:     xdec run -c \"xdec.help('image')\"");
+  printLine("  3. Core libs (<32MB): xdec run -c \"img.analyzeProgram()\" then img.decompile(va)");
+  printLine("  4. Giant bins:        use img.findBytes()/img.strings()/img.functionAt(va) and");
+  printLine("                        { max_blocks, seed_regs } / out.exec(); avoid readBytes() loops.");
+  printLine("  5. Stop when done:    xdec stop");
   printLine("\nrun `xdec help <command>` for detailed options.");
 }
 

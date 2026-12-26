@@ -20,7 +20,9 @@
 #include "xdec/obs/metrics.h"
 #include "xdec/obs/span.h"
 #include "xdec/passes/fold_resolved_branch.h"
+#include "xdec/passes/local_simplify.h"
 #include "xdec/passes/resolve_indirect.h"
+#include "xdec/passes/ssa_optimize.h"
 #include "xdec/spec/lift.h"
 #include "xdec/support/stop.h"
 
@@ -485,6 +487,13 @@ Result<DriverResult> decompileImpl(const spec::SpecEngine& engine, const ByteRea
   // far -- the same "one consistent maturity, never a quilt" lift every
   // round already did, now also reused mid-round by the settle loop to bring
   // a pass's own just-admitted discoveries in as real blocks.
+  // Incremental lifted-CFG cache: keeps all already-lifted blocks at
+  // Maturity::Lifted across discovery rounds/settles so each newly discovered
+  // target only lifts its own delta via `liftBlocksInto()` instead of
+  // re-decoding and re-elaborating the entire function from scratch.
+  std::unique_ptr<il::Function> baseLifted;
+  std::size_t baseLiftedEntryCount = 0;
+
   const auto liftKnown = [&]() -> Result<spec::LiftedFunction> {
     obs::checkpoint("driver lift");
     XDEC_SPAN(liftSpan, "driver", "lift", "entries", entries.size());
@@ -501,26 +510,50 @@ Result<DriverResult> decompileImpl(const spec::SpecEngine& engine, const ByteRea
     }
     const spec::LiftRange liftFence =
         (options.fence.active() && options.fence.enforce)
-            ? spec::LiftRange{options.fence.start, options.fence.end}
-            : spec::LiftRange{};
-    auto lifted =
-        spec::liftFunction(engine, reader, entry, options.memory, liftCoverage, liftFence,
-                           options.isTailCall);
-    if (!lifted) {
-      return std::move(lifted).takeUnexpected();
+            ? spec::LiftRange{options.fence.start, options.fence.end, options.fence.maxBlocks}
+            : spec::LiftRange{0, 0, options.fence.maxBlocks};
+
+    if (!baseLifted) {
+      auto initial =
+          spec::liftFunction(engine, reader, entry, options.memory, liftCoverage, liftFence,
+                             options.isTailCall);
+      if (!initial) {
+        return std::move(initial).takeUnexpected();
+      }
+      baseLifted = std::move(initial->function);
+      baseLiftedEntryCount = 1;
+      if (options.discoveryObserver == nullptr && options.observer == nullptr) {
+        pass::Manager localMgr;
+        configure(localMgr, reader, options);
+        XDEC_TRY_VOID(localMgr.runTo(*baseLifted, registry, il::Maturity::Local));
+      }
     }
-    if (entries.size() > 1) {
-      const std::vector<uint64_t> extra(entries.begin() + 1, entries.end());
-      auto more = spec::liftBlocksInto(*lifted->function, engine, reader, extra,
-                                       options.memory, liftCoverage, liftFence,
-                                       options.isTailCall);
+    if (entries.size() > baseLiftedEntryCount) {
+      const std::span<const uint64_t> delta(entries.data() + baseLiftedEntryCount,
+                                            entries.size() - baseLiftedEntryCount);
+      auto more = spec::liftBlocksInto(*baseLifted, engine, reader, delta, options.memory,
+                                       liftCoverage, liftFence, options.isTailCall);
       if (!more) {
         return std::move(more).takeUnexpected();
       }
+      baseLiftedEntryCount = entries.size();
+      if (baseLifted->maturity() == il::Maturity::Local && !more->lifted.empty()) {
+        std::vector<il::BlockId> newBlocks;
+        newBlocks.reserve(more->lifted.size());
+        for (const uint64_t va : more->lifted) {
+          if (const il::BlockId bid = baseLifted->blockAt(va); bid.valid()) {
+            newBlocks.push_back(bid);
+          }
+        }
+        passes::simplifyLocalBlocks(*baseLifted, newBlocks);
+      }
     }
-    liftSpan.set("blocks", lifted->function->blockCount());
-    liftSpan.set("ops", lifted->function->opCount());
-    return lifted;
+    spec::LiftedFunction out;
+    out.function = baseLifted->clone();
+    out.entry = out.function->entryBlock();
+    liftSpan.set("blocks", out.function->blockCount());
+    liftSpan.set("ops", out.function->opCount());
+    return out;
   };
 
   LeafHelperCache leafCache;
@@ -773,6 +806,7 @@ Result<DriverResult> decompileImpl(const spec::SpecEngine& engine, const ByteRea
                           obs::kv("round", report.rounds, "settle", settle + 1, "blocks",
                                   lifted->function->blockCount(), "entries", entries.size()));
       bool ranDeepThisSettle = disableFast;
+      std::unique_ptr<pass::Pass> probeSsaPass;
       {
         pass::Manager manager(options.discoveryObserver);
         configure(manager, reader, options);
@@ -789,6 +823,14 @@ Result<DriverResult> decompileImpl(const spec::SpecEngine& engine, const ByteRea
             if (p->info().level == il::Maturity::Ssa && p->info().produces == il::Maturity::Ssa) {
               if (isSettleDeferredPass(p->info().name)) continue;
               if (!includeDeep && isSettleDeepOnlyPass(p->info().name)) continue;
+              if (!includeDeep && p->info().name == "ssa-optimize" &&
+                  lifted->function->blockCount() >= 32) {
+                if (!probeSsaPass) {
+                  probeSsaPass = passes::makeSsaProbeOptimizePass();
+                }
+                filtered.push_back(probeSsaPass.get());
+                continue;
+              }
             }
             filtered.push_back(p);
           }
@@ -928,7 +970,7 @@ Result<DriverResult> decompileImpl(const spec::SpecEngine& engine, const ByteRea
       settleSpan.set("new_addresses", passNew);
       settleSpan.set("new_edges", passEdges);
       if (passNew == 0) {
-        if (!probeChanged && passEdges == 0 && tightenedChanged == 0) {
+        if (!probeChanged && passEdges == 0 && tightenedChanged == 0 && !probeSsaPass) {
           cachedSsa = CachedSsa{std::move(lifted->function), liftedEntryCount,
                                 liftedResolvedEdges, ranDeepThisSettle};
         }
@@ -1025,7 +1067,7 @@ Result<DriverResult> decompile(const frontend::ArchFrontend& frontend, const Byt
   XDEC_LOG_CONTEXT("entry", obs::hex(entry));
   XDEC_SPAN(span, "driver", "decompile_frontend", "entry", obs::hex(entry));
   return catchStop([&]() -> Result<DriverResult> {
-    const spec::LiftRange fence{options.fence.start, options.fence.end};
+    const spec::LiftRange fence{options.fence.start, options.fence.end, options.fence.maxBlocks};
     XDEC_TRY(spec::LiftedFunction lifted,
              frontend::liftFunction(frontend, reader, entry, options.memory, nullptr, fence,
                                     options.isTailCall));

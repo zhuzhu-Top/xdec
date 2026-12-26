@@ -72,6 +72,12 @@ class Function {
   Function(Function&&) = default;
   Function& operator=(Function&&) = delete;
 
+  /// Deep-copies this function (used by incremental CFG discovery so a base
+  /// lifted/simplified CFG can be cloned before SSA construction).
+  [[nodiscard]] std::unique_ptr<Function> clone() const {
+    return std::unique_ptr<Function>(new Function(*this, CloneTag{}));
+  }
+
   // -- metadata -------------------------------------------------------------
 
   [[nodiscard]] Arch arch() const noexcept { return arch_; }
@@ -342,6 +348,35 @@ class Function {
   [[nodiscard]] std::vector<BlockId> reversePostOrder() const;
 
  private:
+  struct CloneTag {};
+  Function(const Function& other, CloneTag)
+      : arch_(other.arch_),
+        ownedRegisters_(other.ownedRegisters_),
+        registers_(other.registers_),
+        entryVa_(other.entryVa_),
+        name_(other.name_),
+        maturity_(other.maturity_),
+        entryBlock_(other.entryBlock_),
+        currentPass_(other.currentPass_),
+        exprs_(other.exprs_),
+        exprIndex_(other.exprIndex_),
+        ops_(other.ops_),
+        blocks_(other.blocks_),
+        values_(other.values_),
+        operandPool_(other.operandPool_),
+        targetPool_(other.targetPool_),
+        names_(other.names_),
+        nameIndex_(other.nameIndex_),
+        passNames_(other.passNames_),
+        passIndex_(other.passIndex_),
+        blocksByAddress_(other.blocksByAddress_),
+        notes_(other.notes_),
+        callSpDeltas_(other.callSpDeltas_),
+        callFpArgs_(other.callFpArgs_),
+        callArgsRead_(other.callArgsRead_),
+        callPointerArgs_(other.callPointerArgs_),
+        writeTraits_(other.writeTraits_) {}
+
   OpId appendOp(BlockId block, Op op, std::span<const ExprId> operands,
                 std::span<const BlockId> targets);
   ValueId defineValue(Type type, OpId definition, BlockId block);

@@ -77,8 +77,23 @@ LONG WINAPI onUnhandledException(EXCEPTION_POINTERS* info) {
   const void* address = info != nullptr && info->ExceptionRecord != nullptr
                             ? info->ExceptionRecord->ExceptionAddress
                             : nullptr;
-  writeCrashReport(std::format("SEH exception {:#010x} at {}", static_cast<unsigned>(code),
-                               address));
+  const auto base = reinterpret_cast<uintptr_t>(GetModuleHandleW(nullptr));
+  const auto addr = reinterpret_cast<uintptr_t>(address);
+  std::string reason = std::format("SEH exception {:#010x} at {} (image base {:#x}, rva {:#x})",
+                                   static_cast<unsigned>(code), address, base,
+                                   addr >= base ? (addr - base) : 0u);
+  void* frames[16] = {};
+  const USHORT captured = CaptureStackBackTrace(0, 16, frames, nullptr);
+  if (captured > 0) {
+    reason += "\nbacktrace RVAs:";
+    for (USHORT i = 0; i < captured; ++i) {
+      const auto f = reinterpret_cast<uintptr_t>(frames[i]);
+      if (f >= base) {
+        reason += std::format(" {:#x}", f - base);
+      }
+    }
+  }
+  writeCrashReport(reason);
   return EXCEPTION_CONTINUE_SEARCH;
 }
 #endif

@@ -2,6 +2,7 @@
 
 #include <string_view>
 
+#include "cmd_daemon.h"
 #include "common.h"
 #include "help.h"
 
@@ -10,7 +11,6 @@ namespace xdec::cli {
 int commandInfo(std::string_view path);
 int commandDecompile(std::string_view path, std::span<const std::string_view> args);
 int commandJs(std::span<const std::string_view> args);
-int commandServe(std::span<const std::string_view> args);
 
 int dispatch(std::span<const std::string_view> args) {
   if (args.empty()) {
@@ -64,8 +64,17 @@ int dispatch(std::span<const std::string_view> args) {
   if (command == "js") {
     return commandJs(args.subspan(1));
   }
-  if (command == "serve") {
-    return commandServe(args.subspan(1));
+  if (command == "run") {
+    return commandRun(args.subspan(1));
+  }
+  if (command == "daemon") {
+    return commandDaemon(args.subspan(1));
+  }
+  if (command == "ps") {
+    return commandPs(args.subspan(1));
+  }
+  if (command == "stop") {
+    return commandStop(args.subspan(1));
   }
 
   printError("unknown command '{}'", command);

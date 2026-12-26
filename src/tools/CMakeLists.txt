@@ -28,10 +28,10 @@ endif()
 
 xdec_add_library(xdec_cli
   SOURCES
+    cli/cmd_daemon.cpp
     cli/cmd_image.cpp
     cli/cmd_js.cpp
     cli/cmd_pipeline.cpp
-    cli/cmd_serve.cpp
     cli/common.cpp
     cli/dispatch.cpp
     cli/help.cpp
@@ -56,7 +56,8 @@ xdec_add_library(xdec_cli
     xdec_emit
     xdec_plugin
     xdec_types
-    xdec_support)
+    xdec_support
+    $<$<PLATFORM_ID:Windows>:ws2_32>)
 
 target_include_directories(xdec_cli SYSTEM PUBLIC "${quickjs_SOURCE_DIR}")
 

@@ -45,4 +45,11 @@ namespace xdec::passes {
 [[nodiscard]] std::unique_ptr<pass::Pass> makeSsaFastOptimizePass(
     std::string name = "ssa-fast-optimize");
 
+/// Lightweight single-pass discovery-probe SSA optimizer (flags + SCCP +
+/// algebra + Phi simplification + DCE; skips small-domain, dom-cond,
+/// narrow-phis, phi-trampolines, and fixpoint iteration) for fast settle
+/// discovery hops. Escalation and final finish still run full `ssa-optimize`.
+[[nodiscard]] std::unique_ptr<pass::Pass> makeSsaProbeOptimizePass(
+    std::string name = "ssa-probe-optimize");
+
 }  // namespace xdec::passes

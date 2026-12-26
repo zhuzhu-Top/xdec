@@ -72,17 +72,9 @@ class JsEngine {
   /// Returns concise API overview map or topic recipes.
   [[nodiscard]] static std::string help(std::string_view topic = {});
 
-  /// Returns dense, Turn-0 MCP `initialize.instructions` cheat sheet derived
-  /// from the same authoritative API surface as `help()`.
-  [[nodiscard]] static std::string mcpInstructions();
-
  private:
   struct Impl;
   std::unique_ptr<Impl> impl_;
 };
-
-/// Runs the JSON-RPC 2.0 MCP stdio server loop over arbitrary streams (used by
-/// `xdec serve --mcp` and unit tests for `notifications/cancelled` / recovery).
-void runMcpServeStream(JsEngine& engine, std::istream& in, std::ostream& out);
 
 }  // namespace xdec::cli

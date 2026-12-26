@@ -16,14 +16,11 @@
 #include <thread>
 #include <vector>
 
+#include "tools/cli/cmd_daemon.h"
 #include "tools/cli/js_engine.h"
-#include "tools/cli/mcp_framing.h"
 
 using xdec::cli::JsEngine;
 using xdec::cli::JsEvalResult;
-using xdec::cli::McpReadStatus;
-using xdec::cli::readMcpJsonMessage;
-using xdec::cli::runMcpServeStream;
 
 namespace {
 
@@ -212,55 +209,6 @@ TEST_CASE("JsEngine decompile errors are catchable and exec rejects malformed in
   CHECK(execChecks.output.find("\"badReg\":true") != std::string::npos);
   CHECK(execChecks.output.find("\"badMemAddr\":true") != std::string::npos);
   CHECK(execChecks.output.find("\"badMemVal\":true") != std::string::npos);
-}
-
-TEST_CASE("MCP framing rejects oversized or malformed Content-Length without crashing",
-          "[tools][mcp]") {
-  {
-    std::istringstream in("Content-Length: 999999999999999\r\n\r\n{}");
-    std::string payload;
-    bool cl = false;
-    CHECK(readMcpJsonMessage(in, payload, cl) == McpReadStatus::MessageTooLarge);
-    CHECK(cl);
-    CHECK(payload.empty());
-  }
-  {
-    std::istringstream in("Content-Length: -5\r\n\r\n{}");
-    std::string payload;
-    bool cl = false;
-    CHECK(readMcpJsonMessage(in, payload, cl) == McpReadStatus::InvalidHeader);
-  }
-  {
-    std::istringstream in("Content-Length: 12abc\r\n\r\n{}");
-    std::string payload;
-    bool cl = false;
-    CHECK(readMcpJsonMessage(in, payload, cl) == McpReadStatus::InvalidHeader);
-  }
-  {
-    std::istringstream in("Content-Length: 100\r\n\r\n{\"short\":1}");
-    std::string payload;
-    bool cl = false;
-    CHECK(readMcpJsonMessage(in, payload, cl) == McpReadStatus::TruncatedBody);
-    CHECK(payload.empty());
-  }
-  {
-    const std::string body = "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"ping\"}";
-    std::istringstream in("Content-Length: " + std::to_string(body.size()) + "\r\n\r\n" + body);
-    std::string payload;
-    bool cl = false;
-    CHECK(readMcpJsonMessage(in, payload, cl) == McpReadStatus::Ok);
-    CHECK(cl);
-    CHECK(payload == body);
-  }
-  {
-    const std::string body = "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"ping\"}\n";
-    std::istringstream in(body);
-    std::string payload;
-    bool cl = false;
-    CHECK(readMcpJsonMessage(in, payload, cl) == McpReadStatus::Ok);
-    CHECK_FALSE(cl);
-    CHECK(payload == "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"ping\"}");
-  }
 }
 
 namespace {
@@ -557,49 +505,6 @@ TEST_CASE("JsEngine timeout preserves partial output and keeps persistent sessio
   CHECK(after.output.find("42") != std::string::npos);
 }
 
-TEST_CASE("MCP server processes ping and notifications/cancelled while eval is running",
-          "[tools][mcp]") {
-  BlockingPipeBuf inBuf;
-  NotifyingOutBuf outBuf;
-  std::istream in(&inBuf);
-  std::ostream out(&outBuf);
-
-  JsEngine engine;
-  std::thread server([&] { runMcpServeStream(engine, in, out); });
-
-  // Start an unbounded JS loop in request 10.
-  inBuf.push(
-      "{\"jsonrpc\":\"2.0\",\"id\":10,\"method\":\"tools/call\","
-      "\"params\":{\"name\":\"xdec_eval\",\"arguments\":{\"code\":\"while(true){}\",\"timeout_ms\":0}}}\n");
-
-  // Ping (id 11) must answer immediately while request 10 is still running.
-  inBuf.push("{\"jsonrpc\":\"2.0\",\"id\":11,\"method\":\"ping\"}\n");
-  const std::string pingLine = outBuf.readLineWithTimeout(std::chrono::milliseconds{2000});
-  REQUIRE(!pingLine.empty());
-  CHECK(pingLine.find("\"id\":11") != std::string::npos);
-
-  // Cancel request 10 via MCP notifications/cancelled.
-  inBuf.push(
-      "{\"jsonrpc\":\"2.0\",\"method\":\"notifications/cancelled\","
-      "\"params\":{\"requestId\":10,\"reason\":\"client cancelled\"}}\n");
-  const std::string cancelResp = outBuf.readLineWithTimeout(std::chrono::milliseconds{2000});
-  REQUIRE(!cancelResp.empty());
-  CHECK(cancelResp.find("\"id\":10") != std::string::npos);
-  CHECK(cancelResp.find("CancelledError") != std::string::npos);
-
-  // Subsequent eval (id 12) must succeed on the exact same warm session.
-  inBuf.push(
-      "{\"jsonrpc\":\"2.0\",\"id\":12,\"method\":\"tools/call\","
-      "\"params\":{\"name\":\"xdec_eval\",\"arguments\":{\"code\":\"21 * 2\"}}}\n");
-  const std::string nextResp = outBuf.readLineWithTimeout(std::chrono::milliseconds{2000});
-  REQUIRE(!nextResp.empty());
-  CHECK(nextResp.find("\"id\":12") != std::string::npos);
-  CHECK(nextResp.find("42") != std::string::npos);
-
-  inBuf.close();
-  server.join();
-}
-
 TEST_CASE("JsEngine out.exec seeds default scratch stack for stack-frame prologues",
           "[tools][js]") {
   TempFile elfFile("xdec_test_stack_exec.so");
@@ -635,4 +540,120 @@ TEST_CASE("JsEngine out.exec seeds default scratch stack for stack-frame prologu
   REQUIRE(res.ok);
   CHECK(res.output.find("\"stop\":\"return\"") != std::string::npos);
   CHECK(res.output.find("\"ret\":42") != std::string::npos);
+}
+
+TEST_CASE("JsEngine findBytes, unified functionAt/functions fields, max_blocks, seed_regs, and image-backed exec",
+          "[tools][js]") {
+  TempFile machoFile("xdec_test_findbytes_exec");
+  {
+    auto buf = makeTinyAarch64MachO();
+    auto put32 = [&](std::size_t off, uint32_t v) {
+      for (std::size_t i = 0; i < 4; ++i) buf[off + i] = static_cast<uint8_t>((v >> (i * 8)) & 0xffu);
+    };
+    // Put a tiny function at 0x100000410 that reads 4 bytes from [x0] and returns:
+    //   ldr w0, [x0]  (0xb9400000)
+    //   ret           (0xd65f03c0)
+    put32(0x410, 0xb9400000u);
+    put32(0x414, 0xd65f03c0u);
+    std::ofstream out(machoFile.path, std::ios::binary);
+    out.write(reinterpret_cast<const char*>(buf.data()),
+              static_cast<std::streamsize>(buf.size()));
+  }
+
+  JsEngine engine;
+  REQUIRE(engine.openTarget(machoFile.path.string()).ok);
+  const JsEvalResult res = engine.eval(R"JS(
+    var fAt = img.functionAt(0x100000404);
+    var fList = img.functions("", 10);
+    // "hello_xdec" at 0x100000420 -> hex "68 65 6c 6c 6f"
+    var hHex = img.findBytes("68 ?? 6c 6c 6f", { section: "__cstring", limit: 5 });
+    var hU8 = img.findBytes(new Uint8Array([0x6f, 0x74, 0x68, 0x65, 0x72]), { section: "__cstring" });
+    var sliced = img.decompile(0x100000400, { max_blocks: 1, seed_regs: { x1: 0x10 } });
+    // Image-backed RO memory: pass VA 0x100000420 ("hell" = 0x6c6c6568 LE) without seeding `mem`!
+    var loader = img.decompile(0x100000410);
+    var ex = loader.exec({ args: [0x100000420] });
+    var wpa = img.analyzeProgram([0x100000400], { max_functions: 16, max_depth: 3 });
+    JSON.stringify({
+      fAtMatch: fAt && fAt.va === fAt.start && fAt.va === 0x100000400,
+      fListMatch: fList.length > 0 && fList[0].va === fList[0].start,
+      hHexVa: hHex.length === 1 ? hex(hHex[0].va) : null,
+      hU8Count: hU8.length,
+      slicedOk: sliced.c_text.length > 0,
+      execStop: ex.stop,
+      execRet: hex(ex.ret),
+      wpaFuncs: wpa.function_count,
+    });
+  )JS");
+  INFO(res.error);
+  REQUIRE(res.ok);
+  CHECK(res.output.find("\"fAtMatch\":true") != std::string::npos);
+  CHECK(res.output.find("\"fListMatch\":true") != std::string::npos);
+  CHECK(res.output.find("\"hHexVa\":\"0x100000420\"") != std::string::npos);
+  CHECK(res.output.find("\"hU8Count\":1") != std::string::npos);
+  CHECK(res.output.find("\"slicedOk\":true") != std::string::npos);
+  CHECK(res.output.find("\"execStop\":\"return\"") != std::string::npos);
+  CHECK(res.output.find("\"execRet\":\"0x6c6c6568\"") != std::string::npos);
+  CHECK(res.output.find("\"wpaFuncs\":1") != std::string::npos);
+}
+
+TEST_CASE("Local session daemon persists state across CLI requests and handles concurrent cancel",
+          "[tools][daemon]") {
+  JsEngine engine;
+  uint16_t port = 0;
+  std::atomic<bool> ready{false};
+  std::atomic<bool> stop{false};
+  std::thread server([&] {
+    (void)xdec::cli::runDaemonServer(engine, port, ready, stop, /*idleSeconds=*/60);
+  });
+
+  while (!ready.load(std::memory_order_acquire)) {
+    std::this_thread::sleep_for(std::chrono::milliseconds{5});
+  }
+  REQUIRE(port != 0);
+
+  using xdec::json::Value;
+  Value resp;
+  std::string err;
+
+  // 1. Set persistent variable in request 1
+  REQUIRE(xdec::cli::sendDaemonRequest(
+      port, Value::object({{"op", Value("eval")}, {"code", Value("var persisted = 40;")}}), resp,
+      err));
+  CHECK(resp.boolAt("ok").value_or(false));
+
+  // 2. Read persistent variable in request 2
+  REQUIRE(xdec::cli::sendDaemonRequest(
+      port, Value::object({{"op", Value("eval")}, {"code", Value("persisted + 2")}}), resp, err));
+  CHECK(resp.boolAt("ok").value_or(false));
+  CHECK(resp.stringAt("output").value_or("").find("42") != std::string::npos);
+
+  // 3. Start unbounded loop on a client thread, then cancel it concurrently!
+  Value loopResp;
+  std::string loopErr;
+  std::thread loopClient([&] {
+    (void)xdec::cli::sendDaemonRequest(
+        port,
+        Value::object({{"op", Value("eval")},
+                       {"code", Value("while(true){}")},
+                       {"timeout_ms", Value(static_cast<int64_t>(0))}}),
+        loopResp, loopErr);
+  });
+  std::this_thread::sleep_for(std::chrono::milliseconds{60});
+  REQUIRE(xdec::cli::sendDaemonRequest(port, Value::object({{"op", Value("cancel")}}), resp, err));
+  CHECK(resp.boolAt("ok").value_or(false));
+  loopClient.join();
+  CHECK_FALSE(loopResp.boolAt("ok").value_or(true));
+  CHECK(loopResp.boolAt("cancelled").value_or(false));
+
+  // 4. Session remains alive and warm after cancel
+  REQUIRE(xdec::cli::sendDaemonRequest(
+      port, Value::object({{"op", Value("eval")}, {"code", Value("persisted + 10")}}), resp, err));
+  CHECK(resp.boolAt("ok").value_or(false));
+  CHECK(resp.stringAt("output").value_or("").find("50") != std::string::npos);
+
+  // 5. Clean shutdown
+  REQUIRE(
+      xdec::cli::sendDaemonRequest(port, Value::object({{"op", Value("shutdown")}}), resp, err));
+  CHECK(resp.boolAt("ok").value_or(false));
+  server.join();
 }
