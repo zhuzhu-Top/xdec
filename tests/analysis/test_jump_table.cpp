@@ -157,6 +157,29 @@ TEST_CASE("a biased and XORed 32-bit relative offset table matches entryBias and
   CHECK(table->entryBias == static_cast<uint64_t>(-0xdc3LL));
 }
 
+TEST_CASE("affine-stride jump table normalizes base and stride soundly",
+          "[analysis][jump-table]") {
+  Fixture f;
+  const Type u8 = Type::integer(8);
+  const Type u32 = Type::integer(32);
+  const Type u64 = Type::integer(64);
+  const ExprId narrow = f.function.cast(ExprOp::Trunc, u8, f.anyIndex());
+  const ExprId idx = f.function.cast(ExprOp::ZExt, u32, narrow);
+  const ExprId mul = f.function.binary(ExprOp::Mul, idx, f.function.constant(u32, 0xf));
+  const ExprId biased = f.function.binary(ExprOp::Add, mul, f.function.constant(u32, 0x1a84));
+  const ExprId sext = f.function.cast(ExprOp::SExt, u64, biased);
+  const ExprId scaled = f.function.binary(ExprOp::Shl, sext, f.i64(3));
+  const ExprId address = f.function.binary(ExprOp::Add, scaled, f.i64(0x101228340));
+
+  const auto table = matchJumpTable(f.function, f.load64(address));
+  REQUIRE(table.has_value());
+  CHECK(table->base == 0x101228340ULL + 0x1a84ULL * 8ULL);
+  CHECK(table->stride == 0xfU * 8U);
+  CHECK(table->index == idx);
+  CHECK(table->entryBits == 64);
+  CHECK(!table->relative);
+}
+
 TEST_CASE("a data-dependent address is not a table", "[analysis][jump-table]") {
   Fixture f;
   const ExprId address =

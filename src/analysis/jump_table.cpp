@@ -1,6 +1,8 @@
 // matchJumpTable (see the header for the families).
 #include "xdec/analysis/jump_table.h"
 
+#include <limits>
+
 namespace xdec::analysis {
 
 namespace {
@@ -61,15 +63,123 @@ struct TableAddress {
     return std::nullopt;
   }
 
+  // Peel zero/sign extensions around an affine index expression so
+  // `base + (sext/zext(idx * k + c) << s)` normalizes cleanly to
+  // `effectiveBase = base + c * (1 << s)`, `stride = k * (1 << s)`, `index = idx`.
+  auto peelAffineIndex = [&](il::ExprId exprId, uint64_t scale, uint64_t& baseOut,
+                             uint32_t& strideOut, il::ExprId& indexOut) -> bool {
+    il::ExprId cur = exprId;
+    bool signExtended = false;
+    while (true) {
+      const il::Expr& ce = function.expr(cur);
+      if (ce.op == il::ExprOp::SExt && ce.operandCount == 1) {
+        signExtended = true;
+        cur = ce.operands[0];
+        continue;
+      }
+      if (ce.op == il::ExprOp::ZExt && ce.operandCount == 1) {
+        cur = ce.operands[0];
+        continue;
+      }
+      break;
+    }
+    const il::Expr& ce = function.expr(cur);
+    const unsigned bits = ce.type.bits();
+    if (!ce.type.isScalarInteger() || (bits != 32 && bits != 64)) {
+      return false;
+    }
+    uint64_t offsetConst = 0;
+    il::ExprId mulTerm = cur;
+    if ((ce.op == il::ExprOp::Add || ce.op == il::ExprOp::Sub) && ce.operandCount == 2) {
+      uint64_t c = 0;
+      if (function.asConstant(ce.operands[1], c)) {
+        mulTerm = ce.operands[0];
+        offsetConst = ce.op == il::ExprOp::Add ? c : static_cast<uint64_t>(0ULL - c);
+      } else if (ce.op == il::ExprOp::Add && function.asConstant(ce.operands[0], c)) {
+        mulTerm = ce.operands[1];
+        offsetConst = c;
+      }
+    }
+    const il::Expr& me = function.expr(mulTerm);
+    uint64_t mulConst = 1;
+    il::ExprId leaf = mulTerm;
+    if (me.op == il::ExprOp::Mul && me.operandCount == 2) {
+      uint64_t k = 0;
+      if (function.asConstant(me.operands[1], k)) {
+        leaf = me.operands[0];
+        mulConst = k;
+      } else if (function.asConstant(me.operands[0], k)) {
+        leaf = me.operands[1];
+        mulConst = k;
+      }
+    }
+    // Only normalize when there is an actual non-unit multiplier `mulConst > 1`
+    // (a bare `idx + c` with `mulConst == 1` must preserve `idx + c` verbatim
+    // as the switch selector so emitted case labels match the source values).
+    if (mulConst <= 1) {
+      return false;
+    }
+    const uint64_t effStride = mulConst * scale;
+    if (effStride == 0 || effStride > 1024) {
+      return false;
+    }
+    // Only fold a 32-bit offset into the 64-bit base when the index expression
+    // cannot wrap 32-bit arithmetic relative to `offsetConst` — exact whenever
+    // `leaf` is a narrow unsigned extension (e.g. `zext:i32(i1/i8)`) or `bits == 64`.
+    if (bits == 32) {
+      const il::Expr& le = function.expr(leaf);
+      const bool narrowUnsigned =
+          le.op == il::ExprOp::ZExt && le.operandCount == 1 &&
+          function.expr(le.operands[0]).type.isScalarInteger() &&
+          function.expr(le.operands[0]).type.bits() <= 16;
+      if (!narrowUnsigned) {
+        return false;
+      }
+      const int64_t signedOff = signExtended
+                                    ? static_cast<int64_t>(static_cast<int32_t>(offsetConst))
+                                    : static_cast<int64_t>(static_cast<uint32_t>(offsetConst));
+      // Verify `signedOff + mulConst * maxLeaf` stays within signed/unsigned 32-bit range.
+      const unsigned leafBits = function.expr(le.operands[0]).type.bits();
+      const int64_t maxTerm =
+          signedOff + static_cast<int64_t>(mulConst) * ((int64_t{1} << leafBits) - 1);
+      if (signExtended
+              ? (maxTerm > std::numeric_limits<int32_t>::max() ||
+                 signedOff < std::numeric_limits<int32_t>::min())
+              : (maxTerm > static_cast<int64_t>(std::numeric_limits<uint32_t>::max()) ||
+                 signedOff < 0)) {
+        return false;
+      }
+      baseOut = constant + static_cast<uint64_t>(signedOff) * scale;
+    } else {
+      baseOut = constant + offsetConst * scale;
+    }
+    strideOut = static_cast<uint32_t>(effStride);
+    indexOut = leaf;
+    return true;
+  };
+
   const il::Expr& scaledExpr = function.expr(scaled);
   uint64_t amount = 0;
   if (scaledExpr.op == il::ExprOp::Shl &&
       function.asConstant(scaledExpr.operands[1], amount) && amount <= 3) {
+    uint64_t affBase = 0;
+    uint32_t affStride = 0;
+    il::ExprId affIdx{};
+    if (peelAffineIndex(scaledExpr.operands[0], uint64_t{1} << amount, affBase, affStride,
+                        affIdx)) {
+      return TableAddress{affBase, affStride, affIdx};
+    }
     return TableAddress{constant, uint32_t{1} << amount, scaledExpr.operands[0]};
   }
   if (scaledExpr.op == il::ExprOp::Mul &&
       function.asConstant(scaledExpr.operands[1], amount) &&
       (amount == 1 || amount == 2 || amount == 4 || amount == 8)) {
+    uint64_t affBase = 0;
+    uint32_t affStride = 0;
+    il::ExprId affIdx{};
+    if (peelAffineIndex(scaledExpr.operands[0], amount, affBase, affStride, affIdx)) {
+      return TableAddress{affBase, affStride, affIdx};
+    }
     return TableAddress{constant, static_cast<uint32_t>(amount), scaledExpr.operands[0]};
   }
   if (scaledExpr.op == il::ExprOp::ZExt || scaledExpr.op == il::ExprOp::SExt ||

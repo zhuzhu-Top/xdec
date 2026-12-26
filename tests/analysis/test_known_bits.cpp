@@ -218,6 +218,25 @@ TEST_CASE("tryFoldSmallDomainConstant collapses opaque constants over bounded-bi
     CHECK((computeKnownBits(f, mulXorOdd).zero & 1u) == 1u);
     CHECK((computeKnownBits(f, mulNot).zero & 1u) == 1u);
   }
+
+  SECTION("KnownBitsCache matches uncached results on a deep shared DAG") {
+    // 24-deep diamond DAG would take 2^24 without memoization; finishes in <1ms with cache.
+    ExprId cur = f.binary(ExprOp::And, x32, f.constant(u32, 0x0f0f0f0f));
+    for (int i = 0; i < 24; ++i) {
+      cur = f.binary(ExprOp::Or, cur, f.binary(ExprOp::Xor, cur, f.constant(u32, 0x0)));
+    }
+    xdec::analysis::KnownBitsCache cache;
+    const KnownBits cached = computeKnownBits(f, cur, 32, &cache);
+    const KnownBits uncached = computeKnownBits(f, cur, 32);
+    CHECK(cached.width == 32);
+    CHECK(cached.zero == uncached.zero);
+    CHECK(cached.one == uncached.one);
+    CHECK(cached.zero == 0xf0f0f0f0ULL);
+    // Repeated lookup hits the flat cache identically.
+    const KnownBits second = computeKnownBits(f, cur, 16, &cache);
+    CHECK(second.zero == cached.zero);
+    CHECK(second.one == cached.one);
+  }
 }
 
 }  // namespace

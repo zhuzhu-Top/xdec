@@ -305,3 +305,28 @@ TEST_CASE("blocks can be found by their start address", "[il][function]") {
   CHECK(function.blockAt(0x1010) == second);
   CHECK_FALSE(function.blockAt(0x1008).valid());
 }
+
+TEST_CASE("removeOps and removeOpsIf compact block ops in O(N) and tombstone values",
+          "[il][function]") {
+  Function function = makeFunction();
+  const BlockId block = function.createBlock(0x1000);
+  const ExprId c0 = function.constant(Type::integer(64), 0);
+  const ValueId v0 = function.appendLoad(block, 0x1000, Type::integer(64), c0);
+  const OpId op0 = function.value(v0).definition;
+  const OpId op1 = function.appendNop(block, 0x1004);
+  const ValueId v2 = function.appendLoad(block, 0x1008, Type::integer(64), c0);
+  const OpId op2 = function.value(v2).definition;
+  const OpId ret = function.appendReturn(block, 0x100c);
+
+  const std::array<OpId, 2> batch{op0, op2};
+  CHECK(function.removeOps(block, batch) == 2);
+  CHECK_FALSE(function.value(v0).definition.valid());
+  CHECK_FALSE(function.value(v2).definition.valid());
+  REQUIRE(function.block(block).ops.size() == 2);
+  CHECK(function.block(block).ops[0] == op1);
+  CHECK(function.block(block).ops[1] == ret);
+
+  CHECK(function.removeOpsIf(block, [&](OpId id) { return id == op1; }) == 1);
+  REQUIRE(function.block(block).ops.size() == 1);
+  CHECK(function.block(block).ops[0] == ret);
+}

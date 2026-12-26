@@ -846,7 +846,8 @@ Result<DriverResult> decompileImpl(const spec::SpecEngine& engine, const ByteRea
               if (isSettleDeferredPass(p->info().name)) continue;
               if (!includeDeep && isSettleDeepOnlyPass(p->info().name)) continue;
               if (!includeDeep && p->info().name == "ssa-optimize" &&
-                  lifted->function->blockCount() >= 32) {
+                  (lifted->function->blockCount() >= 32 ||
+                   lifted->function->opCount() >= 4096)) {
                 if (!probeSsaPass) {
                   probeSsaPass = passes::makeSsaProbeOptimizePass();
                 }
