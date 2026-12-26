@@ -785,17 +785,11 @@ class SsaBuilder {
       if (!dominators_.reachable(blockId)) {
         continue;
       }
-      std::vector<il::OpId> removable;
-      for (const il::OpId opId : function_.block(blockId).ops) {
+      (void)function_.removeOpsIf(blockId, [&](il::OpId opId) {
         const il::Op& op = function_.op(opId);
-        if ((op.code == il::OpCode::ReadReg || op.code == il::OpCode::WriteReg) &&
-            versions_.contains(function_.registers().rootOf(op.reg()))) {
-          removable.push_back(opId);
-        }
-      }
-      for (const il::OpId opId : removable) {
-        function_.removeOp(blockId, opId);
-      }
+        return (op.code == il::OpCode::ReadReg || op.code == il::OpCode::WriteReg) &&
+               versions_.contains(function_.registers().rootOf(op.reg()));
+      });
     }
   }
 
@@ -1138,9 +1132,7 @@ bool spliceForwardFrontierIntoSsa(il::Function& function,
         }
       }
     }
-    for (const il::OpId oid : toRemove) {
-      function.removeOp(bid, oid);
-    }
+    (void)function.removeOps(bid, toRemove);
     snapshot.blockExitRegs[bid.index()] = std::move(cur);
   }
   return true;

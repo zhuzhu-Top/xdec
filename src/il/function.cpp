@@ -498,14 +498,9 @@ ValueId Function::resultOf(OpId id) const {
   return ops_.contains(id) ? ops_[id].result : ValueId::invalid();
 }
 
-void Function::removeOp(BlockId blockId, OpId opId) {
-  XDEC_ASSERT(blocks_.contains(blockId), "block handle out of range");
+void Function::tombstoneOp(OpId opId) {
   XDEC_ASSERT(ops_.contains(opId), "op handle out of range");
-  Block& block = blocks_[blockId];
-  const auto found = std::find(block.ops.begin(), block.ops.end(), opId);
-  XDEC_ASSERT(found != block.ops.end(), "op is not in the block");
   XDEC_ASSERT(!ops_[opId].isTerminator(), "cannot remove a block terminator");
-
   Op& op = ops_[opId];
   if (op.result.valid()) {
     // Tombstone the value: an invalid definition is the removed marker the
@@ -513,10 +508,36 @@ void Function::removeOp(BlockId blockId, OpId opId) {
     values_[op.result].definition = OpId::invalid();
     op.result = ValueId::invalid();
   }
-  block.ops.erase(found);
   // A note describes the op, so it dies with it. Leaving it would let a later
   // op reusing the handle inherit a claim about code that is gone.
   notes_.erase(opId);
+}
+
+void Function::removeOp(BlockId blockId, OpId opId) {
+  XDEC_ASSERT(blocks_.contains(blockId), "block handle out of range");
+  XDEC_ASSERT(ops_.contains(opId), "op handle out of range");
+  Block& block = blocks_[blockId];
+  const auto found = std::find(block.ops.begin(), block.ops.end(), opId);
+  XDEC_ASSERT(found != block.ops.end(), "op is not in the block");
+  tombstoneOp(opId);
+  block.ops.erase(found);
+}
+
+std::size_t Function::removeOps(BlockId blockId, std::span<const OpId> toRemove) {
+  XDEC_ASSERT(blocks_.contains(blockId), "block handle out of range");
+  if (toRemove.empty()) {
+    return 0;
+  }
+  if (toRemove.size() == 1) {
+    removeOp(blockId, toRemove[0]);
+    return 1;
+  }
+  std::vector<uint8_t> mark(ops_.size(), 0);
+  for (const OpId opId : toRemove) {
+    XDEC_ASSERT(ops_.contains(opId), "op handle out of range");
+    mark[opId.index()] = 1;
+  }
+  return removeOpsIf(blockId, [&](OpId opId) { return mark[opId.index()] != 0; });
 }
 
 void Function::moveTailOpsBefore(BlockId blockId, OpId anchor, std::size_t count) {

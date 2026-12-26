@@ -188,9 +188,7 @@ bool copyPropagateBlock(il::Function& function, il::BlockId blockId) {
     }
   }
 
-  for (const il::OpId opId : prop.removable) {
-    function.removeOp(blockId, opId);
-  }
+  (void)function.removeOps(blockId, prop.removable);
   return prop.changed;
 }
 

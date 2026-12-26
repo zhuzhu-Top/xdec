@@ -95,10 +95,7 @@ bool dceBlock(il::Function& function, il::BlockId blockId) {
     }
   }
 
-  for (const il::OpId opId : removable) {
-    function.removeOp(blockId, opId);
-  }
-  return !removable.empty();
+  return function.removeOps(blockId, removable) > 0;
 }
 
 }  // namespace xdec::passes

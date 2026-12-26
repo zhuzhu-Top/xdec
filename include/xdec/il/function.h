@@ -225,6 +225,32 @@ class Function {
   /// removed value from a corrupt one.
   void removeOp(BlockId block, OpId op);
 
+  /// Batch-removes every op in `ops` belonging to `block` in O(|block.ops| + |ops|)
+  /// time (single compaction pass), avoiding O(|block.ops|^2) repeated erases on
+  /// large straight-line blocks. Preconditions match `removeOp`.
+  std::size_t removeOps(BlockId block, std::span<const OpId> ops);
+
+  /// Batch-removes every non-terminator op in `block` satisfying `pred(opId)` in
+  /// a single O(|block.ops|) compaction pass.
+  template <typename Pred>
+  std::size_t removeOpsIf(BlockId blockId, Pred&& pred) {
+    XDEC_ASSERT(blocks_.contains(blockId), "block handle out of range");
+    auto& ops = blocks_[blockId].ops;
+    std::size_t write = 0;
+    std::size_t removed = 0;
+    for (std::size_t read = 0; read < ops.size(); ++read) {
+      const OpId opId = ops[read];
+      if (pred(opId)) {
+        tombstoneOp(opId);
+        ++removed;
+      } else {
+        ops[write++] = opId;
+      }
+    }
+    ops.resize(write);
+    return removed;
+  }
+
   /// Rotates the last `count` ops appended to `block` into position immediately
   /// before `anchor`. Used when splicing inlined non-terminator ops before a
   /// call site while preserving the block's terminator at the end.
@@ -380,6 +406,7 @@ class Function {
   OpId appendOp(BlockId block, Op op, std::span<const ExprId> operands,
                 std::span<const BlockId> targets);
   ValueId defineValue(Type type, OpId definition, BlockId block);
+  void tombstoneOp(OpId opId);
 
   Arch arch_ = Arch::Unknown;
   std::shared_ptr<const RegisterFile> ownedRegisters_;

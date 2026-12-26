@@ -101,8 +101,12 @@ bool ssaDce(il::Function& function) {
     if (dead.empty()) {
     return false;
     }
+    std::unordered_map<uint32_t, std::vector<il::OpId>> byBlock;
     for (const auto& [blockId, opId] : dead) {
-      function.removeOp(blockId, opId);
+      byBlock[blockId.index()].push_back(opId);
+    }
+    for (const auto& [bIdx, ops] : byBlock) {
+      (void)function.removeOps(il::BlockId{bIdx}, ops);
     }
   return true;
 }
@@ -227,8 +231,12 @@ bool deadUntrackedRegWrites(il::Function& function,
   if (dead.empty()) {
     return false;
   }
+  std::unordered_map<uint32_t, std::vector<il::OpId>> byBlock;
   for (const auto& [blockId, opId] : dead) {
-    function.removeOp(blockId, opId);
+    byBlock[blockId.index()].push_back(opId);
+  }
+  for (const auto& [bIdx, ops] : byBlock) {
+    (void)function.removeOps(il::BlockId{bIdx}, ops);
   }
   return true;
 }

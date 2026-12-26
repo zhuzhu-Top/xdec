@@ -277,11 +277,15 @@ bool applySubstAndRemoveOps(il::Function& function, SubstT& subst,
   if (!subst.empty()) {
     rewriteAllOperands(function, [&](il::ExprId id) { return subst.apply(function, id); });
   }
+  std::unordered_map<uint32_t, std::vector<il::OpId>> byBlock;
   std::unordered_set<uint32_t> removed;
   for (const auto& [bid, oid] : toRemove) {
     if (removed.insert(oid.index()).second && function.hasOp(oid)) {
-      function.removeOp(bid, oid);
+      byBlock[bid.index()].push_back(oid);
     }
+  }
+  for (const auto& [bIdx, ops] : byBlock) {
+    (void)function.removeOps(il::BlockId{bIdx}, ops);
   }
   return !removed.empty();
 }
