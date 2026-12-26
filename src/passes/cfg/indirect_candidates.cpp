@@ -433,6 +433,7 @@ std::vector<uint64_t> keyedBaseCandidates(
     uint64_t tableBase = 0;
     int64_t offset = 0;
     uint64_t bias = 0;
+    uint64_t keyScale = 0;
     il::ExprId keyExpr;
     unsigned keyBits = 32;
     bool mustBeCode = false;
@@ -547,20 +548,51 @@ std::vector<uint64_t> keyedBaseCandidates(
     }
   }
 
-  // 3. Extract `(val(%p) +/- bias)` uses as memory addresses or call targets.
+  // 3. Extract `(val(%p) +/- bias [+ shl(sext/zext(K + ...), shift)])` uses as
+  //    memory addresses or call targets.
+  const auto matchKeyScale = [&](il::ExprId sibling, il::ExprId keyExpr) -> uint64_t {
+    if (!sibling.valid()) {
+      return 0;
+    }
+    const il::Expr& se = function.expr(sibling);
+    uint64_t shift = 0;
+    if (se.op != il::ExprOp::Shl || se.operandCount != 2 ||
+        !function.asConstant(se.operands[1], shift) || shift > 4) {
+      return 0;
+    }
+    il::ExprId inner = se.operands[0];
+    while (true) {
+      const il::Expr& ie = function.expr(inner);
+      if ((ie.op == il::ExprOp::SExt || ie.op == il::ExprOp::ZExt) && ie.operandCount == 1) {
+        inner = ie.operands[0];
+        continue;
+      }
+      break;
+    }
+    if (inner == keyExpr) {
+      return 1ULL << shift;
+    }
+    const il::Expr& ie = function.expr(inner);
+    if (ie.op == il::ExprOp::Add && ie.operandCount == 2 &&
+        (ie.operands[0] == keyExpr || ie.operands[1] == keyExpr)) {
+      return 1ULL << shift;
+    }
+    return 0;
+  };
+
   std::unordered_map<uint32_t, std::vector<TableUseConstraint>> constraintsByKey;
   const auto recordPtrUse = [&](il::ExprId ptrExpr, bool mustBeCode) {
     // Unwrap `add(ptr, scaled_idx)` when `ptr` is an inner table base.
-    std::vector<il::ExprId> cand{ptrExpr};
+    std::vector<std::pair<il::ExprId, il::ExprId>> cand{{ptrExpr, il::ExprId{}}};
     const il::Expr& root = function.expr(ptrExpr);
     uint64_t dummyC = 0;
     if (root.op == il::ExprOp::Add && root.operandCount == 2 &&
         !function.asConstant(root.operands[0], dummyC) &&
         !function.asConstant(root.operands[1], dummyC)) {
-      cand.push_back(root.operands[0]);
-      cand.push_back(root.operands[1]);
+      cand.emplace_back(root.operands[0], root.operands[1]);
+      cand.emplace_back(root.operands[1], root.operands[0]);
     }
-    for (const il::ExprId eId : cand) {
+    for (const auto& [eId, siblingId] : cand) {
       const il::Expr& e = function.expr(eId);
       il::ExprId base = eId;
       uint64_t bias = 0;
@@ -586,12 +618,15 @@ std::vector<uint64_t> keyedBaseCandidates(
       if (!targetExprs.contains(pl.keyExpr.index())) {
         continue;
       }
+      const uint64_t keyScale = matchKeyScale(siblingId, pl.keyExpr);
       auto& list = constraintsByKey[pl.keyExpr.index()];
       const bool dup = std::any_of(list.begin(), list.end(), [&](const TableUseConstraint& x) {
-        return x.tableBase == pl.tableBase && x.offset == pl.offset && x.bias == bias;
+        return x.tableBase == pl.tableBase && x.offset == pl.offset && x.bias == bias &&
+               x.keyScale == keyScale;
       });
       if (!dup) {
-        list.push_back({pl.tableBase, pl.offset, bias, pl.keyExpr, pl.keyBits, mustBeCode});
+        list.push_back(
+            {pl.tableBase, pl.offset, bias, keyScale, pl.keyExpr, pl.keyBits, mustBeCode});
       }
     }
   };
@@ -613,13 +648,16 @@ std::vector<uint64_t> keyedBaseCandidates(
   //    executable-code constraint), scan the finite readable extent of the
   //    anchor table and accept ONLY a unique solution.
   for (const auto& [keyIdx, constraints] : constraintsByKey) {
-    if (constraints.size() < 2) {
-      // A single outer table slot is far too under-constrained to uniquely
-      // pin K (e.g. a 1800-entry pointer table would probe 1800 slots).
+    if (constraints.empty()) {
       continue;
     }
     const TableUseConstraint& anchor = constraints[0];
-    constexpr int64_t kMaxScanSlots = 4096;
+    if (constraints.size() < 2 && anchor.bias == 0 && anchor.keyScale == 0) {
+      // A single unbiased, unscaled outer table slot is far too under-constrained
+      // to uniquely pin K (e.g. a 1800-entry pointer table would probe 1800 slots).
+      continue;
+    }
+    constexpr int64_t kMaxScanSlots = 16384;
     constexpr unsigned kMaxInnerProbes = 64;
 
     int64_t minSlot = 0;
@@ -659,7 +697,10 @@ std::vector<uint64_t> keyedBaseCandidates(
           allPtrsValid = false;
           break;
         }
-        const uint64_t resolved = raw + c.bias;
+        const int64_t kTerm =
+            c.keyBits == 32 ? signExtend(kVal, 32) : static_cast<int64_t>(kVal);
+        const uint64_t resolved =
+            raw + c.bias + static_cast<uint64_t>(kTerm) * c.keyScale;
         if (c.mustBeCode ? !isExecutableCode(context, image, resolved) : !isReadableCodeWord(image, resolved)) {
           allPtrsValid = false;
           break;

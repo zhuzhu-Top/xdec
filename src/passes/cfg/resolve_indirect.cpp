@@ -173,11 +173,18 @@ class ResolveIndirect final : public pass::FunctionPass {
                 }
               }
             }
-          } else if (dominators.reachable(blockId) &&
-                     !analysis::matchJumpTable(function, ops[0], singleValue(eval)).has_value() &&
-                     eval.eval(ops[0]).isTop()) {
+          }
+          // Re-materialize a uniquely proven keyed-base constant lost across a
+          // fresh re-lift so downstream blocks (newly discovered on this settle
+          // round) and final sealing both see the folded table addresses.
+          if (dominators.reachable(blockId) &&
+              !analysis::matchJumpTable(function, ops[0], singleValue(eval)).has_value() &&
+              eval.eval(ops[0]).isTop()) {
             const auto skipNone = [](uint64_t) { return false; };
-            (void)keyedBaseCandidates(context, *image, eval, dominators, blockId, ops[0], skipNone);
+            if (!keyedBaseCandidates(context, *image, eval, dominators, blockId, ops[0], skipNone)
+                     .empty()) {
+              changed = true;
+            }
           }
         }
         continue;

@@ -947,6 +947,19 @@ bool spliceForwardFrontierIntoSsa(il::Function& function,
   //   1. No new block has an edge back into an existing block.
   //   2. No new block has >1 predecessor (no Phi needed).
   //   3. No new block contains a Call or Return (leaves ABI contracts to full SSA).
+  //   4. No existing block's Phi arity was invalidated by a newly resolved edge
+  //      from an existing block into another existing block.
+  for (const il::BlockId bid : function.blockHandles()) {
+    if (newSet.contains(bid.index())) continue;
+    const il::Block& blk = function.block(bid);
+    if (!blk.ops.empty()) {
+      const il::Op& first = function.op(blk.ops.front());
+      if (first.code == il::OpCode::Phi &&
+          function.operands(first).size() != blk.predecessors.size()) {
+        return false;
+      }
+    }
+  }
   for (const il::BlockId bid : newBlocks) {
     const il::Block& blk = function.block(bid);
     if (blk.predecessors.size() != 1) return false;
