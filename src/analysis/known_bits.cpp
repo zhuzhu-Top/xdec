@@ -147,33 +147,76 @@ namespace {
   return divisor;
 }
 
+struct KnownBitsMemo {
+  static constexpr std::size_t kLocalSlots = 64;  // power of 2, stack-allocated, 0 heap allocs
+  struct LocalSlot {
+    uint32_t key = 0;
+    uint8_t remaining = 0;
+    uint8_t occupied = 0;
+    KnownBits value{};
+  };
+
+  KnownBitsCache* external = nullptr;
+  LocalSlot local[kLocalSlots]{};
+
+  [[nodiscard]] bool lookup(uint32_t idx, unsigned remaining, KnownBits& out) const noexcept {
+    if (external != nullptr) {
+      if (idx < external->entries.size()) {
+        const auto& e = external->entries[idx];
+        if (e.valid != 0 && static_cast<unsigned>(e.remainingDepth) >= remaining) {
+          out = e.value;
+          return true;
+        }
+      }
+      return false;
+    }
+    const std::size_t slotIdx = (static_cast<std::size_t>(idx) * 2654435761ULL) & (kLocalSlots - 1);
+    const LocalSlot& s = local[slotIdx];
+    if (s.occupied != 0 && s.key == idx && static_cast<unsigned>(s.remaining) >= remaining) {
+      out = s.value;
+      return true;
+    }
+    return false;
+  }
+
+  void store(uint32_t idx, unsigned remaining, const KnownBits& kb, std::size_t exprCount) {
+    if (remaining > 255) {
+      return;
+    }
+    if (external != nullptr) {
+      if (idx >= external->entries.size()) {
+        external->entries.resize(std::max<std::size_t>(exprCount, static_cast<std::size_t>(idx) + 1));
+      }
+      auto& e = external->entries[idx];
+      if (e.valid == 0 || remaining >= static_cast<unsigned>(e.remainingDepth)) {
+        e.value = kb;
+        e.remainingDepth = static_cast<uint8_t>(remaining);
+        e.valid = 1;
+      }
+      return;
+    }
+    const std::size_t slotIdx = (static_cast<std::size_t>(idx) * 2654435761ULL) & (kLocalSlots - 1);
+    LocalSlot& s = local[slotIdx];
+    s.key = idx;
+    s.remaining = static_cast<uint8_t>(remaining);
+    s.occupied = 1;
+    s.value = kb;
+  }
+};
+
 [[nodiscard]] KnownBits computeRec(const il::Function& function, il::ExprId id, unsigned depth,
-                                   unsigned maxDepth, std::unordered_set<uint32_t>& active) {
-  if (!id.valid() || depth > maxDepth) {
-    return KnownBits::unknown(0);
-  }
+                                   unsigned maxDepth, std::unordered_set<uint32_t>& active,
+                                   KnownBitsMemo& memo, bool& hitCycle);
+
+[[nodiscard]] KnownBits computeRecBody(const il::Function& function, il::ExprId id, unsigned depth,
+                                       unsigned maxDepth, std::unordered_set<uint32_t>& active,
+                                       KnownBitsMemo& memo, bool& hitCycle) {
   const il::Expr& expr = function.expr(id);
-  if (!expr.type.isScalarInteger() || expr.type.bits() == 0 || expr.type.bits() > 64) {
-    return KnownBits::unknown(0);
-  }
   const unsigned w = expr.type.bits();
   const uint64_t mask = w >= 64 ? ~uint64_t{0} : lowMask(w);
 
-  uint64_t cval = 0;
-  if (function.asConstant(id, cval)) {
-    return KnownBits::constant(cval, w);
-  }
-  if (!active.insert(id.index()).second) {
-    return KnownBits::unknown(w);
-  }
-  struct Guard {
-    std::unordered_set<uint32_t>& s;
-    uint32_t idx;
-    ~Guard() { s.erase(idx); }
-  } guard{active, id.index()};
-
   const auto rec = [&](il::ExprId child) {
-    return computeRec(function, child, depth + 1, maxDepth, active);
+    return computeRec(function, child, depth + 1, maxDepth, active, memo, hitCycle);
   };
 
   switch (expr.op) {
@@ -398,11 +441,55 @@ namespace {
   }
 }
 
+[[nodiscard]] KnownBits computeRec(const il::Function& function, il::ExprId id, unsigned depth,
+                                   unsigned maxDepth, std::unordered_set<uint32_t>& active,
+                                   KnownBitsMemo& memo, bool& hitCycle) {
+  if (!id.valid() || depth > maxDepth) {
+    return KnownBits::unknown(0);
+  }
+  const il::Expr& expr = function.expr(id);
+  if (!expr.type.isScalarInteger() || expr.type.bits() == 0 || expr.type.bits() > 64) {
+    return KnownBits::unknown(0);
+  }
+  const unsigned w = expr.type.bits();
+  uint64_t cval = 0;
+  if (function.asConstant(id, cval)) {
+    return KnownBits::constant(cval, w);
+  }
+  const unsigned remaining = maxDepth - depth;
+  KnownBits cached{};
+  if (memo.lookup(id.index(), remaining, cached)) {
+    return cached;
+  }
+  if (!active.insert(id.index()).second) {
+    hitCycle = true;
+    return KnownBits::unknown(w);
+  }
+  struct Guard {
+    std::unordered_set<uint32_t>& s;
+    uint32_t idx;
+    ~Guard() { s.erase(idx); }
+  } guard{active, id.index()};
+
+  bool childHitCycle = false;
+  const KnownBits result =
+      computeRecBody(function, id, depth, maxDepth, active, memo, childHitCycle);
+  if (childHitCycle) {
+    hitCycle = true;
+  } else {
+    memo.store(id.index(), remaining, result, function.exprCount());
+  }
+  return result;
+}
+
 }  // namespace
 
-KnownBits computeKnownBits(const il::Function& function, il::ExprId id, unsigned maxDepth) {
+KnownBits computeKnownBits(const il::Function& function, il::ExprId id, unsigned maxDepth,
+                           KnownBitsCache* cache) {
   std::unordered_set<uint32_t> active;
-  return computeRec(function, id, 0, maxDepth, active);
+  KnownBitsMemo memo{cache, {}};
+  bool hitCycle = false;
+  return computeRec(function, id, 0, maxDepth, active, memo, hitCycle);
 }
 
 namespace {
@@ -744,7 +831,7 @@ struct BitSlice {
 
 std::optional<std::vector<uint64_t>> enumerateSmallDomainValues(
     const il::Function& function, il::ExprId root, unsigned maxVaryingBits, unsigned maxNodes,
-    std::size_t maxUnique) {
+    std::size_t maxUnique, KnownBitsCache* cache) {
   if (!root.valid() || maxVaryingBits == 0 || maxVaryingBits > 12 || maxUnique == 0) {
     return std::nullopt;
   }
@@ -795,7 +882,7 @@ std::optional<std::vector<uint64_t>> enumerateSmallDomainValues(
         idToNode[id.index()] = idx;
         return idx;
       }
-      const KnownBits kb = computeKnownBits(function, id, 6);
+      const KnownBits kb = computeKnownBits(function, id, 6, cache);
       if (kb.width != e.type.bits() || kb.hasConflict()) {
         return -1;
       }
@@ -902,7 +989,7 @@ std::optional<std::vector<uint64_t>> enumerateSmallDomainValues(
       continue;
     }
     const il::ExprId baseId = slices[members[0]].base;
-    const KnownBits baseKb = computeKnownBits(function, baseId, 6);
+    const KnownBits baseKb = computeKnownBits(function, baseId, 6, cache);
     if (baseKb.width == 0 || baseKb.hasConflict()) {
       continue;
     }
@@ -1012,9 +1099,10 @@ std::optional<std::vector<uint64_t>> enumerateSmallDomainValues(
 }
 
 std::optional<uint64_t> tryFoldSmallDomainConstant(const il::Function& function, il::ExprId root,
-                                                   unsigned maxVaryingBits, unsigned maxNodes) {
-  const auto vals =
-      enumerateSmallDomainValues(function, root, maxVaryingBits, maxNodes, /*maxUnique=*/1);
+                                                   unsigned maxVaryingBits, unsigned maxNodes,
+                                                   KnownBitsCache* cache) {
+  const auto vals = enumerateSmallDomainValues(function, root, maxVaryingBits, maxNodes,
+                                               /*maxUnique=*/1, cache);
   if (!vals.has_value() || vals->size() != 1) {
     return std::nullopt;
   }

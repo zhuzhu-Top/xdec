@@ -21,6 +21,7 @@ namespace xdec::passes {
 /// most once.
 [[nodiscard]] bool foldSmallDomainConstants(il::Function& function) {
   std::vector<il::ExprId> memo(function.exprCount());
+  analysis::KnownBitsCache kbCache;
 
   auto rewrite = [&](auto& self, il::ExprId id) -> il::ExprId {
     if (!id.valid()) {
@@ -39,7 +40,8 @@ namespace xdec::passes {
       return id;
     }
     if (e.type.isScalarInteger() && e.type.bits() > 0 && e.type.bits() <= 64) {
-      if (const auto cval = analysis::tryFoldSmallDomainConstant(function, id)) {
+      if (const auto cval =
+              analysis::tryFoldSmallDomainConstant(function, id, 8, 96, &kbCache)) {
         const il::ExprId c = function.constant(e.type, *cval);
         if (id.index() >= memo.size()) {
           memo.resize(std::max<std::size_t>(function.exprCount(),

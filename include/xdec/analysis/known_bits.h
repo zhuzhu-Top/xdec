@@ -45,10 +45,29 @@ struct KnownBits {
   }
 };
 
+/// Flat per-ExprId DAG memoization table for `computeKnownBits`.
+///
+/// Safe to reuse across queries within a pass where interned expressions are
+/// immutable and any operand rewrite only refines (never loosens) value facts.
+/// Entries that encountered an active phi cycle during evaluation are never
+/// stored, preserving exact cycle-safe semantics.
+struct KnownBitsCache {
+  struct Entry {
+    KnownBits value{};
+    uint8_t remainingDepth = 0;
+    uint8_t valid = 0;
+  };
+  std::vector<Entry> entries;
+
+  void clear() { entries.clear(); }
+};
+
 /// Computes guaranteed-0 and guaranteed-1 bit masks for `id` (up to `maxDepth`
-/// expression hops; safe on phi cycles).
+/// expression hops; safe on phi cycles). Uses `cache` when provided, or a
+/// per-call DAG memo otherwise so shared expression subgraphs run in O(V).
 [[nodiscard]] KnownBits computeKnownBits(const il::Function& function, il::ExprId id,
-                                         unsigned maxDepth = 16);
+                                         unsigned maxDepth = 16,
+                                         KnownBitsCache* cache = nullptr);
 
 /// Provably sound small-domain exhaustive constant folder.
 ///
@@ -61,7 +80,7 @@ struct KnownBits {
 /// assignment produces the exact same result; otherwise returns `std::nullopt`.
 [[nodiscard]] std::optional<uint64_t> tryFoldSmallDomainConstant(
     const il::Function& function, il::ExprId root, unsigned maxVaryingBits = 8,
-    unsigned maxNodes = 96);
+    unsigned maxNodes = 96, KnownBitsCache* cache = nullptr);
 
 /// Provably sound small-domain value-set enumerator: returns the sorted unique
 /// set of all values `root` can evaluate to across its bounded-bit cut (up to
@@ -70,6 +89,7 @@ struct KnownBits {
 /// than `maxUnique` distinct values.
 [[nodiscard]] std::optional<std::vector<uint64_t>> enumerateSmallDomainValues(
     const il::Function& function, il::ExprId root, unsigned maxVaryingBits = 8,
-    unsigned maxNodes = 96, std::size_t maxUnique = 64);
+    unsigned maxNodes = 96, std::size_t maxUnique = 64,
+    KnownBitsCache* cache = nullptr);
 
 }  // namespace xdec::analysis

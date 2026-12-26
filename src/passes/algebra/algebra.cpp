@@ -296,7 +296,8 @@ class Algebra {
           }
         }
       }
-      if (const auto vals = analysis::enumerateSmallDomainValues(function_, id, 8, 64, 2);
+      if (const auto vals =
+              analysis::enumerateSmallDomainValues(function_, id, 8, 64, 2, &kbCache_);
           vals.has_value() && vals->size() == 1) {
         return function_.constant(expr.type, (*vals)[0]);
       }
@@ -501,6 +502,7 @@ class Algebra {
 
   il::Function& function_;
   std::vector<il::ExprId> memo_;
+  analysis::KnownBitsCache kbCache_;
   Stats stats_;
 };
 
