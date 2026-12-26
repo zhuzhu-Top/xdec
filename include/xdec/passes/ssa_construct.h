@@ -30,12 +30,35 @@
 //     real disambiguation behind it.
 #pragma once
 
+#include <cstdint>
 #include <memory>
+#include <span>
+#include <unordered_map>
 
+#include "xdec/il/expr.h"
+#include "xdec/il/function.h"
 #include "xdec/pass/pass.h"
 
 namespace xdec::passes {
 
-[[nodiscard]] std::unique_ptr<pass::Pass> makeSsaConstructPass();
+/// Live root-register SSA versions at the exit of each basic block, captured
+/// during SSA construction so forward-frontier blocks can be spliced directly
+/// into an existing Maturity::Ssa function in O(|newBlocks|).
+struct SsaExitSnapshot {
+  std::unordered_map<uint32_t, std::unordered_map<uint32_t, il::ExprId>> blockExitRegs;
+};
+
+[[nodiscard]] std::unique_ptr<pass::Pass> makeSsaConstructPass(
+    SsaExitSnapshot* snapshotOut = nullptr);
+
+/// Attempts to splice newly lifted, single-predecessor, forward-frontier
+/// `newBlocks` directly into an already-`Maturity::Ssa` function using
+/// `snapshot`. Returns `false` (leaving `function` untouched) whenever any
+/// block merges multiple predecessors, branches back into an existing block,
+/// or requires full ABI contract analysis — letting the caller fall back to
+/// full SSA construction cleanly.
+[[nodiscard]] bool spliceForwardFrontierIntoSsa(il::Function& function,
+                                                std::span<const il::BlockId> newBlocks,
+                                                SsaExitSnapshot& snapshot);
 
 }  // namespace xdec::passes

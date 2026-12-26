@@ -22,6 +22,7 @@
 #include "xdec/passes/fold_resolved_branch.h"
 #include "xdec/passes/local_simplify.h"
 #include "xdec/passes/resolve_indirect.h"
+#include "xdec/passes/ssa_construct.h"
 #include "xdec/passes/ssa_optimize.h"
 #include "xdec/spec/lift.h"
 #include "xdec/support/stop.h"
@@ -165,6 +166,9 @@ void applyResolutions(il::Function& function, const Resolutions& known) {
     }
     if (targets.empty()) {
       continue;
+    }
+    if (const auto ops = function.operands(terminator); ops.size() > 1) {
+      function.setOperands(terminatorId, std::vector<il::ExprId>{ops[0]});
     }
     function.setTargets(terminatorId, targets);
     changed = true;
@@ -790,6 +794,8 @@ Result<DriverResult> decompileImpl(const spec::SpecEngine& engine, const ByteRea
     std::size_t foundNew = 0;
     std::size_t foundEdges = 0;
     bool woundDown = false;
+    passes::SsaExitSnapshot ssaSnapshot;
+    bool alreadySsa = false;
     for (unsigned settle = 0; settle < kSettleCeiling; ++settle) {
       XDEC_LOG_CONTEXT("settle", settle + 1);
       XDEC_SPAN(settleSpan, "driver", std::format("settle {}", settle + 1), "blocks",
@@ -807,19 +813,35 @@ Result<DriverResult> decompileImpl(const spec::SpecEngine& engine, const ByteRea
                                   lifted->function->blockCount(), "entries", entries.size()));
       bool ranDeepThisSettle = disableFast;
       std::unique_ptr<pass::Pass> probeSsaPass;
+      std::unique_ptr<pass::Pass> snapSsaConstruct;
       {
         pass::Manager manager(options.discoveryObserver);
         configure(manager, reader, options);
-        // Stop at Cfg to put the last pass's edges back before SSA is built
-        // over them; see the header for why doing it after would be too late.
-        XDEC_TRY_VOID(manager.runTo(*lifted->function, registry, il::Maturity::Cfg));
-        applyResolutions(*lifted->function, resolved);
+        if (!alreadySsa) {
+          // Stop at Cfg to put the last pass's edges back before SSA is built
+          // over them; see the header for why doing it after would be too late.
+          XDEC_TRY_VOID(manager.runTo(*lifted->function, registry, il::Maturity::Cfg));
+          applyResolutions(*lifted->function, resolved);
+        }
         auto runSettleSsa = [&](bool includeDeep) -> Result<void> {
+          const il::Maturity fromMat =
+              alreadySsa ? il::Maturity::Ssa : lifted->function->maturity();
           XDEC_TRY(const std::vector<pass::Pass*> plan,
-                   registry.resolve(lifted->function->maturity(), il::Maturity::Ssa));
+                   registry.resolve(alreadySsa ? il::Maturity::Cfg : fromMat, il::Maturity::Ssa));
           std::vector<pass::Pass*> filtered;
           filtered.reserve(plan.size());
           for (pass::Pass* p : plan) {
+            if (alreadySsa && p->info().level != il::Maturity::Ssa) {
+              continue;  // already at Maturity::Ssa via forward-frontier splice
+            }
+            if (!alreadySsa && !disableFast && options.discoveryObserver == nullptr &&
+                p->info().name == "ssa-construct") {
+              if (!snapSsaConstruct) {
+                snapSsaConstruct = passes::makeSsaConstructPass(&ssaSnapshot);
+              }
+              filtered.push_back(snapSsaConstruct.get());
+              continue;
+            }
             if (p->info().level == il::Maturity::Ssa && p->info().produces == il::Maturity::Ssa) {
               if (isSettleDeferredPass(p->info().name)) continue;
               if (!includeDeep && isSettleDeepOnlyPass(p->info().name)) continue;
@@ -982,13 +1004,54 @@ Result<DriverResult> decompileImpl(const spec::SpecEngine& engine, const ByteRea
         woundDown = true;
         break;
       }
-      // The pass's own discoveries are only candidates until they are real
-      // blocks; lift them in before asking resolve-indirect about them again.
-      auto relifted = liftKnown();
-      if (!relifted) {
-        return std::move(relifted).takeUnexpected();
+      // Attempt O(|newBlocks|) forward-frontier SSA splice directly into the
+      // live SSA function before falling back to full re-lift + SSA rebuild.
+      alreadySsa = false;
+      if (!disableFast && options.discoveryObserver == nullptr && tightenedChanged == 0 &&
+          !ssaSnapshot.blockExitRegs.empty() &&
+          lifted->function->maturity() == il::Maturity::Ssa) {
+        spec::LiftCoverage dynamicCoverage;
+        const spec::LiftCoverage* liftCoverage = nullptr;
+        if (options.executionCoverage != nullptr) {
+          dynamicCoverage.contains = [&options](uint64_t va) {
+            return options.executionCoverage->contains(va);
+          };
+          dynamicCoverage.successors = [&options](uint64_t va) {
+            return options.executionCoverage->successors(va);
+          };
+          liftCoverage = &dynamicCoverage;
+        }
+        const spec::LiftRange liftFence =
+            (options.fence.active() && options.fence.enforce)
+                ? spec::LiftRange{options.fence.start, options.fence.end, options.fence.maxBlocks}
+                : spec::LiftRange{0, 0, options.fence.maxBlocks};
+        const std::span<const uint64_t> delta(entries.data() + liftedFrom,
+                                              entries.size() - liftedFrom);
+        auto spliced = spec::liftBlocksInto(*lifted->function, engine, reader, delta,
+                                            options.memory, liftCoverage, liftFence,
+                                            options.isTailCall);
+        if (spliced && !spliced->lifted.empty()) {
+          std::vector<il::BlockId> newBlocks;
+          newBlocks.reserve(spliced->lifted.size());
+          for (const uint64_t va : spliced->lifted) {
+            if (const il::BlockId bid = lifted->function->blockAt(va); bid.valid()) {
+              newBlocks.push_back(bid);
+            }
+          }
+          passes::simplifyLocalBlocks(*lifted->function, newBlocks);
+          applyResolutions(*lifted->function, resolved);
+          if (passes::spliceForwardFrontierIntoSsa(*lifted->function, newBlocks, ssaSnapshot)) {
+            alreadySsa = true;
+          }
+        }
       }
-      lifted = std::move(relifted);
+      if (!alreadySsa) {
+        auto relifted = liftKnown();
+        if (!relifted) {
+          return std::move(relifted).takeUnexpected();
+        }
+        lifted = std::move(relifted);
+      }
     }
     roundSpan.set("new_addresses", foundNew);
     roundSpan.set("new_edges", foundEdges);

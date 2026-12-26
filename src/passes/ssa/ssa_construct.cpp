@@ -81,7 +81,11 @@ class SsaBuilder {
     }
   }
 
-  void build(const analysis::ContractInputs& inputs) {
+  void build(const analysis::ContractInputs& inputs, SsaExitSnapshot* snapshotOut = nullptr) {
+    snapshotOut_ = snapshotOut;
+    if (snapshotOut_ != nullptr) {
+      snapshotOut_->blockExitRegs.clear();
+    }
     analysis::recordWriteTraits(function_);
     contract_ = analysis::analyzeAbiContract(function_, abi_, inputs);
     collectDefSites();
@@ -374,6 +378,14 @@ class SsaBuilder {
           break;
         default:
           break;
+      }
+    }
+
+    if (snapshotOut_ != nullptr) {
+      auto& exitMap = snapshotOut_->blockExitRegs[blockId.index()];
+      exitMap.reserve(roots_.size());
+      for (const il::RegId root : roots_) {
+        exitMap.emplace(root.index(), current(root));
       }
     }
 
@@ -878,11 +890,12 @@ class SsaBuilder {
   /// Phi op -> (predecessor index -> incoming expression), assembled per edge.
   std::map<il::OpId, std::map<uint32_t, il::ExprId>> phiInputs_;
   ValueSubst subst_;
+  SsaExitSnapshot* snapshotOut_ = nullptr;
 };
 
 class SsaConstruct final : public pass::FunctionPass {
  public:
-  SsaConstruct()
+  explicit SsaConstruct(SsaExitSnapshot* snapshotOut = nullptr)
       : FunctionPass([] {
           pass::PassInfo info;
           info.name = "ssa-construct";
@@ -890,7 +903,8 @@ class SsaConstruct final : public pass::FunctionPass {
           info.produces = il::Maturity::Ssa;
           info.invalidates = {"dominators", "scc"};
           return info;
-        }()) {}
+        }()),
+        snapshotOut_(snapshotOut) {}
 
   Result<bool> run(pass::Context& context) override {
     il::Function& function = context.function();
@@ -901,15 +915,222 @@ class SsaConstruct final : public pass::FunctionPass {
     inputs.binder = binder.has_value() ? &*binder : nullptr;
     inputs.memory = context.memoryFacts();
     inputs.names = callNameSources(context);
-    SsaBuilder(function, dominators, callNameSources(context), context.abi()).build(inputs);
+    SsaBuilder(function, dominators, callNameSources(context), context.abi())
+        .build(inputs, snapshotOut_);
     return true;
   }
+
+ private:
+  SsaExitSnapshot* snapshotOut_ = nullptr;
 };
 
 }  // namespace
 
-std::unique_ptr<pass::Pass> makeSsaConstructPass() {
-  return std::make_unique<SsaConstruct>();
+std::unique_ptr<pass::Pass> makeSsaConstructPass(SsaExitSnapshot* snapshotOut) {
+  return std::make_unique<SsaConstruct>(snapshotOut);
+}
+
+bool spliceForwardFrontierIntoSsa(il::Function& function,
+                                  std::span<const il::BlockId> newBlocks,
+                                  SsaExitSnapshot& snapshot) {
+  if (newBlocks.empty() || snapshot.blockExitRegs.empty()) {
+    return false;
+  }
+  std::unordered_set<uint32_t> newSet;
+  newSet.reserve(newBlocks.size());
+  for (const il::BlockId bid : newBlocks) {
+    if (!bid.valid() || !function.hasBlock(bid)) return false;
+    newSet.insert(bid.index());
+  }
+
+  // Verify strict forward-tree precondition BEFORE mutating `function`:
+  //   1. No new block has an edge back into an existing block.
+  //   2. No new block has >1 predecessor (no Phi needed).
+  //   3. No new block contains a Call or Return (leaves ABI contracts to full SSA).
+  for (const il::BlockId bid : newBlocks) {
+    const il::Block& blk = function.block(bid);
+    if (blk.predecessors.size() != 1) return false;
+    for (const il::BlockId succ : blk.successors) {
+      if (!newSet.contains(succ.index())) return false;
+    }
+    for (const il::OpId oid : blk.ops) {
+      const il::OpCode code = function.op(oid).code;
+      if (code == il::OpCode::Call || code == il::OpCode::Return || code == il::OpCode::Phi) {
+        return false;
+      }
+    }
+  }
+
+  // Topological order over `newBlocks` starting from blocks whose sole
+  // predecessor is already in `snapshot.blockExitRegs`.
+  std::vector<il::BlockId> order;
+  order.reserve(newBlocks.size());
+  std::unordered_set<uint32_t> ready;
+  for (const auto& [bIdx, _] : snapshot.blockExitRegs) {
+    ready.insert(bIdx);
+  }
+  std::vector<uint8_t> scheduled(newBlocks.size(), 0);
+  while (order.size() < newBlocks.size()) {
+    bool progressed = false;
+    for (std::size_t i = 0; i < newBlocks.size(); ++i) {
+      if (scheduled[i]) continue;
+      const il::BlockId bid = newBlocks[i];
+      const il::BlockId pred = function.block(bid).predecessors[0];
+      if (ready.contains(pred.index())) {
+        scheduled[i] = 1;
+        order.push_back(bid);
+        ready.insert(bid.index());
+        progressed = true;
+      }
+    }
+    if (!progressed) {
+      return false;  // cycle inside newBlocks or unreachable from snapshot
+    }
+  }
+
+  const il::RegisterFile& rf = function.registers();
+  // Guard against values that `ssa-dce` deleted after `ssa-construct` captured
+  // `snapshot`: verify every `ExprOp::Value` reachable from the frontier
+  // predecessors' exit maps still has a live defining op in `function`.
+  auto exprAllValuesLive = [&](il::ExprId root) -> bool {
+    if (!root.valid()) return true;
+    std::vector<il::ExprId> stack{root};
+    std::unordered_set<uint32_t> seen;
+    while (!stack.empty()) {
+      const il::ExprId id = stack.back();
+      stack.pop_back();
+      if (!id.valid() || !seen.insert(id.index()).second) continue;
+      const il::Expr& e = function.expr(id);
+      if (e.op == il::ExprOp::Value) {
+        const il::ValueId vid{static_cast<uint32_t>(e.immediate)};
+        if (!function.hasValue(vid) || !function.hasOp(function.value(vid).definition)) {
+          return false;
+        }
+      } else {
+        for (unsigned k = 0; k < e.operandCount; ++k) {
+          stack.push_back(e.operands[k]);
+        }
+      }
+    }
+    return true;
+  };
+  // Collect which root registers `newBlocks` actually read before writing:
+  // a dead value in an unread register cannot affect `newBlocks` at all.
+  std::unordered_set<uint32_t> readRoots;
+  for (const il::BlockId bid : order) {
+    for (const il::OpId oid : function.block(bid).ops) {
+      const il::Op& op = function.op(oid);
+      if (op.code == il::OpCode::ReadReg) {
+        readRoots.insert(rf.rootOf(op.reg()).index());
+      }
+    }
+  }
+  for (const il::BlockId bid : order) {
+    const il::BlockId pred = function.block(bid).predecessors[0];
+    if (newSet.contains(pred.index())) continue;
+    const auto sit = snapshot.blockExitRegs.find(pred.index());
+    if (sit == snapshot.blockExitRegs.end()) return false;
+    for (const auto& [rIdx, exprId] : sit->second) {
+      if (readRoots.contains(rIdx) && !exprAllValuesLive(exprId)) return false;
+    }
+  }
+  auto readAs = [&](const il::RegisterInfo& info, il::ExprId rootVer) -> il::ExprId {
+    if (!info.isSubRegister()) return rootVer;
+    return function.extract(info.type(), rootVer, info.offsetInParent);
+  };
+  auto writeAs = [&](il::RegId root, const il::RegisterInfo& info,
+                     il::ExprId written, il::ExprId prevRoot) -> il::ExprId {
+    if (!info.isSubRegister()) return written;
+    const il::RegisterInfo& rootInfo = rf[root];
+    if (info.zeroExtendsParent) {
+      return function.cast(il::ExprOp::ZExt, rootInfo.type(), written);
+    }
+    const uint64_t width = info.bits;
+    const uint64_t maskBits =
+        width >= 64 ? ~uint64_t{0} : ((uint64_t{1} << width) - 1) << info.offsetInParent;
+    const il::ExprId cleared = function.binary(
+        il::ExprOp::And, prevRoot, function.constant(rootInfo.type(), ~maskBits));
+    il::ExprId widened = function.cast(il::ExprOp::ZExt, rootInfo.type(), written);
+    if (info.offsetInParent != 0) {
+      widened = function.binary(
+          il::ExprOp::Shl, widened, function.constant(rootInfo.type(), info.offsetInParent));
+    }
+    return function.binary(il::ExprOp::Or, cleared, widened);
+  };
+
+  std::unordered_map<uint32_t, il::ExprId> valueRepl;
+  std::unordered_map<il::ExprId, il::ExprId> exprMemo;
+  auto substExpr = [&](auto& self, il::ExprId id) -> il::ExprId {
+    if (!id.valid()) return id;
+    if (const auto it = exprMemo.find(id); it != exprMemo.end()) return it->second;
+    const il::Expr e = function.expr(id);
+    il::ExprId out = id;
+    if (e.op == il::ExprOp::Value) {
+      const auto vIdx = static_cast<uint32_t>(e.immediate);
+      if (const auto vit = valueRepl.find(vIdx); vit != valueRepl.end()) {
+        out = vit->second;
+      }
+    } else if (e.operandCount > 0) {
+      il::Expr rebuilt = e;
+      bool changed = false;
+      for (unsigned k = 0; k < e.operandCount; ++k) {
+        const il::ExprId next = self(self, e.operands[k]);
+        changed |= (next != e.operands[k]);
+        rebuilt.operands[k] = next;
+      }
+      if (changed) out = function.intern(rebuilt);
+    }
+    exprMemo.emplace(id, out);
+    return out;
+  };
+
+  for (const il::BlockId bid : order) {
+    const il::BlockId pred = function.block(bid).predecessors[0];
+    std::unordered_map<uint32_t, il::ExprId> cur = snapshot.blockExitRegs.at(pred.index());
+    std::vector<il::OpId> toRemove;
+    const auto opsCopy = function.block(bid).ops;
+    for (const il::OpId oid : opsCopy) {
+      const il::Op op = function.op(oid);
+      const auto operands = function.operands(op);
+      if (!operands.empty()) {
+        std::vector<il::ExprId> rewritten(operands.begin(), operands.end());
+        bool touched = false;
+        for (il::ExprId& opnd : rewritten) {
+          const il::ExprId next = substExpr(substExpr, opnd);
+          touched |= (next != opnd);
+          opnd = next;
+        }
+        if (touched) function.setOperands(oid, rewritten);
+      }
+
+      if (op.code == il::OpCode::ReadReg) {
+        const il::RegId reg = op.reg();
+        const il::RegId root = rf.rootOf(reg);
+        if (const auto it = cur.find(root.index()); it != cur.end()) {
+          if (op.result.valid()) {
+            valueRepl[op.result.index()] = readAs(rf[reg], it->second);
+            exprMemo.clear();
+          }
+          toRemove.push_back(oid);
+        }
+      } else if (op.code == il::OpCode::WriteReg) {
+        const il::RegId reg = op.reg();
+        const il::RegId root = rf.rootOf(reg);
+        if (const auto it = cur.find(root.index()); it != cur.end()) {
+          const auto newOps = function.operands(function.op(oid));
+          if (!newOps.empty()) {
+            it->second = writeAs(root, rf[reg], newOps[0], it->second);
+          }
+          toRemove.push_back(oid);
+        }
+      }
+    }
+    for (const il::OpId oid : toRemove) {
+      function.removeOp(bid, oid);
+    }
+    snapshot.blockExitRegs[bid.index()] = std::move(cur);
+  }
+  return true;
 }
 
 }  // namespace xdec::passes
