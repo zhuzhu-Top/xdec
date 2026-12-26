@@ -21,6 +21,8 @@ namespace xdec::passes {
 /// most once.
 [[nodiscard]] bool foldSmallDomainConstants(il::Function& function) {
   std::vector<il::ExprId> memo(function.exprCount());
+  unsigned probes = 0;
+  constexpr unsigned kMaxProbesPerPass = 4096;
 
   auto rewrite = [&](auto& self, il::ExprId id) -> il::ExprId {
     if (!id.valid()) {
@@ -39,14 +41,23 @@ namespace xdec::passes {
       return id;
     }
     if (e.type.isScalarInteger() && e.type.bits() > 0 && e.type.bits() <= 64) {
-      if (const auto cval = analysis::tryFoldSmallDomainConstant(function, id)) {
-        const il::ExprId c = function.constant(e.type, *cval);
-        if (id.index() >= memo.size()) {
-          memo.resize(std::max<std::size_t>(function.exprCount(),
-                                            static_cast<std::size_t>(id.index()) + 1));
+      const bool worthProbing =
+          e.op == il::ExprOp::Xor || e.op == il::ExprOp::Or || e.op == il::ExprOp::And ||
+          e.op == il::ExprOp::Add || e.op == il::ExprOp::Sub || e.op == il::ExprOp::Mul ||
+          e.op == il::ExprOp::Select || e.op == il::ExprOp::CmpEq || e.op == il::ExprOp::CmpNe ||
+          e.op == il::ExprOp::CmpLtS || e.op == il::ExprOp::CmpLtU ||
+          e.op == il::ExprOp::CmpLeS || e.op == il::ExprOp::CmpLeU;
+      if (worthProbing && probes < kMaxProbesPerPass) {
+        ++probes;
+        if (const auto cval = analysis::tryFoldSmallDomainConstant(function, id, 8, 48)) {
+          const il::ExprId c = function.constant(e.type, *cval);
+          if (id.index() >= memo.size()) {
+            memo.resize(std::max<std::size_t>(function.exprCount(),
+                                              static_cast<std::size_t>(id.index()) + 1));
+          }
+          memo[id.index()] = c;
+          return c;
         }
-        memo[id.index()] = c;
-        return c;
       }
     }
     il::ExprId kids[3]{};

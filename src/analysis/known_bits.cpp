@@ -760,7 +760,7 @@ std::optional<std::vector<uint64_t>> enumerateSmallDomainValues(
   std::unordered_map<uint32_t, int> idToVar;
   unsigned totalVaryingBits = 0;
   unsigned visits = 0;
-  const unsigned maxVisits = maxNodes * 4;
+  const unsigned maxVisits = maxNodes * 2;
 
   // Post-order cut builder: tries to descend into pure integer ops first so
   // shared subexpressions (like `_cse2` used multiple times) map to a single
