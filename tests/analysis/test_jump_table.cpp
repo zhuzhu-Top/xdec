@@ -215,6 +215,26 @@ TEST_CASE("affine-stride with Select-of-constant offsets yields extraBases",
   CHECK((ab || ba));
 }
 
+TEST_CASE("an unsigned offset table: anchor + zext(load32(base + index*4))",
+          "[analysis][jump-table]") {
+  Fixture f;
+  const ExprId address = f.function.binary(
+      ExprOp::Add, f.function.binary(ExprOp::Shl, f.anyIndex(), f.i64(2)),
+      f.i64(0x50600));
+  const ExprId offset =
+      f.function.cast(ExprOp::ZExt, Type::integer(64), f.load32(address));
+  const ExprId target = f.function.binary(ExprOp::Add, f.i64(0x50600), offset);
+  const auto table = matchJumpTable(f.function, target);
+  REQUIRE(table.has_value());
+  CHECK(table->base == 0x50600);
+  CHECK(table->stride == 4);
+  CHECK(table->entryBits == 32);
+  CHECK(table->relative);
+  CHECK(!table->signedOffsets);
+  CHECK(table->offsetShift == 0);
+  CHECK(table->anchor == 0x50600);
+}
+
 TEST_CASE("a data-dependent address is not a table", "[analysis][jump-table]") {
   Fixture f;
   const ExprId address =

@@ -491,4 +491,97 @@ TEST_CASE("fast settle shortcuts and full pipeline produce identical discovered 
   CHECK(collectBlockVas(*fastRes->function) == collectBlockVas(*fullRes->function));
 }
 
+TEST_CASE("the driver recovers an x30-relative inline offset-table state machine (>16 states)",
+          "[decompile][driver]") {
+  // Synthetic 20-state flattened machine exercising:
+  //   1. `bl <dispatcher>` followed immediately by a raw u32 offset table,
+  //   2. `x30`-relative unsigned 32-bit offset table matching,
+  //   3. both `mov x0, #next; b <bl>` and `ldr w0, #lit; b <bl>` transitions,
+  //   4. wide-Phi (> ValueSet::kCap = 16) concrete state enumeration.
+  const auto encodeB = [](uint64_t from, uint64_t to) -> uint32_t {
+    const int64_t diff = static_cast<int64_t>(to - from) >> 2;
+    return 0x14000000u | (static_cast<uint32_t>(diff) & 0x03ffffffu);
+  };
+  const auto encodeBl = [](uint64_t from, uint64_t to) -> uint32_t {
+    const int64_t diff = static_cast<int64_t>(to - from) >> 2;
+    return 0x94000000u | (static_cast<uint32_t>(diff) & 0x03ffffffu);
+  };
+  const auto encodeMovX0Imm = [](uint16_t imm) -> uint32_t {
+    return 0xd2800000u | (static_cast<uint32_t>(imm) << 5);
+  };
+  const auto encodeLdrW0Lit = [](int32_t byteOffset) -> uint32_t {
+    const uint32_t imm19 = static_cast<uint32_t>(byteOffset >> 2) & 0x7ffffu;
+    return 0x18000000u | (imm19 << 5);
+  };
+
+  FlatMemory memory;
+  // Shared dispatcher at 0x3000:
+  memory.putInsn(0x3000, 0xa9bf07e0u);  // stp x0, x1, [sp, #-0x10]!
+  memory.putInsn(0x3004, 0xb8605bc0u);  // ldr w0, [x30, w0, uxtw #2]
+  memory.putInsn(0x3008, 0x8b2043deu);  // add x30, x30, w0, uxtw
+  memory.putInsn(0x300c, 0xa8c107e0u);  // ldp x0, x1, [sp], #0x10
+  memory.putInsn(0x3010, 0xd65f03c0u);  // ret
+
+  // Function entry at 0x1000:
+  //   0x1000: mov x0, #0
+  //   0x1004: b 0x1008
+  //   0x1008: bl 0x3000
+  //   0x100c..0x105b: 20 raw u32 offsets relative to 0x100c
+  constexpr uint32_t kNumStates = 20;
+  constexpr uint64_t kDispatchVa = 0x1008;
+  constexpr uint64_t kTableBase = 0x100c;
+  constexpr uint64_t kHandlersBase = 0x1100;
+
+  memory.putInsn(0x1000, encodeMovX0Imm(0));
+  memory.putInsn(0x1004, encodeB(0x1004, kDispatchVa));
+  memory.putInsn(kDispatchVa, encodeBl(kDispatchVa, 0x3000));
+
+  for (uint32_t s = 0; s < kNumStates; ++s) {
+    const uint64_t handlerVa = kHandlersBase + s * 0x10;
+    memory.putInsn(kTableBase + s * 4, static_cast<uint32_t>(handlerVa - kTableBase));
+    if (s + 1 < kNumStates) {
+      if ((s & 1u) == 0) {
+        // Immediate state transition: `add x1, x1, #1; mov x0, #(s+1); b 0x1008`
+        memory.putInsn(handlerVa + 0x0, 0x91000421u);  // add x1, x1, #1
+        memory.putInsn(handlerVa + 0x4, encodeMovX0Imm(static_cast<uint16_t>(s + 1)));
+        memory.putInsn(handlerVa + 0x8, encodeB(handlerVa + 0x8, kDispatchVa));
+      } else {
+        // Literal-pool state transition: `ldr w0, +8; b 0x1008; .word (s+1)`
+        memory.putInsn(handlerVa + 0x0, encodeLdrW0Lit(8));
+        memory.putInsn(handlerVa + 0x4, encodeB(handlerVa + 0x4, kDispatchVa));
+        memory.putInsn(handlerVa + 0x8, s + 1);
+      }
+    } else {
+      // Terminal state: `mov x0, x1; ret`
+      memory.putInsn(handlerVa + 0x0, 0xaa0103e0u);  // mov x0, x1
+      memory.putInsn(handlerVa + 0x4, 0xd65f03c0u);  // ret
+    }
+  }
+
+  xdec::pass::Registry registry;
+  xdec::passes::registerBuiltinPasses(registry);
+
+  xdec::decompile::DriverOptions options;
+  options.memory.immutable = [](uint64_t va, uint64_t size) {
+    return va >= 0x1000 && va + size <= 0x1300;
+  };
+  options.memory.executable = [](uint64_t va) {
+    return (va >= 0x1000 && va < 0x1300) || (va >= 0x3000 && va < 0x3020);
+  };
+
+  auto result = xdec::decompile::decompile(engine(), memory.reader(), 0x1000, registry, options);
+  const std::string error = result ? std::string{} : result.error().format();
+  INFO(error);
+  REQUIRE(result);
+  CHECK(result->report.converged);
+
+  // Every single one of the 20 state handlers must have been discovered and lifted.
+  for (uint32_t s = 0; s < kNumStates; ++s) {
+    const uint64_t handlerVa = kHandlersBase + s * 0x10;
+    CHECK(result->function->blockAt(handlerVa).valid());
+  }
+  // And the inline offset table at 0x100c must never have been lifted as code.
+  CHECK_FALSE(result->function->blockAt(kTableBase).valid());
+}
+
 }  // namespace

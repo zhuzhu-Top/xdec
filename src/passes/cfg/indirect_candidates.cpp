@@ -269,6 +269,109 @@ std::vector<uint64_t> tableCandidates(pass::Context& context, const ByteReader& 
     if (!direct.isTop() && !direct.values().empty()) {
       preciseIndices.assign(direct.values().begin(), direct.values().end());
     } else {
+      // Wide-Phi concrete union fallback: a flattened dispatcher with >16
+      // concrete state incoming edges overflows `ValueSet::kCap` even though
+      // every individual incoming arm is a tiny constant, immutable literal
+      // load, or 2-way select. Peel casts and collect the union across Phi/Select
+      // arms directly (pure union, no Cartesian blow-up) whenever every non-raw
+      // arm resolves to a finite concrete set.
+      constexpr std::size_t kWidePhiCap = 4096;
+      struct CastStep {
+        il::ExprOp op;
+        unsigned fromBits;
+        unsigned toBits;
+      };
+      std::vector<CastStep> casts;
+      il::ExprId core = table->index;
+      while (core.valid()) {
+        const il::Expr& e = function.expr(core);
+        if ((e.op == il::ExprOp::ZExt || e.op == il::ExprOp::SExt ||
+             e.op == il::ExprOp::Trunc) &&
+            e.operandCount == 1 && e.type.isScalarInteger() &&
+            function.expr(e.operands[0]).type.isScalarInteger()) {
+          casts.push_back(
+              {e.op, function.expr(e.operands[0]).type.bits(), e.type.bits()});
+          core = e.operands[0];
+        } else {
+          break;
+        }
+      }
+      const auto applyCasts = [&](uint64_t v) -> uint64_t {
+        for (auto it = casts.rbegin(); it != casts.rend(); ++it) {
+          if (it->op == il::ExprOp::SExt) {
+            v = zeroExtend(static_cast<uint64_t>(signExtend(v, it->fromBits)), it->toBits);
+          } else {
+            v = zeroExtend(v, it->toBits);
+          }
+        }
+        return v;
+      };
+      const il::Expr& coreExpr = function.expr(core);
+      if (coreExpr.op == il::ExprOp::Value) {
+        const il::ValueId rootVal{static_cast<uint32_t>(coreExpr.immediate)};
+        if (function.hasValue(rootVal) &&
+            function.hasOp(function.value(rootVal).definition) &&
+            function.op(function.value(rootVal).definition).code == il::OpCode::Phi) {
+          std::unordered_set<uint32_t> seenPhis;
+          std::unordered_set<uint64_t> wideSet;
+          std::vector<il::ExprId> phiWork{core};
+          bool wideOk = true;
+          while (!phiWork.empty() && wideOk) {
+            const il::ExprId item = phiWork.back();
+            phiWork.pop_back();
+            const il::Expr& ie = function.expr(item);
+            if (ie.op == il::ExprOp::Value) {
+              const il::ValueId vid{static_cast<uint32_t>(ie.immediate)};
+              if (function.hasValue(vid) &&
+                  function.hasOp(function.value(vid).definition) &&
+                  function.op(function.value(vid).definition).code == il::OpCode::Phi) {
+                if (!seenPhis.insert(vid.index()).second) {
+                  continue;
+                }
+                const auto arms = function.operands(function.op(function.value(vid).definition));
+                bool anyComputed = false;
+                for (const il::ExprId arm : arms) {
+                  const il::ExprOp aop = function.expr(arm).op;
+                  if (aop != il::ExprOp::EntryReg && aop != il::ExprOp::Undef) {
+                    anyComputed = true;
+                    break;
+                  }
+                }
+                for (const il::ExprId arm : arms) {
+                  const il::ExprOp aop = function.expr(arm).op;
+                  if (anyComputed && (aop == il::ExprOp::EntryReg || aop == il::ExprOp::Undef)) {
+                    continue;
+                  }
+                  phiWork.push_back(arm);
+                }
+                continue;
+              }
+            }
+            if (ie.op == il::ExprOp::Select && ie.operandCount == 3) {
+              phiWork.push_back(ie.operands[1]);
+              phiWork.push_back(ie.operands[2]);
+              continue;
+            }
+            const analysis::ValueSet armVs = eval.eval(item);
+            if (armVs.isTop() || armVs.values().empty()) {
+              wideOk = false;
+              break;
+            }
+            for (const uint64_t v : armVs.values()) {
+              wideSet.insert(applyCasts(v));
+              if (wideSet.size() > kWidePhiCap) {
+                wideOk = false;
+                break;
+              }
+            }
+          }
+          if (wideOk && !wideSet.empty()) {
+            preciseIndices.assign(wideSet.begin(), wideSet.end());
+          }
+        }
+      }
+    }
+    if (preciseIndices.empty()) {
       // Correlated finite-leaf fallback: when a leaf (e.g. a 2-value stack
       // spill or i1 predicate) appears multiple times in the index expression,
       // independent Cartesian cross-products can overflow ValueSet::kCap.

@@ -37,6 +37,11 @@ struct OutlinedFragment {
     LeafReturn,
     /// `I_0 .. I_{k-1}; b tailTarget` (straight-line, x30 untouched).
     TailBranch,
+    /// `I_0 .. I_{k-1}; ret` (straight-line leaf that reads and mutates `x30`
+    /// while preserving `sp` — e.g. an LR-relative inline jump-table dispatcher
+    /// thunk). Inlining replaces `bl target` with `x30 = callVa + 4`, the body
+    /// instructions, and `IndirectBranch(x30)`.
+    ReturnRedirect,
   };
 
   Kind kind = Kind::None;
@@ -57,13 +62,15 @@ struct OutlinedFragmentCache {
 ///   1. `target` is a straight-line AArch64 sequence of 1..20 fallthrough
 ///      instructions ending in `ret` (x30) or unconditional `b dest`,
 ///   2. `target` does not begin with a standalone entry pad (`BTI c`/`jc`,
-///      `PACIASP`/`PACIBSP`),
-///   3. None of the body instructions reads or writes `x30` (guaranteeing
-///      bit-exact inlining at the `BL` site), and
-///   4. The lifted IL of the body provably violates the AAPCS64 callee
-///      contract (reads live-in `x8..x15`, touches `x19..x29` without a frame,
-///      accesses caller stack or leaves `sp` shifted, returns `NZCV`, or
-///      returns outputs in `x1..x7`).
+///      `PACIASP`/`PACIBSP`), and
+///   3. Either:
+///      - (LeafReturn / TailBranch) None of the body instructions reads or
+///        writes `x30` (except a symmetric `str x30, [sp, #-16]! .. ldr x30,
+///        [sp], #16` wrapper around an inner call) AND the lifted IL provably
+///        violates the AAPCS64 callee contract, OR
+///      - (ReturnRedirect) The leaf body ends in `ret`, has no inner calls,
+///        preserves `sp`, and reads & mutates `x30` to a computed target rather
+///        than restoring the original return address.
 [[nodiscard]] OutlinedFragment analyzeOutlinedFragment(const spec::SpecEngine& engine,
                                                        uint64_t target,
                                                        const ByteReader& reader,
