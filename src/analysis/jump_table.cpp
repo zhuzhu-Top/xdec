@@ -184,8 +184,9 @@ std::optional<JumpTable> matchJumpTable(const il::Function& function, il::ExprId
       const il::ExprId offset = expr.operands[arm ^ 1];
       const il::Expr& offsetExpr = function.expr(offset);
 
-      // anchor + sext((load32(..) ^ xor) ± bias): signed entries, unshifted.
-      if (offsetExpr.op == il::ExprOp::SExt && offsetExpr.operandCount == 1) {
+      // anchor + sext/zext((loadW(..) ^ xor) ± bias): signed or unsigned entries, unshifted.
+      if ((offsetExpr.op == il::ExprOp::SExt || offsetExpr.op == il::ExprOp::ZExt) &&
+          offsetExpr.operandCount == 1) {
         uint64_t entryBias = 0;
         uint64_t entryXor = 0;
         const il::ExprId innerLoad =
@@ -193,9 +194,10 @@ std::optional<JumpTable> matchJumpTable(const il::Function& function, il::ExprId
         uint32_t entryBits = 0;
         bool signedEntries = false;
         if (auto address = loadTable(function, innerLoad, entryBits, signedEntries, resolve)) {
-          if (entryBits == 32) {
+          const bool isSigned = offsetExpr.op == il::ExprOp::SExt;
+          if (entryBits == 32 || (!isSigned && (entryBits == 8 || entryBits == 16))) {
             return JumpTable{address->base, address->stride, entryBits,
-                             /*relative=*/true, anchor, /*signedOffsets=*/true,
+                             /*relative=*/true, anchor, /*signedOffsets=*/isSigned,
                              /*offsetShift=*/0, address->index, entryBias, entryXor};
           }
         }

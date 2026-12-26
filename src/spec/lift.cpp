@@ -291,6 +291,17 @@ class Discovery {
           noreturnBlocks_.insert(start);
           break;
         }
+        if (coverage_ == nullptr && flow.calls && flow.callTargetKnown) {
+          const analysis::OutlinedFragment frag = analysis::analyzeOutlinedFragment(
+              engine_, flow.callTarget, reader_, facts_, &outlinedCache_);
+          if (frag.kind == analysis::OutlinedFragment::Kind::ReturnRedirect) {
+            // An LR-redirecting thunk does not return to `callVa + step` (which
+            // commonly holds an inline offset table); terminate this block as an
+            // unresolved indirect branch so Phase 2 inlines it into `brind(x30)`.
+            unresolved_.push_back(start);
+            break;
+          }
+        }
         if (flow.calls && trackImmutableBranches) {
           blockState.clearExcept(calleeSavedSlots);
         }
@@ -315,6 +326,10 @@ class Discovery {
             break;
           }
           if (flow.kind == FlowKind::IndirectBranch || flow.kind == FlowKind::Unknown) {
+            unresolved_.push_back(start);
+          }
+          if (flow.kind == FlowKind::Return && start == function_.entryVa() &&
+              isEntryReturnRedirect()) {
             unresolved_.push_back(start);
           }
           targets = {flow.target, flow.fallthrough};
@@ -425,6 +440,16 @@ class Discovery {
               engine_, flow.callTarget, reader_, facts_, &outlinedCache_);
           if (frag.valid()) {
             XDEC_TRY_VOID(elaborateOutlinedFragment(frag, at, site));
+            at += step;
+            continue;
+          }
+        }
+        if (coverage_ == nullptr && flow.kind == FlowKind::Return &&
+            start == function_.entryVa() && at == tailVa && isEntryReturnRedirect()) {
+          const il::RegId x30 = function_.registers().find("x30");
+          if (x30.valid()) {
+            const il::ValueId lrVal = function_.appendReadReg(site.block, at, x30);
+            (void)function_.appendIndirectBranch(site.block, at, function_.valueRef(lrVal));
             at += step;
             continue;
           }
@@ -542,8 +567,23 @@ class Discovery {
       (void)function_.appendCall(site.block, callVa,
                                  function_.constant(il::Type::integer(64), frag.tailTarget),
                                  il::Type::integer(64));
+    } else if (frag.kind == analysis::OutlinedFragment::Kind::ReturnRedirect && x30.valid()) {
+      const il::ValueId lrVal = function_.appendReadReg(site.block, callVa, x30);
+      (void)function_.appendIndirectBranch(site.block, callVa, function_.valueRef(lrVal));
     }
     return ok();
+  }
+
+  /// True when the function being lifted standalone is itself a straight-line
+  /// LR-redirecting thunk (`x30` is mutated before `ret`), so its final `ret`
+  /// must be lifted as `IndirectBranch(x30)` instead of dropping `x30`.
+  [[nodiscard]] bool isEntryReturnRedirect() {
+    if (coverage_ != nullptr) {
+      return false;
+    }
+    const analysis::OutlinedFragment frag = analysis::analyzeOutlinedFragment(
+        engine_, function_.entryVa(), reader_, facts_, &outlinedCache_);
+    return frag.kind == analysis::OutlinedFragment::Kind::ReturnRedirect;
   }
 
   /// Architectural call-only indirect-branch landing pad (e.g. ARMv8.5-A

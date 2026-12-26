@@ -509,4 +509,109 @@ TEST_CASE("noreturn cache is not poisoned by depth-budget exhaustion on an earli
   CHECK(lifted.function->op(entry.ops.back()).code == xdec::il::OpCode::Unreachable);
 }
 
+TEST_CASE("LR-relative ReturnRedirect thunk terminates bl block without scanning inline table",
+          "[lift][function][outlined]") {
+  // Dispatcher thunk at 0x7000:
+  //   0x7000: stp x0, x1, [sp, #-0x10]!     (0xa9bf07e0)
+  //   0x7004: ldr w0, [x30, w0, uxtw #2]    (0xb8605bc0)
+  //   0x7008: add x30, x30, w0, uxtw        (0x8b2043de)
+  //   0x700c: ldp x0, x1, [sp], #0x10       (0xa8c107e0)
+  //   0x7010: ret                           (0xd65f03c0)
+  // Caller at 0x6000:
+  //   0x6000: mov x0, #0
+  //   0x6004: bl 0x7000
+  //   0x6008: .word 0x00000008              (inline u32 offset -> decodes as udf #8!)
+  constexpr uint32_t kStpX0X1Pre = 0xa9bf07e0u;
+  constexpr uint32_t kLdrW0X30Idx = 0xb8605bc0u;
+  constexpr uint32_t kAddX30W0Uxtw = 0x8b2043deu;
+  constexpr uint32_t kLdpX0X1Post = 0xa8c107e0u;
+  constexpr uint32_t kBl_6004_to_7000 = 0x940003ffu;  // bl +0xffc -> 0x7000
+
+  WordMemory memory;
+  memory.put(0x6000, kMovX0_0);
+  memory.put(0x6004, kBl_6004_to_7000);
+  memory.put(0x6008, 0x00000008u);  // inline u32 offset (would decode as udf #8)
+  memory.put(0x7000, kStpX0X1Pre);
+  memory.put(0x7004, kLdrW0X30Idx);
+  memory.put(0x7008, kAddX30W0Uxtw);
+  memory.put(0x700c, kLdpX0X1Post);
+  memory.put(0x7010, kRet);
+
+  // Caller lift: bl is inlined into IndirectBranch(x30) and never scans 0x6008.
+  {
+    const LiftedFunction lifted = lift(memory, 0x6000);
+    REQUIRE(lifted.function->blockCount() == 1);
+    const xdec::il::Block& entry = lifted.function->block(lifted.entry);
+    CHECK(entry.endVa == 0x6008);
+    REQUIRE(lifted.unresolved.size() == 1);
+    CHECK(lifted.unresolved.front() == 0x6000);
+    CHECK(lifted.function->op(entry.ops.back()).code == xdec::il::OpCode::IndirectBranch);
+    for (const xdec::il::OpId oid : entry.ops) {
+      const xdec::il::Op& op = lifted.function->op(oid);
+      CHECK(op.code != xdec::il::OpCode::Call);
+      CHECK(op.code != xdec::il::OpCode::Unimplemented);
+    }
+    const xdec::il::VerifyReport verified =
+        xdec::il::verify(*lifted.function, xdec::il::Maturity::Lifted);
+    CHECK(verified.ok());
+  }
+
+  // Standalone lift of the thunk itself: final ret lowers to IndirectBranch(x30).
+  {
+    const LiftedFunction lifted = lift(memory, 0x7000);
+    REQUIRE(lifted.function->blockCount() == 1);
+    const xdec::il::Block& entry = lifted.function->block(lifted.entry);
+    REQUIRE(lifted.unresolved.size() == 1);
+    CHECK(lifted.unresolved.front() == 0x7000);
+    CHECK(lifted.function->op(entry.ops.back()).code == xdec::il::OpCode::IndirectBranch);
+    const xdec::il::VerifyReport verified =
+        xdec::il::verify(*lifted.function, xdec::il::Maturity::Lifted);
+    CHECK(verified.ok());
+  }
+}
+
+TEST_CASE("leaf function saving and restoring x30 is NOT treated as ReturnRedirect",
+          "[lift][function][outlined]") {
+  // 0x6000: bl 0x7000; ret
+  // 0x7000: stp x29, x30, [sp, #-16]!; mov x0, #1; ldp x29, x30, [sp], #16; ret
+  constexpr uint32_t kBl_6000_to_7000 = 0x94000400u;
+  constexpr uint32_t kStpFpLrPre = 0xa9bf7bfdu;
+  constexpr uint32_t kLdpFpLrPost = 0xa8c17bfdu;
+
+  WordMemory memory;
+  memory.put(0x6000, kBl_6000_to_7000);
+  memory.put(0x6004, kRet);
+  memory.put(0x7000, kStpFpLrPre);
+  memory.put(0x7004, kMovX0_1);
+  memory.put(0x7008, kLdpFpLrPost);
+  memory.put(0x700c, kRet);
+
+  // Caller keeps Call(0x7000) and falls through to 0x6004 ret.
+  {
+    const LiftedFunction lifted = lift(memory, 0x6000);
+    REQUIRE(lifted.function->blockCount() == 1);
+    CHECK(lifted.unresolved.empty());
+    const xdec::il::Block& entry = lifted.function->block(lifted.entry);
+    CHECK(lifted.function->op(entry.ops.back()).code == xdec::il::OpCode::Return);
+    bool called7000 = false;
+    for (const xdec::il::OpId oid : entry.ops) {
+      const xdec::il::Op& op = lifted.function->op(oid);
+      if (op.code == xdec::il::OpCode::Call &&
+          lifted.function->expr(lifted.function->operands(op)[0]).immediate == 0x7000) {
+        called7000 = true;
+      }
+    }
+    CHECK(called7000);
+  }
+
+  // Standalone lift keeps Return (not IndirectBranch).
+  {
+    const LiftedFunction lifted = lift(memory, 0x7000);
+    REQUIRE(lifted.function->blockCount() == 1);
+    CHECK(lifted.unresolved.empty());
+    CHECK(lifted.function->op(lifted.function->block(lifted.entry).ops.back()).code ==
+          xdec::il::OpCode::Return);
+  }
+}
+
 }  // namespace

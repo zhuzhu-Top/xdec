@@ -19,7 +19,8 @@ constexpr std::size_t kMaxOutlinedBodyInsns = 20;
 /// Note: in Lifted IL, register reads appear as `OpCode::ReadReg` (not inside
 /// expressions), so checking `ReadReg`/`WriteReg` ops covers all register I/O.
 struct RegisterEffectSummary {
-  bool touchesX30 = false;
+  bool readsX30 = false;
+  bool writesX30 = false;
   bool hasForbiddenOp = false;
   bool readsLiveInScratch = false;   // x8..x15 read before written
   bool writesDeadScratchOnReturn = false;  // x8..x15 written and never read before return
@@ -113,7 +114,7 @@ struct RegisterEffectSummary {
       if (op.code == il::OpCode::ReadReg) {
         const uint32_t cid = rootIndex(op.payload);
         if (cid == x30Id && !isLrWrapperInsn) {
-          summary.touchesX30 = true;
+          summary.readsX30 = true;
         }
         if (calleeSavedIds.contains(cid)) {
           summary.touchesCalleeSaved = true;
@@ -134,7 +135,7 @@ struct RegisterEffectSummary {
           unreadScratchWrites.insert(cid);
         }
         if (cid == x30Id && !isLrWrapperInsn && !insnHasCall) {
-          summary.touchesX30 = true;
+          summary.writesX30 = true;
         }
         if (calleeSavedIds.contains(cid)) {
           summary.touchesCalleeSaved = true;
@@ -202,6 +203,84 @@ struct RegisterEffectSummary {
     return spAfter.values[0] == kFakeSp - 16;
   }
   return wroteLr && spAfter.values[0] == kFakeSp + 16;
+}
+
+/// Proves that a straight-line leaf body ending in `ret` leaves `sp` balanced
+/// and mutates `x30` (rather than saving `x30` to the stack and restoring the
+/// exact original return address before returning).
+[[nodiscard]] bool isReturnRedirectBody(
+    const spec::SpecEngine& engine,
+    const std::vector<std::pair<uint64_t, spec::DecodedInsn>>& body) {
+  const auto& rf = engine.program().registers;
+  const il::RegId sp = rf.find("sp");
+  const il::RegId lr = rf.find("x30");
+  if (!sp.valid() || !lr.valid()) {
+    return false;
+  }
+  const il::RegId spRoot = rf.rootOf(sp);
+  const il::RegId lrRoot = rf.rootOf(lr);
+
+  spec::AbstractState st(rf);
+  constexpr uint64_t kFakeSp = 0x10000000ULL;
+  constexpr uint64_t kFakeLr = 0x20000000ULL;
+  st.write(sp, spec::AbstractVal::constant(kFakeSp, 64));
+  st.write(lr, spec::AbstractVal::constant(kFakeLr, 64));
+
+  std::unordered_map<uint64_t, uint8_t> stackBytes;
+  spec::AbstractHooks hooks;
+  hooks.onStore = [&](uint64_t, const spec::AbstractVal& addr, const spec::AbstractVal& val,
+                      unsigned bytes) {
+    if (bytes == 0 || bytes > 8) {
+      stackBytes.clear();
+      return;
+    }
+    if (!addr.isConst()) {
+      stackBytes.clear();
+      return;
+    }
+    const uint64_t base = addr.values[0];
+    if (val.isConst()) {
+      const uint64_t raw = val.values[0];
+      for (unsigned i = 0; i < bytes; ++i) {
+        stackBytes[base + i] = static_cast<uint8_t>((raw >> (i * 8u)) & 0xffu);
+      }
+    } else {
+      for (unsigned i = 0; i < bytes; ++i) {
+        stackBytes.erase(base + i);
+      }
+    }
+  };
+  hooks.readImmutable = [&](uint64_t va, unsigned bytes, uint64_t& out) -> bool {
+    if (bytes == 0 || bytes > 8) {
+      return false;
+    }
+    uint64_t v = 0;
+    for (unsigned i = 0; i < bytes; ++i) {
+      const auto it = stackBytes.find(va + i);
+      if (it == stackBytes.end()) {
+        return false;
+      }
+      v |= static_cast<uint64_t>(it->second) << (i * 8u);
+    }
+    out = v;
+    return true;
+  };
+
+  spec::AbstractScratch scratch;
+  for (const auto& [va, insn] : body) {
+    (void)va;
+    (void)spec::stepAbstract(engine, insn, st, hooks, &scratch);
+  }
+
+  const spec::AbstractVal spAfter = st.read(spRoot);
+  if (!spAfter.isConst() || spAfter.values[0] != kFakeSp) {
+    return false;
+  }
+  const spec::AbstractVal lrAfter = st.read(lrRoot);
+  if (lrAfter.isConst() && lrAfter.values[0] == kFakeLr) {
+    return false;
+  }
+  return true;
 }
 
 [[nodiscard]] OutlinedFragment analyzeImpl(const spec::SpecEngine& engine, uint64_t target,
@@ -309,7 +388,25 @@ struct RegisterEffectSummary {
   const uint64_t lrRestoreVa = saveLrForm ? body.back().first : 0;
   const RegisterEffectSummary eff =
       summarizeScratchBody(scratch, block, saveLrForm, lrSaveVa, lrRestoreVa);
-  if (eff.hasForbiddenOp || eff.touchesX30) {
+  if (eff.hasForbiddenOp) {
+    return none;
+  }
+
+  if (eff.readsX30 || eff.writesX30) {
+    // A straight-line leaf ending in `ret` that reads `x30` (the call-site
+    // return address), mutates `x30` to a computed target, and leaves `sp`
+    // balanced is an LR-redirecting thunk (e.g. inline jump-table dispatcher).
+    if (!saveLrForm && !hasInnerCall && kind == OutlinedFragment::Kind::LeafReturn &&
+        eff.readsX30 && eff.writesX30 && isReturnRedirectBody(engine, body)) {
+      OutlinedFragment result;
+      result.kind = OutlinedFragment::Kind::ReturnRedirect;
+      result.bodyInsns.reserve(body.size());
+      for (const auto& [va, insn] : body) {
+        (void)insn;
+        result.bodyInsns.push_back(va);
+      }
+      return result;
+    }
     return none;
   }
 
