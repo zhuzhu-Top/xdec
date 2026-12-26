@@ -424,6 +424,16 @@ class SsaBuilder {
     if (!info.isSubRegister()) {
       return rootVersion;
     }
+    // Cancel the exact inverse of `writeAs`'s zero-extending sub-register write:
+    // `extract:T(zext:U(x:T), 0) == x`. Without this, consecutive 32-bit `wN`
+    // writes/reads build 3x deeper `extract(zext(...), 0)` chains in SSA.
+    if (info.offsetInParent == 0) {
+      const il::Expr& rv = function_.expr(rootVersion);
+      if (rv.op == il::ExprOp::ZExt && rv.operandCount == 1 &&
+          function_.expr(rv.operands[0]).type == info.type()) {
+        return rv.operands[0];
+      }
+    }
     return function_.extract(info.type(), rootVersion, info.offsetInParent);
   }
 
@@ -1043,6 +1053,13 @@ bool spliceForwardFrontierIntoSsa(il::Function& function,
   }
   auto readAs = [&](const il::RegisterInfo& info, il::ExprId rootVer) -> il::ExprId {
     if (!info.isSubRegister()) return rootVer;
+    if (info.offsetInParent == 0) {
+      const il::Expr& rv = function.expr(rootVer);
+      if (rv.op == il::ExprOp::ZExt && rv.operandCount == 1 &&
+          function.expr(rv.operands[0]).type == info.type()) {
+        return rv.operands[0];
+      }
+    }
     return function.extract(info.type(), rootVer, info.offsetInParent);
   };
   auto writeAs = [&](il::RegId root, const il::RegisterInfo& info,

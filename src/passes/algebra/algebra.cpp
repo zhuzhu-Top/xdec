@@ -52,42 +52,83 @@ class Algebra {
     std::size_t entries = 0;
     std::size_t memoHits = 0;
     std::size_t interned = 0;
+    std::size_t depthCap = 0;
+    std::size_t roundCap = 0;
+    std::size_t hitAffine = 0;
+    std::size_t hitBool = 0;
+    std::size_t hitDomain = 0;
+    std::size_t hitBoolVal = 0;
+    std::size_t hitMba = 0;
   };
 
   [[nodiscard]] const Stats& stats() const noexcept { return stats_; }
 
   [[nodiscard]] il::ExprId simplify(il::ExprId id, unsigned depth = 0) {
     ++stats_.entries;
-    if (id.valid() && id.index() < memo_.size() && memo_[id.index()].valid()) {
+    if (!id.valid()) {
+      return id;
+    }
+    if (id.index() < memo_.size() && memo_[id.index()].valid()) {
       ++stats_.memoHits;
       return memo_[id.index()];
     }
     if (depth >= kMaxDepth) {
+      ++stats_.depthCap;
       return id;
     }
-    const il::Expr expr = function_.expr(id);
-    il::ExprId result = id;
-    if (expr.operandCount > 0) {
-      il::Expr rebuilt = expr;
-      bool changed = false;
-      for (unsigned index = 0; index < expr.operandCount; ++index) {
-        const il::ExprId next = simplify(expr.operands[index], depth + 1);
-        changed |= next != expr.operands[index];
-        rebuilt.operands[index] = next;
+    // Explicit-stack iterative post-order over the interned expression DAG:
+    // simplifies arbitrarily deep expression chains in a single pass with zero
+    // recursion-depth truncation or stack-overflow risk.
+    std::vector<std::pair<il::ExprId, bool>> work;
+    work.emplace_back(id, false);
+    while (!work.empty()) {
+      const auto [cur, expanded] = work.back();
+      work.pop_back();
+      if (!cur.valid()) {
+        continue;
       }
-      if (changed) {
-        result = function_.intern(rebuilt);
-        ++stats_.interned;
+      if (cur.index() < memo_.size() && memo_[cur.index()].valid()) {
+        if (cur != id) {
+          ++stats_.memoHits;
+        }
+        continue;
       }
-      result = rewriteToFixpoint(result, depth);
-    }
-    if (id.valid()) {
-      if (id.index() >= memo_.size()) {
+      const il::Expr expr = function_.expr(cur);
+      if (!expanded && expr.operandCount > 0) {
+        work.emplace_back(cur, true);
+        for (unsigned index = expr.operandCount; index > 0; --index) {
+          const il::ExprId child = expr.operands[index - 1];
+          if (child.valid() && (child.index() >= memo_.size() || !memo_[child.index()].valid())) {
+            work.emplace_back(child, false);
+          }
+        }
+        continue;
+      }
+      il::ExprId result = cur;
+      if (expr.operandCount > 0) {
+        il::Expr rebuilt = expr;
+        bool changed = false;
+        for (unsigned index = 0; index < expr.operandCount; ++index) {
+          const il::ExprId child = expr.operands[index];
+          const il::ExprId next =
+              (child.valid() && child.index() < memo_.size() && memo_[child.index()].valid())
+                  ? memo_[child.index()]
+                  : child;
+          changed |= next != child;
+          rebuilt.operands[index] = next;
+        }
+        if (changed) {
+          result = function_.intern(rebuilt);
+          ++stats_.interned;
+        }
+        result = rewriteToFixpoint(result, depth);
+      }
+      if (cur.index() >= memo_.size()) {
         memo_.resize(function_.exprCount());
       }
-      memo_[id.index()] = result;
+      memo_[cur.index()] = result;
     }
-    return result;
+    return (id.index() < memo_.size() && memo_[id.index()].valid()) ? memo_[id.index()] : id;
   }
 
  private:
@@ -99,6 +140,7 @@ class Algebra {
       }
       id = next;
     }
+    ++stats_.roundCap;
     return id;
   }
 
@@ -121,6 +163,7 @@ class Algebra {
       case il::ExprOp::Neg: {
         const il::ExprId normed = simplifyAffineRing(function_, id);
         if (normed != id) {
+          ++stats_.hitAffine;
           return normed;
         }
         break;
@@ -128,10 +171,12 @@ class Algebra {
       case il::ExprOp::Or:
       case il::ExprOp::Xor: {
         if (const il::ExprId msbMba = matchMbaMsbSplitAdd(function_, expr); msbMba.valid()) {
+          ++stats_.hitDomain;
           return msbMba;
         }
         const il::ExprId normed = simplifyPureBoolean(function_, id);
         if (normed != id) {
+          ++stats_.hitBool;
           return normed;
         }
         break;
@@ -139,6 +184,7 @@ class Algebra {
       case il::ExprOp::And: {
         const il::ExprId normed = simplifyPureBoolean(function_, id);
         if (normed != id) {
+          ++stats_.hitBool;
           return normed;
         }
         break;
@@ -167,6 +213,7 @@ class Algebra {
     }
 
     // 2. Domain-specific non-linear / bit-level / comparison / cast idioms.
+    const il::ExprId beforeDomain = id;
     switch (expr.op) {
       case il::ExprOp::Add:
         if (const il::ExprId msbMba = matchMbaMsbSplitAdd(function_, expr); msbMba.valid()) {
@@ -208,13 +255,21 @@ class Algebra {
       case il::ExprOp::Concat: id = rewriteConcat(expr, id); break;
       default: break;
     }
+    if (id != beforeDomain) {
+      ++stats_.hitDomain;
+    }
 
     // 3. Closed BoolVal(p, vT, vF) algebra, general Linear/Poly2 MBA solver,
     //    and oracle-verified plugin rules.
     if (const il::ExprId bv = simplifyBoolValAlgebra(function_, id); bv.valid()) {
+      ++stats_.hitBoolVal;
       id = bv;
     }
-    id = simplifyMba(function_, id);
+    const il::ExprId afterMba = simplifyMba(function_, id);
+    if (afterMba != id) {
+      ++stats_.hitMba;
+      id = afterMba;
+    }
     return AlgebraRuleRegistry::global().applyAll(function_, id);
   }
 
@@ -517,8 +572,12 @@ bool simplifyAlgebra(il::Function& function) {
   const bool changed =
       rewriteAllOperands(function, [&](il::ExprId id) { return algebra.simplify(id); });
   const auto& s = algebra.stats();
-  XDEC_LOG_DEBUG(algebraLog(), "algebra: {} visits ({} memo hits, {} interned){}", s.entries,
-                 s.memoHits, s.interned, changed ? ", changed" : "");
+  XDEC_LOG_DEBUG(
+      algebraLog(),
+      "algebra: {} visits ({} memo, {} interned, depthCap={}, roundCap={}, affine={}, bool={}, "
+      "domain={}, boolVal={}, mba={}){}",
+      s.entries, s.memoHits, s.interned, s.depthCap, s.roundCap, s.hitAffine, s.hitBool,
+      s.hitDomain, s.hitBoolVal, s.hitMba, changed ? ", changed" : "");
   return changed;
 }
 
