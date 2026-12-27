@@ -331,15 +331,16 @@ std::vector<uint64_t> tableCandidates(pass::Context& context, const ByteReader& 
                 const auto arms = function.operands(function.op(function.value(vid).definition));
                 bool anyComputed = false;
                 for (const il::ExprId arm : arms) {
-                  const il::ExprOp aop = function.expr(arm).op;
-                  if (aop != il::ExprOp::EntryReg && aop != il::ExprOp::Undef) {
+                  if (function.expr(arm).op != il::ExprOp::Undef) {
                     anyComputed = true;
                     break;
                   }
                 }
                 for (const il::ExprId arm : arms) {
                   const il::ExprOp aop = function.expr(arm).op;
-                  if (anyComputed && (aop == il::ExprOp::EntryReg || aop == il::ExprOp::Undef)) {
+                  // Skip only Undef arms; EntryReg represents an unbounded caller
+                  // parameter and must not be silently dropped.
+                  if (anyComputed && aop == il::ExprOp::Undef) {
                     continue;
                   }
                   phiWork.push_back(arm);
@@ -367,6 +368,7 @@ std::vector<uint64_t> tableCandidates(pass::Context& context, const ByteReader& 
           }
           if (wideOk && !wideSet.empty()) {
             preciseIndices.assign(wideSet.begin(), wideSet.end());
+            std::sort(preciseIndices.begin(), preciseIndices.end());
           }
         }
       }

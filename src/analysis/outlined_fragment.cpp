@@ -227,14 +227,17 @@ struct RegisterEffectSummary {
   st.write(lr, spec::AbstractVal::constant(kFakeLr, 64));
 
   std::unordered_map<uint64_t, uint8_t> stackBytes;
+  bool hadUnknownStore = false;
   spec::AbstractHooks hooks;
   hooks.onStore = [&](uint64_t, const spec::AbstractVal& addr, const spec::AbstractVal& val,
                       unsigned bytes) {
     if (bytes == 0 || bytes > 8) {
+      hadUnknownStore = true;
       stackBytes.clear();
       return;
     }
     if (!addr.isConst()) {
+      hadUnknownStore = true;
       stackBytes.clear();
       return;
     }
@@ -278,6 +281,12 @@ struct RegisterEffectSummary {
   }
   const spec::AbstractVal lrAfter = st.read(lrRoot);
   if (lrAfter.isConst() && lrAfter.values[0] == kFakeLr) {
+    return false;
+  }
+  // If an unknown-address store invalidated our local stack model and `x30`
+  // became symbolic (Top), we cannot distinguish a real LR mutation from a
+  // normal `stp/ldp x29, x30` save/restore — stay conservative.
+  if (hadUnknownStore && !lrAfter.isConst()) {
     return false;
   }
   return true;

@@ -614,4 +614,40 @@ TEST_CASE("leaf function saving and restoring x30 is NOT treated as ReturnRedire
   }
 }
 
+TEST_CASE("leaf function with non-stack store saving and restoring x30 is NOT ReturnRedirect",
+          "[lift][function][outlined]") {
+  // 0x6000: bl 0x7000; ret
+  // 0x7000: stp x29, x30, [sp, #-16]!; str w0, [x1]; ldp x29, x30, [sp], #16; ret
+  constexpr uint32_t kBl_6000_to_7000 = 0x94000400u;
+  constexpr uint32_t kStpFpLrPre = 0xa9bf7bfdu;
+  constexpr uint32_t kStrW0X1 = 0xb9000020u;
+  constexpr uint32_t kLdpFpLrPost = 0xa8c17bfdu;
+
+  WordMemory memory;
+  memory.put(0x6000, kBl_6000_to_7000);
+  memory.put(0x6004, kRet);
+  memory.put(0x7000, kStpFpLrPre);
+  memory.put(0x7004, kStrW0X1);
+  memory.put(0x7008, kLdpFpLrPost);
+  memory.put(0x700c, kRet);
+
+  // Caller must keep Call(0x7000) and fall through to 0x6004 ret (no false ReturnRedirect).
+  {
+    const LiftedFunction lifted = lift(memory, 0x6000);
+    REQUIRE(lifted.function->blockCount() == 1);
+    CHECK(lifted.unresolved.empty());
+    const xdec::il::Block& entry = lifted.function->block(lifted.entry);
+    CHECK(lifted.function->op(entry.ops.back()).code == xdec::il::OpCode::Return);
+  }
+
+  // Standalone lift must keep Return (not IndirectBranch).
+  {
+    const LiftedFunction lifted = lift(memory, 0x7000);
+    REQUIRE(lifted.function->blockCount() == 1);
+    CHECK(lifted.unresolved.empty());
+    CHECK(lifted.function->op(lifted.function->block(lifted.entry).ops.back()).code ==
+          xdec::il::OpCode::Return);
+  }
+}
+
 }  // namespace
