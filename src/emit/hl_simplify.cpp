@@ -13,6 +13,8 @@
 #include <utility>
 #include <vector>
 
+#include "xdec/obs/job.h"
+
 namespace xdec::emit {
 
 namespace {
@@ -735,9 +737,13 @@ void simplifyHlAst(HlFunction& fn, const HlTypeEnv* types) {
   std::unordered_set<std::string> strippedGotoTargets;
   // First flatten guard clauses (`if (c) { goto L; } else { ... }`) so
   // `eliminateHlGotos` sees flat `Sequence` skip-if & back-edge patterns.
+  obs::checkpoint("hl-simplify");
   simplifyStmt(*fn.body, strippedGotoTargets, types);
+  obs::checkpoint("hl-simplify");
   eliminateHlGotos(fn);
+  obs::checkpoint("hl-simplify");
   simplifyStmt(*fn.body, strippedGotoTargets, types);
+  obs::checkpoint("hl-simplify");
   propagateImmutableParamCopies(*fn.body, types);
   VarCounts counts;
   countStmtVars(fn.body.get(), counts);
@@ -747,6 +753,7 @@ void simplifyHlAst(HlFunction& fn, const HlTypeEnv* types) {
     collectReferencedLabels(fn.body.get(), usedLabels);
     pruneUnusedLabels(*fn.body, usedLabels, strippedGotoTargets);
   }
+  obs::checkpoint("hl-simplify");
 }
 
 namespace {
@@ -935,6 +942,7 @@ void cleanupHlTemps(HlFunction& fn,
 
   // Pass 1: Strip unused call/ObjC-message temp assignments (`t6 = foo();` -> `foo();`).
   for (unsigned round = 0; round < 3; ++round) {
+    obs::checkpoint("hl-temps");
     std::unordered_map<std::string, std::size_t> reads;
     std::unordered_set<std::string> rawRefs;
     std::unordered_set<std::string> addrTaken;

@@ -5,6 +5,7 @@
 #include "structurizer.h"
 
 #include <algorithm>
+#include <format>
 
 #include "xdec/analysis/dispatch_values.h"
 #include "xdec/analysis/dispatcher_shape.h"
@@ -134,11 +135,12 @@ bool Structurizer::labelTableCases(Stmt& stmt, const analysis::JumpTable& table,
 StmtPtr Structurizer::switchFor(il::BlockId block, const il::Op& op, unsigned depth) {
   const auto operands = function_.operands(op);
   const auto targets = function_.targets(op);
+  const bool isGuarded = (op.payload & il::kIndirectBranchGuarded) != 0;
 
   const bool deferCollapse =
       options_.deferRegionCollapse ||
       (isMemberOfLargeDispatchRegion(block) && isMemberOfSharedTailRegion(block));
-  if (targets.size() == 2 && !operands.empty() && !deferCollapse) {
+  if (!isGuarded && targets.size() == 2 && !operands.empty() && !deferCollapse) {
     if (const auto table = analysis::matchJumpTable(function_, operands[0]);
         table.has_value() && table->index.valid()) {
       if (const std::optional<analysis::DispatchValues> values =
@@ -243,7 +245,7 @@ StmtPtr Structurizer::switchFor(il::BlockId block, const il::Op& op, unsigned de
       stmt->frame = frameThroughJoinHub(block, mergeBlock);
     }
   }
-  if (targets.size() >= 2) {
+  if (!isGuarded && targets.size() >= 2) {
     if (const auto table = analysis::matchJumpTable(function_, operands[0]);
         table.has_value() && table->index.valid() &&
         labelTableCases(*stmt, *table, block, targets)) {
@@ -262,6 +264,10 @@ StmtPtr Structurizer::switchFor(il::BlockId block, const il::Op& op, unsigned de
     }
   }
   stmt->cond = operands[0];
+  if (isGuarded) {
+    stmt->guarded = true;
+    stmt->guardedNote = std::format("guarded indirect branch at {:#x}", op.va);
+  }
   if (targets.size() > 2) {
     std::vector<uint64_t> addresses;
     addresses.reserve(targets.size());

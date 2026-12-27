@@ -1,4 +1,5 @@
 #include "algebra/demanded_bits.h"
+#include "algebra/mba_solver.h"
 
 #include <bit>
 #include <cstdint>
@@ -19,7 +20,7 @@ constexpr unsigned kMaxDemandedDepth = 12;
 }  // namespace
 
 il::ExprId simplifyDemandedBits(il::Function& function, il::ExprId id, uint64_t demandedMask,
-                                unsigned depth) {
+                                unsigned depth, analysis::KnownBitsCache* kbCache) {
   const il::Expr e = function.expr(id);
   if (!e.type.isScalarInteger() || e.type.bits() == 0 || e.type.bits() > 64) {
     return id;
@@ -37,9 +38,19 @@ il::ExprId simplifyDemandedBits(il::Function& function, il::ExprId id, uint64_t 
   // KnownBits shortcut: if every demanded bit is already provably constant,
   // fold directly to that constant (preserving only demanded bits).
   if (e.op != il::ExprOp::Const && e.operandCount > 0) {
-    const analysis::KnownBits kb = analysis::computeKnownBits(function, id, 8);
+    const analysis::KnownBits kb = analysis::computeKnownBits(function, id, 8, kbCache);
     if (((kb.one | kb.zero) & dem) == dem) {
       return function.constant(e.type, kb.one & dem);
+    }
+    // When only the low `k` bits are demanded (`dem == (1<<k)-1`), run the
+    // general Poly2 MBA solver modulo 2^k (e.g. parity / mod-2^k polynomial identities).
+    if (dem != full && ((dem + 1ULL) & dem) == 0 &&
+        (e.op == il::ExprOp::Mul || e.op == il::ExprOp::Add || e.op == il::ExprOp::Sub)) {
+      const unsigned modBits = static_cast<unsigned>(std::popcount(dem));
+      const il::ExprId poly = simplifyPoly2MbaMod(function, id, modBits);
+      if (poly != id) {
+        return poly;
+      }
     }
   }
 
@@ -55,31 +66,35 @@ il::ExprId simplifyDemandedBits(il::Function& function, il::ExprId id, uint64_t 
           return function.constant(e.type, 0);
         }
         if ((km & dem) == dem) {
-          return simplifyDemandedBits(function, e.operands[0], dem, depth + 1);
+          return simplifyDemandedBits(function, e.operands[0], dem, depth + 1, kbCache);
         }
         const il::ExprId nextLhs =
-            simplifyDemandedBits(function, e.operands[0], dem & km, depth + 1);
+            simplifyDemandedBits(function, e.operands[0], dem & km, depth + 1, kbCache);
         if (nextLhs != e.operands[0]) {
           return function.binary(il::ExprOp::And, nextLhs, e.operands[1]);
         }
         return id;
       }
-      const analysis::KnownBits kbR = analysis::computeKnownBits(function, e.operands[1], 6);
+      const analysis::KnownBits kbR =
+          analysis::computeKnownBits(function, e.operands[1], 6, kbCache);
       if ((kbR.zero & dem) == dem) {
         return function.constant(e.type, 0);
       }
       if ((kbR.one & dem) == dem) {
-        return simplifyDemandedBits(function, e.operands[0], dem, depth + 1);
+        return simplifyDemandedBits(function, e.operands[0], dem, depth + 1, kbCache);
       }
-      const analysis::KnownBits kbL = analysis::computeKnownBits(function, e.operands[0], 6);
+      const analysis::KnownBits kbL =
+          analysis::computeKnownBits(function, e.operands[0], 6, kbCache);
       if ((kbL.zero & dem) == dem) {
         return function.constant(e.type, 0);
       }
       if ((kbL.one & dem) == dem) {
-        return simplifyDemandedBits(function, e.operands[1], dem, depth + 1);
+        return simplifyDemandedBits(function, e.operands[1], dem, depth + 1, kbCache);
       }
-      const il::ExprId nextL = simplifyDemandedBits(function, e.operands[0], dem, depth + 1);
-      const il::ExprId nextR = simplifyDemandedBits(function, e.operands[1], dem, depth + 1);
+      const il::ExprId nextL =
+          simplifyDemandedBits(function, e.operands[0], dem, depth + 1, kbCache);
+      const il::ExprId nextR =
+          simplifyDemandedBits(function, e.operands[1], dem, depth + 1, kbCache);
       if (nextL != e.operands[0] || nextR != e.operands[1]) {
         return function.binary(il::ExprOp::And, nextL, nextR);
       }
@@ -93,34 +108,38 @@ il::ExprId simplifyDemandedBits(il::Function& function, il::ExprId id, uint64_t 
       if (function.asConstant(e.operands[1], k)) {
         const uint64_t km = k & full;
         if ((km & dem) == 0) {
-          return simplifyDemandedBits(function, e.operands[0], dem, depth + 1);
+          return simplifyDemandedBits(function, e.operands[0], dem, depth + 1, kbCache);
         }
         if ((km & dem) == dem) {
           return function.constant(e.type, dem);
         }
         const il::ExprId nextLhs =
-            simplifyDemandedBits(function, e.operands[0], dem & ~km, depth + 1);
+            simplifyDemandedBits(function, e.operands[0], dem & ~km, depth + 1, kbCache);
         if (nextLhs != e.operands[0]) {
           return function.binary(il::ExprOp::Or, nextLhs, e.operands[1]);
         }
         return id;
       }
-      const analysis::KnownBits kbR = analysis::computeKnownBits(function, e.operands[1], 6);
+      const analysis::KnownBits kbR =
+          analysis::computeKnownBits(function, e.operands[1], 6, kbCache);
       if ((kbR.zero & dem) == dem) {
-        return simplifyDemandedBits(function, e.operands[0], dem, depth + 1);
+        return simplifyDemandedBits(function, e.operands[0], dem, depth + 1, kbCache);
       }
       if ((kbR.one & dem) == dem) {
         return function.constant(e.type, dem);
       }
-      const analysis::KnownBits kbL = analysis::computeKnownBits(function, e.operands[0], 6);
+      const analysis::KnownBits kbL =
+          analysis::computeKnownBits(function, e.operands[0], 6, kbCache);
       if ((kbL.zero & dem) == dem) {
-        return simplifyDemandedBits(function, e.operands[1], dem, depth + 1);
+        return simplifyDemandedBits(function, e.operands[1], dem, depth + 1, kbCache);
       }
       if ((kbL.one & dem) == dem) {
         return function.constant(e.type, dem);
       }
-      const il::ExprId nextL = simplifyDemandedBits(function, e.operands[0], dem, depth + 1);
-      const il::ExprId nextR = simplifyDemandedBits(function, e.operands[1], dem, depth + 1);
+      const il::ExprId nextL =
+          simplifyDemandedBits(function, e.operands[0], dem, depth + 1, kbCache);
+      const il::ExprId nextR =
+          simplifyDemandedBits(function, e.operands[1], dem, depth + 1, kbCache);
       if (nextL != e.operands[0] || nextR != e.operands[1]) {
         return function.binary(il::ExprOp::Or, nextL, nextR);
       }
@@ -134,24 +153,29 @@ il::ExprId simplifyDemandedBits(il::Function& function, il::ExprId id, uint64_t 
       if (function.asConstant(e.operands[1], k)) {
         const uint64_t km = k & full;
         if ((km & dem) == 0) {
-          return simplifyDemandedBits(function, e.operands[0], dem, depth + 1);
+          return simplifyDemandedBits(function, e.operands[0], dem, depth + 1, kbCache);
         }
-        const il::ExprId nextLhs = simplifyDemandedBits(function, e.operands[0], dem, depth + 1);
+        const il::ExprId nextLhs =
+            simplifyDemandedBits(function, e.operands[0], dem, depth + 1, kbCache);
         if (nextLhs != e.operands[0]) {
           return function.binary(il::ExprOp::Xor, nextLhs, e.operands[1]);
         }
         return id;
       }
-      const analysis::KnownBits kbR = analysis::computeKnownBits(function, e.operands[1], 6);
+      const analysis::KnownBits kbR =
+          analysis::computeKnownBits(function, e.operands[1], 6, kbCache);
       if ((kbR.zero & dem) == dem) {
-        return simplifyDemandedBits(function, e.operands[0], dem, depth + 1);
+        return simplifyDemandedBits(function, e.operands[0], dem, depth + 1, kbCache);
       }
-      const analysis::KnownBits kbL = analysis::computeKnownBits(function, e.operands[0], 6);
+      const analysis::KnownBits kbL =
+          analysis::computeKnownBits(function, e.operands[0], 6, kbCache);
       if ((kbL.zero & dem) == dem) {
-        return simplifyDemandedBits(function, e.operands[1], dem, depth + 1);
+        return simplifyDemandedBits(function, e.operands[1], dem, depth + 1, kbCache);
       }
-      const il::ExprId nextL = simplifyDemandedBits(function, e.operands[0], dem, depth + 1);
-      const il::ExprId nextR = simplifyDemandedBits(function, e.operands[1], dem, depth + 1);
+      const il::ExprId nextL =
+          simplifyDemandedBits(function, e.operands[0], dem, depth + 1, kbCache);
+      const il::ExprId nextR =
+          simplifyDemandedBits(function, e.operands[1], dem, depth + 1, kbCache);
       if (nextL != e.operands[0] || nextR != e.operands[1]) {
         return function.binary(il::ExprOp::Xor, nextL, nextR);
       }
@@ -164,7 +188,7 @@ il::ExprId simplifyDemandedBits(il::Function& function, il::ExprId id, uint64_t 
           return function.constant(e.type, 0);
         }
         const il::ExprId nextLhs =
-            simplifyDemandedBits(function, e.operands[0], dem >> k, depth + 1);
+            simplifyDemandedBits(function, e.operands[0], dem >> k, depth + 1, kbCache);
         if (nextLhs != e.operands[0]) {
           return function.binary(il::ExprOp::Shl, nextLhs, e.operands[1]);
         }
@@ -178,7 +202,7 @@ il::ExprId simplifyDemandedBits(il::Function& function, il::ExprId id, uint64_t 
           return function.constant(e.type, 0);
         }
         const il::ExprId nextLhs =
-            simplifyDemandedBits(function, e.operands[0], (dem << k) & full, depth + 1);
+            simplifyDemandedBits(function, e.operands[0], (dem << k) & full, depth + 1, kbCache);
         if (nextLhs != e.operands[0]) {
           return function.binary(il::ExprOp::ShrU, nextLhs, e.operands[1]);
         }
@@ -197,9 +221,9 @@ il::ExprId simplifyDemandedBits(il::Function& function, il::ExprId id, uint64_t 
         if (topBits <= bits / 2) {
           const uint64_t lowDem = widthMask(topBits);
           const il::ExprId nextL =
-              simplifyDemandedBits(function, e.operands[0], lowDem, depth + 1);
+              simplifyDemandedBits(function, e.operands[0], lowDem, depth + 1, kbCache);
           const il::ExprId nextR =
-              simplifyDemandedBits(function, e.operands[1], lowDem, depth + 1);
+              simplifyDemandedBits(function, e.operands[1], lowDem, depth + 1, kbCache);
           if (nextL != e.operands[0] || nextR != e.operands[1]) {
             return function.binary(e.op, nextL, nextR);
           }

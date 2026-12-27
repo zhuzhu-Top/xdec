@@ -378,18 +378,18 @@ bool collectPoly2Leaves(const il::Function& fn, il::ExprId id, Poly2Context& ctx
 /// out the top `k` bits.
 }  // namespace
 
-il::ExprId simplifyPoly2Mba(il::Function& function, il::ExprId id) {
+il::ExprId simplifyPoly2MbaMod(il::Function& function, il::ExprId id, unsigned modBits) {
   if (!isMbaCandidateRoot(function, id)) {
     return id;
   }
   const il::Type ty = function.expr(id).type;
-  if (ty.bits() == 1) {
+  if (ty.bits() == 1 || modBits == 0 || modBits > ty.bits()) {
     return id;
   }
 
   Poly2Context ctx;
   ctx.type = ty;
-  ctx.bits = ty.bits();
+  ctx.bits = modBits;
   std::unordered_set<uint64_t> linSeen;
   std::unordered_set<uint32_t> polySeen;
   if (!collectPoly2Leaves(function, id, ctx, linSeen, polySeen) || ctx.overflow ||
@@ -408,9 +408,24 @@ il::ExprId simplifyPoly2Mba(il::Function& function, il::ExprId id) {
   }
 
   std::unordered_map<uint32_t, Poly2Rep> memo;
-  const Poly2Rep rep = expandPoly2(function, id, ctx, memo);
+  Poly2Rep rep = expandPoly2(function, id, ctx, memo);
   const unsigned k = static_cast<unsigned>(ctx.leaves.size());
   const unsigned basisSize = 1u << k;
+
+  // In Z_2 (modBits == 1), integer multiplication of bitwise conjunctions
+  // collapses to bitwise AND: B_s * B_t == B_{s | t} (mod 2).
+  if (ctx.bits == 1 && !rep.isLinearOnly) {
+    for (unsigned s = 1; s < basisSize; ++s) {
+      for (unsigned t = s; t < basisSize; ++t) {
+        const uint64_t c = rep.quad[s][t] & 1ULL;
+        if (c != 0) {
+          rep.lin[s | t] = (rep.lin[s | t] + c) & 1ULL;
+          rep.quad[s][t] = 0;
+        }
+      }
+    }
+    rep.isLinearOnly = true;
+  }
 
   // Collect surviving quadratic monomials `quad[s][t] * B_s * B_t`.
   std::vector<WeightedTerm> quadTerms;
@@ -434,8 +449,8 @@ il::ExprId simplifyPoly2Mba(il::Function& function, il::ExprId id) {
   std::array<uint64_t, kMaxLinearRows> linVals{};
   bool hasLinearPart = false;
   for (unsigned s = 0; s < basisSize; ++s) {
-    linVals[s] = rep.lin[s];
-    if (s > 0 && rep.lin[s] != 0) {
+    linVals[s] = modWidth(rep.lin[s], ctx.bits);
+    if (s > 0 && linVals[s] != 0) {
       hasLinearPart = true;
     }
   }
@@ -443,8 +458,12 @@ il::ExprId simplifyPoly2Mba(il::Function& function, il::ExprId id) {
 
   SynthExpr cand;
   if (quadTerms.empty()) {
-    mobiusForward(linVals.data(), k, ctx.bits);
-    cand = synthesizeFromTruthTable(function, ty, ctx.leaves, linVals);
+    if (!hasLinearPart) {
+      cand = {function.constant(ty, c0), 0};
+    } else {
+      mobiusForward(linVals.data(), k, ctx.bits);
+      cand = synthesizeFromTruthTable(function, ty, ctx.leaves, linVals);
+    }
   } else if (!hasLinearPart) {
     cand = assembleLinearSum(function, ty, c0, quadTerms);
   } else {
@@ -462,6 +481,10 @@ il::ExprId simplifyPoly2Mba(il::Function& function, il::ExprId id) {
     return cand.expr;
   }
   return id;
+}
+
+il::ExprId simplifyPoly2Mba(il::Function& function, il::ExprId id) {
+  return simplifyPoly2MbaMod(function, id, function.expr(id).type.bits());
 }
 
 

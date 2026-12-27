@@ -66,11 +66,21 @@ class StackEscapeMap {
   [[nodiscard]] static StackEscapeMap compute(const il::Function& function,
                                                const StackFrame& frame);
 
+  /// Conservative whole-function query: true if `delta` falls inside any
+  /// escaped region OR an unbounded dynamic sp-derived pointer reached an
+  /// escape sink anywhere in the function.
   [[nodiscard]] bool isEscaped(int64_t delta) const;
+  /// Concrete-region query only (ignores `hasUnboundedEscape()`): for
+  /// flow-sensitive analyses (`StackProp`, `ImageEval`) that track dynamic
+  /// sp escapes per CFG block independently.
+  [[nodiscard]] bool isEscapedInRegion(int64_t delta) const;
+  [[nodiscard]] bool overlapsRegion(int64_t delta, uint64_t size) const;
+  [[nodiscard]] bool hasUnboundedEscape() const noexcept { return hasUnboundedEscape_; }
   [[nodiscard]] const std::vector<StackEscapeRegion>& regions() const { return regions_; }
 
  private:
   std::vector<StackEscapeRegion> regions_;
+  bool hasUnboundedEscape_ = false;
 };
 
 }  // namespace xdec::analysis

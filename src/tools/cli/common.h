@@ -56,6 +56,26 @@ void printError(std::format_string<Args...> fmt, Args&&... args) {
 /// Parses a decimal or 0x-prefixed hexadecimal integer.
 bool parseNumber(std::string_view text, uint64_t& out);
 
+/// Strips an optional UTF-8 BOM (`\xEF\xBB\xBF`) so PowerShell-written UTF-8
+/// scripts work seamlessly.
+[[nodiscard]] std::string_view stripUtf8Bom(std::string_view text) noexcept;
+
+/// Reads all of `std::cin` as UTF-8 text (stripping any leading UTF-8 BOM).
+[[nodiscard]] std::string readStdinUtf8();
+
+/// Reads a script file in binary mode (stripping any leading UTF-8 BOM).
+[[nodiscard]] bool readScriptFileUtf8(std::string_view path, std::string& out);
+
+/// High-level input format classification used by CLI commands and `open_target`.
+enum class TargetKind : uint8_t {
+  NativeImage,  // ELF, Mach-O, dyld shared cache
+  ApkOrDex,     // Android APK or DEX
+  Wasm,         // WebAssembly (.wasm or `\0asm` magic)
+};
+
+/// Classifies `path` by extension and leading magic bytes (e.g., `\0asm`).
+[[nodiscard]] TargetKind detectTargetKind(std::string_view path) noexcept;
+
 /// Prints the diagnostic and returns the exit code for it: 130 for a
 /// cancelled run, 124 for a timed-out one, 1 otherwise.
 int reportError(const xdec::Diag& diag);

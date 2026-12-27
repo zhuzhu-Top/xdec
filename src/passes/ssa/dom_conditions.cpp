@@ -12,6 +12,7 @@
 #include "xdec/analysis/known_bits.h"
 #include "xdec/analysis/predicate.h"
 #include "xdec/il/function.h"
+#include "xdec/obs/job.h"
 
 namespace xdec::passes {
 
@@ -39,18 +40,9 @@ namespace xdec::passes {
       memo[id.index()] = id;
       return id;
     }
-    if (e.type.isScalarInteger() && e.type.bits() > 0 && e.type.bits() <= 64) {
-      if (const auto cval =
-              analysis::tryFoldSmallDomainConstant(function, id, 8, 96, &kbCache)) {
-        const il::ExprId c = function.constant(e.type, *cval);
-        if (id.index() >= memo.size()) {
-          memo.resize(std::max<std::size_t>(function.exprCount(),
-                                            static_cast<std::size_t>(id.index()) + 1));
-        }
-        memo[id.index()] = c;
-        return c;
-      }
-    }
+    // Children first: a top-down fold attempt on an unreduced MBA DAG pays the
+    // full cut-construction cost on every ancestor. Bottom-up lets leaves fail
+    // instantly and only probes nodes whose children have already been reduced.
     il::ExprId kids[3]{};
     bool anyChildChanged = false;
     for (unsigned i = 0; i < e.operandCount; ++i) {
@@ -89,6 +81,14 @@ namespace xdec::passes {
         rebuilt = function.select(kids[0], kids[1], kids[2]);
       }
     }
+    const il::Expr rebuiltExpr = function.expr(rebuilt);
+    if (rebuiltExpr.type.isScalarInteger() && rebuiltExpr.type.bits() > 0 &&
+        rebuiltExpr.type.bits() <= 64 && rebuiltExpr.operandCount > 0) {
+      if (const auto cval =
+              analysis::tryFoldSmallDomainConstant(function, rebuilt, 8, 96, &kbCache)) {
+        rebuilt = function.constant(rebuiltExpr.type, *cval);
+      }
+    }
     if (id.index() >= memo.size()) {
       memo.resize(std::max<std::size_t>(function.exprCount(),
                                         static_cast<std::size_t>(id.index()) + 1));
@@ -99,8 +99,12 @@ namespace xdec::passes {
 
   bool changed = false;
   std::vector<il::ExprId> rewritten;
+  unsigned opsVisited = 0;
   for (const il::BlockId blockId : function.blockHandles()) {
     for (const il::OpId opId : function.block(blockId).ops) {
+      if ((++opsVisited & 0x3ffu) == 0) {
+        obs::checkpoint("small-domain");
+      }
       const auto operands = function.operands(function.op(opId));
       if (operands.empty()) {
         continue;

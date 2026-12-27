@@ -127,6 +127,14 @@ inline constexpr PassId kPassLifter = 0;
 /// inter-function tail call.
 inline constexpr uint32_t kIndirectBranchFrameLive = 1u;
 
+/// Bit in `Op::payload` on `OpCode::IndirectBranch` indicating that the
+/// attached `targets` are a *guarded* speculative subset (e.g. initial bytes
+/// of a writable table or in-function entries of a shared RO table indexed by
+/// a mutable global), NOT a proven-complete set. Downstream passes MUST
+/// preserve the runtime target guard and emit an explicit fallback
+/// (`default:` / `else { __xdec_unimplemented(...); }`).
+inline constexpr uint32_t kIndirectBranchGuarded = 2u;
+
 /// A Return carries nothing, one value, or the members of a homogeneous float
 /// aggregate: up to four of one float type, each in its own register. The Call
 /// that receives such an aggregate has a float-vector result with one lane per

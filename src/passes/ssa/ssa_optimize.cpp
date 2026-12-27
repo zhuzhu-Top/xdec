@@ -138,15 +138,23 @@ class SsaProbeOptimize final : public pass::FunctionPass {
 
   Result<bool> run(pass::Context& context) override {
     il::Function& function = context.function();
-    bool changed = false;
-    changed |= subPhase("flags", [&] { return foldFlagConditions(function); });
-    changed |= subPhase("sccp", [&] {
+    LapClock clock;
+    const bool f = subPhase("flags", [&] { return foldFlagConditions(function); });
+    const int64_t fMs = clock.lap();
+    const bool s = subPhase("sccp", [&] {
       return runSccp(function, context.image(), &context.memoryFacts());
     });
-    changed |= subPhase("algebra", [&] { return simplifyAlgebra(function); });
-    changed |= subPhase("phis", [&] { return simplifyPhis(function); });
-    changed |= subPhase("dce", [&] { return ssaDce(function); });
-    return changed;
+    const int64_t sMs = clock.lap();
+    const bool a = subPhase("algebra", [&] { return simplifyAlgebraControlFlowCone(function); });
+    const int64_t aMs = clock.lap();
+    const bool p = subPhase("phis", [&] { return simplifyPhis(function); });
+    const int64_t pMs = clock.lap();
+    const bool d = subPhase("dce", [&] { return ssaDce(function); });
+    const int64_t dMs = clock.lap();
+    XDEC_LOG_DEBUG(optimizeLog(),
+                   "probe: flags {}ms, sccp {}ms, algebra {}ms, phis {}ms, dce {}ms, {} expr(s)",
+                   fMs, sMs, aMs, pMs, dMs, function.exprCount());
+    return f || s || a || p || d;
   }
 };
 

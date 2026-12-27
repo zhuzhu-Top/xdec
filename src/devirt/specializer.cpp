@@ -90,6 +90,30 @@ namespace {
   return std::nullopt;
 }
 
+/// Returns true when `blk` is a small side-effect-free relay/dispatch block
+/// (only `Nop`, `ReadReg`, `WriteReg`, `Branch`, `CondBranch`), safe to
+/// inline/thread directly through `Specializer` without projecting edge state
+/// or allocating empty trampoline blocks.
+[[nodiscard]] bool isPureRelayOrDispatchBlock(const il::Function& fn, il::BlockId blk) noexcept {
+  const il::Block& b = fn.block(blk);
+  if (b.ops.empty() || b.ops.size() > 8) {
+    return false;
+  }
+  for (const il::OpId oid : b.ops) {
+    switch (fn.op(oid).code) {
+      case il::OpCode::Nop:
+      case il::OpCode::ReadReg:
+      case il::OpCode::WriteReg:
+      case il::OpCode::Branch:
+      case il::OpCode::CondBranch:
+        break;
+      default:
+        return false;
+    }
+  }
+  return true;
+}
+
 struct NodeKey {
   uint32_t blockIdx = 0;
   std::string stateKey;
@@ -329,17 +353,25 @@ Result<std::unique_ptr<il::Function>> Specializer::run(const il::Function& input
     auto [curKey, state] = std::move(worklist.front());
     worklist.pop();
 
-    const il::BlockId srcId{curKey.blockIdx};
-    const il::Block& srcBlock = input.block(srcId);
     const il::BlockId outBlock = outBlocks.at(curKey);
 
-    std::unordered_map<uint32_t, il::ExprId> valueMap;
-    std::unordered_map<uint32_t, il::ExprId> exprMemo;
-    // Emit concrete entry state writes only if needed? No — only symbolic ops
-    // need ReadReg/WriteReg; known constants fold directly into expressions!
+    // Inline/thread through side-effect-free relay blocks (e.g. WASM block-result
+    // handoffs `write blk_1, C; br merge -> merge: write state, blk_1; br head`)
+    // and constant-folded binary dispatch trees without dropping temporary
+    // constants at `projectEdgeState` or emitting empty trampoline blocks.
+    il::BlockId curSrcId{curKey.blockIdx};
+    std::unordered_set<uint32_t> threadedBlocks;
+    threadedBlocks.insert(curSrcId.index());
 
-    bool terminated = false;
-    for (const il::OpId oid : srcBlock.ops) {
+    constexpr unsigned kMaxThreadHops = 64;
+    for (unsigned hop = 0; hop < kMaxThreadHops; ++hop) {
+      const il::Block& srcBlock = input.block(curSrcId);
+      std::unordered_map<uint32_t, il::ExprId> valueMap;
+      std::unordered_map<uint32_t, il::ExprId> exprMemo;
+      bool terminated = false;
+      bool threadedNext = false;
+
+      for (const il::OpId oid : srcBlock.ops) {
       const il::Op& op = input.op(oid);
       const auto operands = input.operands(op);
       switch (op.code) {
@@ -465,6 +497,13 @@ Result<std::unique_ptr<il::Function>> Specializer::run(const il::Function& input
         }
         case il::OpCode::Branch: {
           const il::BlockId tgt = input.targets(op)[0];
+          if (hop + 1 < kMaxThreadHops && isPureRelayOrDispatchBlock(input, tgt) &&
+              threadedBlocks.insert(tgt.index()).second) {
+            curSrcId = tgt;
+            threadedNext = true;
+            terminated = true;
+            break;
+          }
           const SpecializerState outState = projectEdgeState(state);
           const NodeKey nextKey{tgt.index(),
                                 computeKey(rf, options, input.block(tgt).va, outState)};
@@ -477,15 +516,23 @@ Result<std::unique_ptr<il::Function>> Specializer::run(const il::Function& input
           const il::ExprId cond =
               cloneAndFoldExpr(input, *outFn, operands[0], valueMap, exprMemo);
           const auto tgts = input.targets(op);
-          const SpecializerState outState = projectEdgeState(state);
           uint64_t c = 0;
           if (outFn->asConstant(cond, c)) {
             const il::BlockId chosen = (c & 1) != 0 ? tgts[0] : tgts[1];
+            if (hop + 1 < kMaxThreadHops && isPureRelayOrDispatchBlock(input, chosen) &&
+                threadedBlocks.insert(chosen.index()).second) {
+              curSrcId = chosen;
+              threadedNext = true;
+              terminated = true;
+              break;
+            }
+            const SpecializerState outState = projectEdgeState(state);
             const NodeKey nextKey{chosen.index(),
                                   computeKey(rf, options, input.block(chosen).va, outState)};
             const il::BlockId nextOut = getOrCreateOutBlock(nextKey, outState);
             outFn->appendBranch(outBlock, op.va, nextOut);
           } else {
+            const SpecializerState outState = projectEdgeState(state);
             const NodeKey tKey{tgts[0].index(),
                                computeKey(rf, options, input.block(tgts[0]).va, outState)};
             const NodeKey fKey{tgts[1].index(),
@@ -554,6 +601,10 @@ Result<std::unique_ptr<il::Function>> Specializer::run(const il::Function& input
       if (terminated) {
         break;
       }
+    }
+    if (!threadedNext) {
+      break;
+    }
     }
   }
 

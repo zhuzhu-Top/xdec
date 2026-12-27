@@ -22,6 +22,7 @@ pybind11_add_module(pyxdec MODULE
   bind_devirt.cpp
   bind_image.cpp
   bind_dex.cpp
+  bind_wasm.cpp
   bind_exec.cpp
   bind_help.cpp)
 set_target_properties(pyxdec PROPERTIES
@@ -45,6 +46,7 @@ target_link_libraries(pyxdec PRIVATE
   xdec_options
   xdec_decompile
   xdec_dex
+  xdec_wasm
   xdec_devirt
   xdec_analysis
   xdec_binary

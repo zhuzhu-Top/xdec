@@ -48,13 +48,15 @@ class JsEngine {
   [[nodiscard]] JsOpenResult openTarget(std::string_view path, std::string_view alias = {});
 
   /// Evaluates JavaScript source in the persistent global scope. Captures
-  /// `console.log`/`print` output plus the formatted trailing expression value.
+  /// `console.log`/`print` output (and, when `echoResult` is true for the
+  /// interactive REPL, formats the trailing expression value).
   /// When `timeoutMs > 0`, cancels both C++ `obs::Job` work and JS loops via
   /// QuickJS's native interrupt handler. If `externalCancel` becomes true
   /// before or during evaluation, cancels immediately.
   [[nodiscard]] JsEvalResult eval(std::string_view code, uint64_t timeoutMs = 20000,
                                   std::size_t maxOutputBytes = 32768,
-                                  const std::atomic<bool>* externalCancel = nullptr);
+                                  const std::atomic<bool>* externalCancel = nullptr,
+                                  bool echoResult = false);
 
   /// Requests cancellation of any currently running `eval()` or `runFile()`
   /// from another thread (e.g. MCP `notifications/cancelled`). Thread-safe.

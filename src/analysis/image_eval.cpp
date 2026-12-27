@@ -116,11 +116,107 @@ void ImageEval::ensureStackCache() {
   stackCache_.dominators = Dominators::compute(function_);
   stackCache_.escapes = StackEscapeMap::compute(function_, *stackCache_.frame);
 
+  // Collect all stack-slot stores first, and compute which local slots ever
+  // hold a stack-derived pointer so `checkExpr` soundly sees through
+  // `Store(localSlot, spPtr); Call(Load(localSlot))`.
+  std::unordered_set<int64_t> spHoldingSlots;
+  auto exprTouchedSpSlot = [&](il::ExprId root) -> bool {
+    if (spHoldingSlots.empty() || !root.valid()) {
+      return false;
+    }
+    std::vector<il::ExprId> work{root};
+    std::unordered_set<uint32_t> seen;
+    while (!work.empty() && seen.size() < 128) {
+      const il::ExprId id = work.back();
+      work.pop_back();
+      if (!id.valid() || !seen.insert(id.index()).second) {
+        continue;
+      }
+      const il::Expr& expr = function_.expr(id);
+      if (expr.type.isScalarInteger() && expr.type.bits() < 64) {
+        continue;
+      }
+      if (expr.op == il::ExprOp::Value) {
+        const il::ValueId vid{static_cast<uint32_t>(expr.immediate)};
+        if (function_.hasValue(vid) && function_.hasOp(function_.value(vid).definition)) {
+          const il::Op& def = function_.op(function_.value(vid).definition);
+          if (def.code == il::OpCode::Load) {
+            const auto ops = function_.operands(def);
+            if (!ops.empty()) {
+              const AddressInfo li = stackCache_.frame->classify(ops[0]);
+              if (li.kind == AddressKind::StackSlot && spHoldingSlots.contains(li.delta)) {
+                return true;
+              }
+            }
+          } else if (def.code == il::OpCode::Phi) {
+            for (const il::ExprId arm : function_.operands(def)) {
+              work.push_back(arm);
+            }
+          }
+        }
+        continue;
+      }
+      switch (expr.op) {
+        case il::ExprOp::Add:
+        case il::ExprOp::Sub:
+        case il::ExprOp::And:
+        case il::ExprOp::Or:
+        case il::ExprOp::ZExt:
+        case il::ExprOp::SExt:
+        case il::ExprOp::Bitcast:
+        case il::ExprOp::Select:
+          for (unsigned i = 0; i < expr.operandCount; ++i) {
+            work.push_back(expr.operands[i]);
+          }
+          break;
+        default:
+          break;
+      }
+    }
+    return false;
+  };
+
   for (const il::BlockId bid : stackCache_.dominators->rpo()) {
     const auto& ops = function_.block(bid).ops;
     for (std::size_t idx = 0; idx < ops.size(); ++idx) {
       const il::OpId oid = ops[idx];
       stackCache_.opIndexInBlock.emplace(oid.index(), idx);
+      const il::Op& op = function_.op(oid);
+      const auto operands = function_.operands(op);
+      if (op.code == il::OpCode::Store && operands.size() >= 2) {
+        const AddressInfo info = stackCache_.frame->classify(operands[0]);
+        const unsigned size = op.type.bits() / 8;
+        if (info.kind == AddressKind::StackSlot && size > 0) {
+          stackCache_.stores.push_back(
+              {bid, idx, operands[0], operands[1], info.delta, size});
+        }
+      }
+    }
+  }
+  for (unsigned iter = 0; iter < 6; ++iter) {
+    bool changed = false;
+    for (const auto& st : stackCache_.stores) {
+      if (spHoldingSlots.contains(st.delta)) {
+        continue;
+      }
+      const AddressInfo dInfo = stackCache_.frame->classify(st.data);
+      if (dInfo.kind == AddressKind::StackSlot ||
+          !stackCache_.frame->exactStackPhiDeltas(st.data).empty() ||
+          stackCache_.frame->lowerBoundedStackDelta(st.data).has_value() ||
+          stackCache_.frame->mayDeriveSpPointer(st.data) || exprTouchedSpSlot(st.data)) {
+        spHoldingSlots.insert(st.delta);
+        changed = true;
+      }
+    }
+    if (!changed) {
+      break;
+    }
+  }
+
+  for (const il::BlockId bid : stackCache_.dominators->rpo()) {
+    const auto& ops = function_.block(bid).ops;
+    for (std::size_t idx = 0; idx < ops.size(); ++idx) {
+      const il::OpId oid = ops[idx];
       const il::Op& op = function_.op(oid);
       const auto operands = function_.operands(op);
       const auto checkExpr = [&](il::ExprId e) {
@@ -135,7 +231,7 @@ void ImageEval::ensureStackCache() {
           if (it == stackCache_.blockMinDynDelta.end() || *lb < it->second) {
             stackCache_.blockMinDynDelta[bid.index()] = *lb;
           }
-        } else if (stackCache_.frame->mayDeriveSpPointer(e)) {
+        } else if (stackCache_.frame->mayDeriveSpPointer(e) || exprTouchedSpSlot(e)) {
           stackCache_.dynEscapeBlocks.insert(bid.index());
         }
       };
@@ -143,7 +239,8 @@ void ImageEval::ensureStackCache() {
         checkExpr(operands[0]);
         const AddressInfo dstInfo = stackCache_.frame->classify(operands[0]);
         const bool dstUnescapedStack =
-            dstInfo.kind == AddressKind::StackSlot && !stackCache_.escapes->isEscaped(dstInfo.delta);
+            dstInfo.kind == AddressKind::StackSlot &&
+            !stackCache_.escapes->isEscapedInRegion(dstInfo.delta);
         if (!dstUnescapedStack && operands.size() >= 2 &&
             function_.expr(operands[1]).type.bits() == 64) {
           checkExpr(operands[1]);
@@ -153,14 +250,6 @@ void ImageEval::ensureStackCache() {
           if (function_.expr(operands[i]).type.bits() == 64) {
             checkExpr(operands[i]);
           }
-        }
-      }
-      if (op.code == il::OpCode::Store && operands.size() >= 2) {
-        const AddressInfo info = stackCache_.frame->classify(operands[0]);
-        const unsigned size = op.type.bits() / 8;
-        if (info.kind == AddressKind::StackSlot && size > 0) {
-          stackCache_.stores.push_back(
-              {bid, idx, operands[0], operands[1], info.delta, size});
         }
       }
     }

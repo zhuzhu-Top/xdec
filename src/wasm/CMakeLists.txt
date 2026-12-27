@@ -1,7 +1,12 @@
 xdec_add_library(xdec_wasm
   SOURCES
     wasm_lift.cpp
+    wasm_pipeline.cpp
   DEPS
     xdec_analysis
+    xdec_decompile
+    xdec_devirt
     xdec_il
-    xdec_support)
+    xdec_passes
+    xdec_support
+    xdec_types)

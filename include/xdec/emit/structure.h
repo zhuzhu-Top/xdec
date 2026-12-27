@@ -149,6 +149,11 @@ struct Stmt {
   /// replaces had none, which is why `alwaysLeaves` still treats it as able to
   /// fall through.
   bool addressCases = false;  // Switch, chain mode
+  /// Switch: true when built from a `kIndirectBranchGuarded` speculative
+  /// dispatch. `ast_lower` emits an explicit `else` / `default:` fallback with
+  /// `__xdec_unimplemented(guardedNote)` so runtime semantics remain exact.
+  bool guarded = false;
+  std::string guardedNote;
   /// The dispatcher block each case edge leaves from (chain mode, parallel
   /// to cases): phi edge assignments print from there.
   std::vector<il::BlockId> casePreds;  // Switch, chain mode

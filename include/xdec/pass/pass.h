@@ -48,6 +48,10 @@ namespace xdec::devirt {
 class MemoryRegionMap;
 }  // namespace xdec::devirt
 
+namespace xdec::passes {
+struct KeyedBaseCache;
+}  // namespace xdec::passes
+
 namespace xdec::pass {
 
 /// What the image's symbol table says starts at an address.
@@ -79,6 +83,9 @@ struct Discovery {
   uint64_t branch = 0;
   std::vector<uint64_t> targets;
   std::vector<uint64_t> missing;
+  /// True when `targets` is a guarded speculative subset (not proven-complete);
+  /// the driver carries `il::kIndirectBranchGuarded` onto the branch terminator.
+  bool guarded = false;
 };
 
 class Pass;
@@ -236,6 +243,25 @@ class Context {
   void setSealUnresolvedBranches(bool seal) noexcept { seal_ = seal; }
   [[nodiscard]] bool sealUnresolvedBranches() const noexcept { return seal_; }
 
+  /// Permits guarded speculative dispatch (`kIndirectBranchGuarded`) when all
+  /// proven-complete resolution sources return empty (typically enabled when
+  /// sealing unresolved branches is allowed).
+  void setAllowGuardedDispatch(bool allow) noexcept { allowGuardedDispatch_ = allow; }
+  [[nodiscard]] bool allowGuardedDispatch() const noexcept { return allowGuardedDispatch_; }
+
+  /// Optional enclosing function extent `[start, end)` (e.g. from
+  /// `LC_FUNCTION_STARTS` / symbol size) used to filter shared-table guarded
+  /// candidates to the current function.
+  void setFunctionExtent(uint64_t start, uint64_t end) noexcept {
+    functionStart_ = start;
+    functionEnd_ = end;
+  }
+  [[nodiscard]] uint64_t functionStart() const noexcept { return functionStart_; }
+  [[nodiscard]] uint64_t functionEnd() const noexcept { return functionEnd_; }
+
+  void setKeyedBaseCache(passes::KeyedBaseCache* cache) noexcept { keyedBaseCache_ = cache; }
+  [[nodiscard]] passes::KeyedBaseCache* keyedBaseCache() const noexcept { return keyedBaseCache_; }
+
   /// Out-channel for passes that find code the lifter never reached: an
   /// indirect target with no block is a discovery, and the orchestrating
   /// driver (decompile/driver.h) listens here to lift it on demand. Passes
@@ -257,6 +283,10 @@ class Context {
   const types::SyscallTable* syscalls_ = nullptr;
   NameAt names_;
   bool seal_ = false;
+  bool allowGuardedDispatch_ = false;
+  uint64_t functionStart_ = 0;
+  uint64_t functionEnd_ = 0;
+  passes::KeyedBaseCache* keyedBaseCache_ = nullptr;
   std::function<void(const Discovery&)> discoverySink_;
   const analysis::EntryRegFacts* entryRegs_ = nullptr;
   const analysis::CallSiteFacts* callSiteFacts_ = nullptr;

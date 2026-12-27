@@ -90,9 +90,11 @@ class ResolveIndirect final : public pass::FunctionPass {
     static constexpr analysis::PathExploreOptions kDefaultPathExplore;
     analysis::PathExplorer pathExplorer(
         function, *image, context.entryRegFacts(),
-        pathExploreOptions != nullptr ? *pathExploreOptions : kDefaultPathExplore);
+        pathExploreOptions != nullptr ? *pathExploreOptions : kDefaultPathExplore,
+        context.memoryFacts().immutable);
 
     bool changed = false;
+    bool anyBranchProgress = false;
     bool anyDiscovery = false;
     std::vector<std::pair<il::BlockId, il::OpId>> deferredFallback;
     for (const il::BlockId blockId : function.blockHandles()) {
@@ -139,9 +141,16 @@ class ResolveIndirect final : public pass::FunctionPass {
                 fresh = valueSetCandidates(context, *image, eval, ops[0]);
               } else if (targetVs.isTop() && dominators.reachable(blockId)) {
                 fresh = pathEvalCandidates(pathExplorer, terminator.va);
+                if (!fresh.empty() && pathExplorer.usedWritableMemory(terminator.va) &&
+                    !context.allowGuardedDispatch()) {
+                  fresh.clear();
+                }
               }
             }
             if (!fresh.empty()) {
+              const bool widenedGuarded =
+                  (terminator.payload & il::kIndirectBranchGuarded) != 0 ||
+                  pathExplorer.usedWritableMemory(terminator.va);
               std::set<uint64_t> mergedVas;
               for (const il::BlockId eb : existing) {
                 mergedVas.insert(function.block(eb).va);
@@ -160,8 +169,8 @@ class ResolveIndirect final : public pass::FunctionPass {
                 std::vector<uint64_t> allTargets(mergedVas.begin(), mergedVas.end());
                 if (!missing.empty()) {
                   anyDiscovery = true;
-                  context.reportDiscovery(
-                      pass::Discovery{terminator.va, std::move(allTargets), std::move(missing)});
+                  context.reportDiscovery(pass::Discovery{
+                      terminator.va, std::move(allTargets), std::move(missing), widenedGuarded});
                 } else {
                   std::vector<il::BlockId> blocks;
                   blocks.reserve(allTargets.size());
@@ -169,21 +178,12 @@ class ResolveIndirect final : public pass::FunctionPass {
                     blocks.push_back(function.blockAt(va));
                   }
                   function.setTargets(terminatorId, std::move(blocks));
+                  if (widenedGuarded) {
+                    function.op(terminatorId).payload |= il::kIndirectBranchGuarded;
+                  }
                   changed = true;
                 }
               }
-            }
-          }
-          // Re-materialize a uniquely proven keyed-base constant lost across a
-          // fresh re-lift so downstream blocks (newly discovered on this settle
-          // round) and final sealing both see the folded table addresses.
-          if (dominators.reachable(blockId) &&
-              !analysis::matchJumpTable(function, ops[0], singleValue(eval)).has_value() &&
-              eval.eval(ops[0]).isTop()) {
-            const auto skipNone = [](uint64_t) { return false; };
-            if (!keyedBaseCandidates(context, *image, eval, dominators, blockId, ops[0], skipNone)
-                     .empty()) {
-              changed = true;
             }
           }
         }
@@ -193,30 +193,42 @@ class ResolveIndirect final : public pass::FunctionPass {
       XDEC_SPAN(branchSpan, "resolve", "branch", "va", obs::hex(terminator.va));
       resolveAttempts().add();
       bool discoveredThis = false;
-      const bool resolved = resolveOne(context, *image, eval, dominators, pathExplorer, blockId,
-                                       terminatorId, /*allowExpensiveFallback=*/false,
-                                       discoveredThis);
+      const bool resolved = resolveOne(context, *image, eval, /*initialEval=*/nullptr, dominators,
+                                       pathExplorer, blockId, terminatorId,
+                                       /*allowExpensiveFallback=*/false, discoveredThis);
       branchSpan.set("resolved", resolved);
       if (resolved) {
         resolveResolved().add();
+        anyBranchProgress = true;
       }
       changed |= resolved;
       anyDiscovery |= discoveredThis;
+      if (discoveredThis) {
+        anyBranchProgress = true;
+      }
       if (!resolved && !discoveredThis && dominators.reachable(blockId)) {
         deferredFallback.emplace_back(blockId, terminatorId);
       }
     }
-    // Phase 2: invoke expensive path-sensitive / keyed-base fallbacks ONLY when
-    // fast local/value-set resolution made no progress (or during final sealing),
-    // avoiding multi-second PathExplorer walks on early settle rounds where fast
-    // sources already resolve hundreds of branches.
+    // Phase 2: invoke expensive path-sensitive / keyed-base / guarded fallbacks
+    // ONLY when fast local/value-set resolution resolved or discovered nothing
+    // on unresolved branches (or during final sealing). Re-materializing a
+    // keyed base on an already-resolved branch (`changed` without
+    // `anyBranchProgress`) must NOT starve Phase 2 for downstream unresolved
+    // branches.
     if (!deferredFallback.empty() &&
-        ((!changed && !anyDiscovery) || context.sealUnresolvedBranches())) {
+        (!anyBranchProgress || context.sealUnresolvedBranches())) {
+      std::optional<analysis::ImageEval> initialEval;
+      if (context.allowGuardedDispatch()) {
+        initialEval.emplace(function, *image, context.entryRegFacts(),
+                            /*immutable=*/ImmutableMemoryTest{}, context.callSiteFacts());
+      }
       for (const auto& [blockId, terminatorId] : deferredFallback) {
         bool discoveredThis = false;
-        const bool resolved = resolveOne(context, *image, eval, dominators, pathExplorer, blockId,
-                                         terminatorId, /*allowExpensiveFallback=*/true,
-                                         discoveredThis);
+        const bool resolved = resolveOne(context, *image, eval,
+                                         initialEval ? &*initialEval : nullptr, dominators,
+                                         pathExplorer, blockId, terminatorId,
+                                         /*allowExpensiveFallback=*/true, discoveredThis);
         if (resolved) {
           resolveResolved().add();
         }
@@ -394,7 +406,8 @@ class ResolveIndirect final : public pass::FunctionPass {
   /// candidate must land on an existing block, or the branch keeps its
   /// unresolved state and every missing address is reported for the driver.
   static bool resolveOne(pass::Context& context, const ByteReader& image,
-                         analysis::ImageEval& eval, const analysis::Dominators& dominators,
+                         analysis::ImageEval& eval, analysis::ImageEval* initialEval,
+                         const analysis::Dominators& dominators,
                          analysis::PathExplorer& pathExplorer, il::BlockId blockId,
                          il::OpId terminatorId, bool allowExpensiveFallback,
                          bool& reportedDiscovery) {
@@ -489,14 +502,30 @@ class ResolveIndirect final : public pass::FunctionPass {
         }
       }
     }
+    bool guardedSpeculative = false;
     if (allowExpensiveFallback && candidates.empty() && dominators.reachable(blockId)) {
       candidates = pathEvalCandidates(pathExplorer, branchVa);
       std::erase_if(candidates, skipsOwnTableRead);
+      if (!candidates.empty() && pathExplorer.usedWritableMemory(branchVa)) {
+        if (context.allowGuardedDispatch()) {
+          guardedSpeculative = true;
+        } else {
+          // Strict mode refuses targets derived from writable image bytes.
+          candidates.clear();
+        }
+      }
     }
     if (allowExpensiveFallback && candidates.empty() && dominators.reachable(blockId)) {
       XDEC_SPAN(span, "resolve", "keyed-base");
       candidates = keyedBaseCandidates(context, image, eval, dominators, blockId, operands[0],
                                        skipsOwnTableRead);
+    }
+    if (allowExpensiveFallback && candidates.empty() && dominators.reachable(blockId) &&
+        context.allowGuardedDispatch() && initialEval != nullptr) {
+      XDEC_SPAN(span, "resolve", "guarded-speculative");
+      candidates = guardedSpeculativeCandidates(context, image, *initialEval, dominators, blockId,
+                                                operands[0], skipsOwnTableRead);
+      guardedSpeculative = !candidates.empty();
     }
 
     if (candidates.empty()) {
@@ -530,19 +559,24 @@ class ResolveIndirect final : public pass::FunctionPass {
       // once those blocks exist -- proved here, on evidence that will not be
       // available there (see pass::Discovery).
       XDEC_LOG_DEBUG(resolveLog(),
-                     "{:#x}: {} candidate(s) ({} from a table), {} not yet lifted, "
+                     "{:#x}: {} candidate(s) ({} from a table{}), {} not yet lifted, "
                      "first {:#x}",
-                     branchVa, candidates.size(), fromTable, missing.size(),
+                     branchVa, candidates.size(), fromTable,
+                     guardedSpeculative ? ", guarded" : "", missing.size(),
                      missing.front());
       reportedDiscovery = true;
       context.reportDiscovery(pass::Discovery{.branch = branchVa,
                                               .targets = std::move(candidates),
-                                              .missing = std::move(missing)});
+                                              .missing = std::move(missing),
+                                              .guarded = guardedSpeculative});
       return false;
     }
-    XDEC_LOG_TRACE(resolveLog(), "{:#x}: resolved to {} target(s)", branchVa,
-                   blocks.size());
+    XDEC_LOG_TRACE(resolveLog(), "{:#x}: resolved to {} target(s){}", branchVa,
+                   blocks.size(), guardedSpeculative ? " (guarded)" : "");
     function.setTargets(terminatorId, blocks);
+    if (guardedSpeculative) {
+      function.op(terminatorId).payload |= il::kIndirectBranchGuarded;
+    }
     // The branch goes to blocks in this function, so the argument snapshot SSA
     // construction left on it (in case it was a tail call -- see
     // recover-tailcall) is answered and gone. Dropping it is not tidiness: kept,
@@ -563,6 +597,48 @@ class ResolveIndirect final : public pass::FunctionPass {
 
 std::unique_ptr<pass::Pass> makeResolveIndirectPass() {
   return std::make_unique<ResolveIndirect>();
+}
+
+bool materializeResolvedKeyedBases(pass::Context& context) {
+  const ByteReader* image = context.image();
+  if (image == nullptr) {
+    return false;
+  }
+  KeyedBaseCache* kbCache = context.keyedBaseCache();
+  il::Function& function = context.function();
+  analysis::ImageEval eval(function, *image, context.entryRegFacts(),
+                           context.memoryFacts().immutable, context.callSiteFacts());
+  const analysis::Dominators dominators = analysis::Dominators::compute(function);
+  const auto skipNone = [](uint64_t) { return false; };
+  bool changed = false;
+  for (const il::BlockId blockId : function.blockHandles()) {
+    const il::Block& block = function.block(blockId);
+    if (block.ops.empty() || !dominators.reachable(blockId)) {
+      continue;
+    }
+    const il::Op& terminator = function.op(block.ops.back());
+    if (terminator.code != il::OpCode::IndirectBranch ||
+        function.targets(terminator).empty()) {
+      continue;
+    }
+    if (kbCache != nullptr && kbCache->noKeyedBaseBranches.contains(terminator.va)) {
+      continue;
+    }
+    const auto ops = function.operands(terminator);
+    if (ops.empty()) {
+      continue;
+    }
+    if (!analysis::matchJumpTable(function, ops[0], singleValue(eval)).has_value() &&
+        eval.eval(ops[0]).isTop()) {
+      if (!keyedBaseCandidates(context, *image, eval, dominators, blockId, ops[0], skipNone)
+               .empty()) {
+        changed = true;
+      } else if (kbCache != nullptr) {
+        kbCache->noKeyedBaseBranches.insert(terminator.va);
+      }
+    }
+  }
+  return changed;
 }
 
 }  // namespace xdec::passes

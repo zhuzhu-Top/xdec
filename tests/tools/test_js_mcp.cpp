@@ -17,6 +17,7 @@
 #include <vector>
 
 #include "tools/cli/cmd_daemon.h"
+#include "tools/cli/common.h"
 #include "tools/cli/js_engine.h"
 
 using xdec::cli::JsEngine;
@@ -104,7 +105,7 @@ TEST_CASE("JsEngine catches native errors and infinite recursion in try/catch",
     } catch (e) {
       caught = e.name + ": " + e.message;
     }
-    caught;
+    console.log(caught);
   )JS");
   INFO(rec.error);
   REQUIRE(rec.ok);
@@ -118,7 +119,7 @@ TEST_CASE("JsEngine catches native errors and infinite recursion in try/catch",
     } catch (e) {
       msg = e.name + ": " + e.message;
     }
-    msg;
+    console.log(msg);
   )JS");
   INFO(z.error);
   REQUIRE(z.ok);
@@ -177,7 +178,7 @@ TEST_CASE("JsEngine decompile errors are catchable and exec rejects malformed in
     } catch (e) {
       caught = String(e);
     }
-    caught;
+    console.log(caught);
   )JS");
   INFO(unmapped.error);
   REQUIRE(unmapped.ok);
@@ -201,7 +202,7 @@ TEST_CASE("JsEngine decompile errors are catchable and exec rejects malformed in
     var badReg = mustThrow(() => out.exec({ regs: { does_not_exist: 7 } }));
     var badMemAddr = mustThrow(() => out.exec({ mem: { "not_an_addr": new Uint8Array([1]) } }));
     var badMemVal = mustThrow(() => out.exec({ mem: { "0x100000": "not_bytes" } }));
-    JSON.stringify({ badArg, badReg, badMemAddr, badMemVal });
+    console.log(JSON.stringify({ badArg, badReg, badMemAddr, badMemVal }));
   )JS");
   INFO(execChecks.error);
   REQUIRE(execChecks.ok);
@@ -407,7 +408,7 @@ TEST_CASE("Mach-O functionAt/sectionAt/resolve_enclosing, scoped xrefs, and zero
     var badSecErr = "";
     try { img.strings("x", { section: "__nonexistent" }); }
     catch (e) { badSecErr = String(e); }
-    JSON.stringify({
+    console.log(JSON.stringify({
       sec_name: sec ? sec.name : null,
       sec_code: sec ? sec.code : null,
       bad_sec: badSec,
@@ -424,7 +425,7 @@ TEST_CASE("Mach-O functionAt/sectionAt/resolve_enclosing, scoped xrefs, and zero
       xref0_func: xrefs.length > 0 ? xrefs[0].func_name : null,
       badRangeErr: badRangeErr.indexOf("strictly greater") !== -1,
       badSecErr: badSecErr.indexOf("__nonexistent") !== -1,
-    });
+    }));
   )JS");
   INFO(res.error);
   REQUIRE(res.ok);
@@ -474,10 +475,10 @@ TEST_CASE("JsEngine xrefs fails fast on unscoped >64 MiB code and succeeds when 
     var unscopedErr = "";
     try { img.xrefs(0x1000); } catch (e) { unscopedErr = String(e); }
     var scoped = img.xrefs(0x1000, { start: 0x1000, end: 0x1020, limit: 5 });
-    JSON.stringify({
+    console.log(JSON.stringify({
       failedFast: unscopedErr.indexOf("64 MiB") !== -1,
       scopedIsArray: Array.isArray(scoped),
-    });
+    }));
   )JS");
   INFO(res.error);
   REQUIRE(res.ok);
@@ -499,10 +500,14 @@ TEST_CASE("JsEngine timeout preserves partial output and keeps persistent sessio
   CHECK(timed.output.find("partial_before_timeout") != std::string::npos);
   CHECK(timed.error.find("TimeoutError") != std::string::npos);
 
-  const JsEvalResult after = engine.eval("keep + 1");
+  const JsEvalResult after = engine.eval("console.log(keep + 1)");
   INFO(after.error);
   REQUIRE(after.ok);
   CHECK(after.output.find("42") != std::string::npos);
+  // Trailing expression without `console.log` produces no output under script semantics.
+  const JsEvalResult silent = engine.eval("keep + 2");
+  REQUIRE(silent.ok);
+  CHECK(silent.output.empty());
 }
 
 TEST_CASE("JsEngine out.exec seeds default scratch stack for stack-frame prologues",
@@ -534,7 +539,7 @@ TEST_CASE("JsEngine out.exec seeds default scratch stack for stack-frame prologu
   const JsEvalResult res = engine.eval(R"JS(
     var out = img.decompile(0x1000);
     var r = out.exec({ args: [19, 23] });
-    JSON.stringify({ stop: r.stop, ret: Number(r.ret) });
+    console.log(JSON.stringify({ stop: r.stop, ret: Number(r.ret) }));
   )JS");
   INFO(res.error);
   REQUIRE(res.ok);
@@ -573,7 +578,7 @@ TEST_CASE("JsEngine findBytes, unified functionAt/functions fields, max_blocks, 
     var loader = img.decompile(0x100000410);
     var ex = loader.exec({ args: [0x100000420] });
     var wpa = img.analyzeProgram([0x100000400], { max_functions: 16, max_depth: 3 });
-    JSON.stringify({
+    console.log(JSON.stringify({
       fAtMatch: fAt && fAt.va === fAt.start && fAt.va === 0x100000400,
       fListMatch: fList.length > 0 && fList[0].va === fList[0].start,
       hHexVa: hHex.length === 1 ? hex(hHex[0].va) : null,
@@ -582,7 +587,7 @@ TEST_CASE("JsEngine findBytes, unified functionAt/functions fields, max_blocks, 
       execStop: ex.stop,
       execRet: hex(ex.ret),
       wpaFuncs: wpa.function_count,
-    });
+    }));
   )JS");
   INFO(res.error);
   REQUIRE(res.ok);
@@ -623,7 +628,8 @@ TEST_CASE("Local session daemon persists state across CLI requests and handles c
 
   // 2. Read persistent variable in request 2
   REQUIRE(xdec::cli::sendDaemonRequest(
-      port, Value::object({{"op", Value("eval")}, {"code", Value("persisted + 2")}}), resp, err));
+      port, Value::object({{"op", Value("eval")}, {"code", Value("console.log(persisted + 2)")}}),
+      resp, err));
   CHECK(resp.boolAt("ok").value_or(false));
   CHECK(resp.stringAt("output").value_or("").find("42") != std::string::npos);
 
@@ -647,7 +653,8 @@ TEST_CASE("Local session daemon persists state across CLI requests and handles c
 
   // 4. Session remains alive and warm after cancel
   REQUIRE(xdec::cli::sendDaemonRequest(
-      port, Value::object({{"op", Value("eval")}, {"code", Value("persisted + 10")}}), resp, err));
+      port, Value::object({{"op", Value("eval")}, {"code", Value("console.log(persisted + 10)")}}),
+      resp, err));
   CHECK(resp.boolAt("ok").value_or(false));
   CHECK(resp.stringAt("output").value_or("").find("50") != std::string::npos);
 
@@ -656,4 +663,218 @@ TEST_CASE("Local session daemon persists state across CLI requests and handles c
       xdec::cli::sendDaemonRequest(port, Value::object({{"op", Value("shutdown")}}), resp, err));
   CHECK(resp.boolAt("ok").value_or(false));
   server.join();
+}
+
+TEST_CASE("CLI rejects removed inline -c/--b64 flags and strips UTF-8 BOM on script files",
+          "[tools][cli]") {
+  CHECK(xdec::cli::stripUtf8Bom("\xEF\xBB\xBF" "console.log(1)") == "console.log(1)");
+  CHECK(xdec::cli::stripUtf8Bom("console.log(1)") == "console.log(1)");
+
+  const std::string_view cArgv[] = {"-c", "console.log(1)"};
+  CHECK(xdec::cli::commandRun(cArgv) != 0);
+  const std::string_view b64Argv[] = {"--b64", "Y29uc29sZS5sb2coMSk="};
+  CHECK(xdec::cli::commandRun(b64Argv) != 0);
+
+  TempFile bomScript("xdec_test_bom.tmp");
+  {
+    std::ofstream out(bomScript.path, std::ios::binary);
+    out << "\xEF\xBB\xBF" << "console.log(1)";
+  }
+  std::string readBack;
+  REQUIRE(xdec::cli::readScriptFileUtf8(bomScript.path.string(), readBack));
+  CHECK(readBack == "console.log(1)");
+}
+
+TEST_CASE("JsEngine toolkit: sandboxEval, simplifyExpr, and createILBuilder",
+          "[tools][js][toolkit]") {
+  JsEngine engine;
+
+  // 1. Isolated sandboxEval: evaluates pure code, isolates host globals, enforces timeout.
+  const JsEvalResult sb = engine.eval(R"JS(
+    const r1 = xdec.sandboxEval('const tbl = ["hel", "lo"]; tbl[0] + tbl[1]');
+    if (!r1.ok || r1.value !== "hello") throw new Error("r1 failed: " + JSON.stringify(r1));
+
+    const rIso = xdec.sandboxEval('typeof fs === "undefined" && typeof xdec === "undefined"');
+    if (!rIso.ok || rIso.value !== true) throw new Error("isolation failed");
+
+    const rTimeout = xdec.sandboxEval('while (true) {}', { timeout_ms: 40 });
+    if (rTimeout.ok || !rTimeout.timed_out) throw new Error("timeout failed: " + JSON.stringify(rTimeout));
+
+    const rGlob = xdec.sandboxEval('base + 12', { globals: { base: 30 } });
+    if (!rGlob.ok || rGlob.value !== 42) throw new Error("globals failed: " + JSON.stringify(rGlob));
+    console.log("SANDBOX_OK");
+  )JS");
+  INFO(sb.error);
+  REQUIRE(sb.ok);
+  CHECK(sb.output.find("SANDBOX_OK") != std::string::npos);
+
+  // 2. simplifyExpr: exposes xdec's general algebra / Poly2 mod-2^k / KnownBits solver.
+  const JsEvalResult alg = engine.eval(R"JS(
+    const mba = xdec.simplifyExpr("(x ^ y) + 2 * (x & y)", { bits: 32 });
+    const poly2 = xdec.simplifyExpr("(((x + 5) * (x + 4)) & 1) != 0", { bits: 32 });
+    const subset = xdec.simplifyExpr("(x | 0x26f57f1b) <u x", { bits: 32 });
+    console.log(JSON.stringify({ mba, poly2, subset }));
+    if (mba.simplified !== "x + y" && mba.simplified !== "y + x") {
+      throw new Error("MBA failed: " + mba.simplified);
+    }
+    if (!poly2.is_const || poly2.value !== false) {
+      throw new Error("Poly2 failed: " + JSON.stringify(poly2));
+    }
+    if (!subset.is_const || subset.value !== false) {
+      throw new Error("Subset failed: " + JSON.stringify(subset));
+    }
+  )JS");
+  INFO(alg.error);
+  REQUIRE(alg.ok);
+
+  // 3. createILBuilder: JS lifts a custom flattened VMP directly into xdec IL,
+  //    runs Specializer to devirtualize, and verifies bit-exact eval.
+  const JsEvalResult ilRes = engine.eval(R"JS(
+    const b = xdec.createILBuilder({
+      name: "custom_vmp_fn",
+      params: ["p0", "p1"],
+      ret: "ret0",
+      regs: ["pc", "acc"],
+      bits: 32,
+    });
+    // Flattened state machine: pc=0 -> acc = (p0 ^ p1) + 2*(p0 & p1); pc=1
+    //                          pc=1 -> ret0 = acc ^ 0x55; return
+    const bEntry = b.block(0x1000);
+    const bDisp  = b.block(0x1010);
+    const bS0    = b.block(0x1020);
+    const bS1    = b.block(0x1030);
+
+    b.writeReg(bEntry, 0x1000, "pc", b.const(0, 32));
+    b.writeReg(bEntry, 0x1004, "acc", b.const(0, 32));
+    b.branch(bEntry, 0x1008, bDisp);
+
+    const pcVal = b.readReg(bDisp, 0x1010, "pc");
+    b.condBranch(bDisp, 0x1014, b.binary("eq", pcVal, b.const(0, 32)), bS0, bS1);
+
+    const x = b.readReg(bS0, 0x1020, "p0");
+    const y = b.readReg(bS0, 0x1022, "p1");
+    const mbaAdd = b.binary("add",
+      b.binary("xor", x, y),
+      b.binary("mul", b.const(2, 32), b.binary("and", x, y)));
+    b.writeReg(bS0, 0x1024, "acc", mbaAdd);
+    b.writeReg(bS0, 0x1028, "pc", b.const(1, 32));
+    b.branch(bS0, 0x102c, bDisp);
+
+    const accVal = b.readReg(bS1, 0x1030, "acc");
+    b.writeReg(bS1, 0x1034, "ret0", b.binary("xor", accVal, b.const(0x55, 32)));
+    b.ret(bS1, 0x1038);
+
+    const ev = b.eval([10, 32]);
+    if (ev.stop !== "return" || ev.return_value !== ((10 + 32) ^ 0x55)) {
+      throw new Error("eval mismatch: " + JSON.stringify(ev));
+    }
+    const spec = b.specialize({ state_regs: ["pc"] });
+    console.log(spec.c_text);
+    if (spec.c_text.includes("while") || spec.c_text.includes("switch")) {
+      throw new Error("expected flattening eliminated:\n" + spec.c_text);
+    }
+    if (!spec.c_text.includes("0x55")) {
+      throw new Error("expected xor 0x55 in decompiled output:\n" + spec.c_text);
+    }
+
+    // 4. Boundary safety checks: must throw catchable JS errors, never crash.
+    function mustThrow(fn) {
+      try { fn(); return false; } catch (_) { return true; }
+    }
+    const emptyB = xdec.createILBuilder({ name: "empty" });
+    const blk0 = emptyB.block(0x1000);
+    const c0 = emptyB.const(1, 32);
+    const checks = {
+      overflowDec: mustThrow(() => xdec.simplifyExpr("99999999999999999999999999999")),
+      overflowHex: mustThrow(() => xdec.simplifyExpr("0x1ffffffffffffffff")),
+      emptyDecomp: mustThrow(() => xdec.createILBuilder({ name: "e2" }).decompile()),
+      emptyEval:   mustThrow(() => xdec.createILBuilder({ name: "e3" }).eval()),
+      badCastBits: mustThrow(() => emptyB.cast("zext", 13, c0)),
+      badLoadBits: mustThrow(() => emptyB.load(blk0, 0x1000, 0, c0)),
+      badStoreBits: mustThrow(() => emptyB.store(blk0, 0x1000, 128, c0, c0)),
+    };
+    for (const [k, v] of Object.entries(checks)) {
+      if (!v) throw new Error("Boundary check failed: " + k);
+    }
+    if (!xdec.help("wasm").includes("openWasm") || !xdec.help("toolkit").includes("sandboxEval") ||
+        !xdec.help("js").includes("unflattenStateMachine")) {
+      throw new Error("help topics missing wasm/toolkit/js");
+    }
+  )JS");
+  INFO(ilRes.error);
+  REQUIRE(ilRes.ok);
+}
+
+TEST_CASE("Built-in xdec.js Babel-style AST, Scope/Binding, Passes and Handler Summary", "[js]") {
+  xdec::cli::JsEngine engine;
+  const auto res = engine.eval(R"JS(
+    const { parse, generate, traverse, transform, types: t, passes, summarizeSwitchHandlers } = xdec.js;
+    if (!xdec.js.version || !xdec.js.version.acorn) throw new Error("missing acorn version");
+
+    // 1. ES2023 parse + Scope/Binding + rename + evaluate
+    const src = `
+      function f(a) {
+        const k = 40;
+        let x = a["bar"] + (k + 2);
+        x = (x ^ 0x10) + 2 * (x & 0x10);
+        if ((((a + 5) * (a + 4)) & 1) !== 0) { return -1; }
+        return !0 ? x : void 0;
+      }
+    `;
+    const ast = parse(src);
+    let bindingOk = false;
+    traverse(ast, {
+      FunctionDeclaration(path) {
+        const bk = path.scope.getBinding("k");
+        const bx = path.scope.getBinding("x");
+        bindingOk = Boolean(bk && bk.constant && bk.referencePaths.length === 1 &&
+                            bx && !bx.constant && bx.constantViolations.length === 1);
+        path.scope.rename("x", "acc");
+      },
+    });
+    if (!bindingOk) throw new Error("Scope/Binding analysis failed");
+    const renamed = generate(ast);
+    if (!renamed.includes("let acc =") || !renamed.includes("return")) {
+      throw new Error("Scope.rename failed: " + renamed);
+    }
+
+    // 2. Built-in transform pipeline (propertyNormalize + inlineConstants + constantFold)
+    const tr = transform(src, [
+      passes.propertyNormalize(),
+      passes.inlineConstants(),
+      passes.constantFold({ signedConst: true }),
+    ], { maxRounds: 6 });
+    if (!tr.code.includes("a.bar") || tr.code.includes("return -1") || !tr.code.includes("42")) {
+      throw new Error("transform passes failed:\n" + tr.code);
+    }
+
+    // 3. Multi-var state machine unflattening + summarizeSwitchHandlers
+    const cffSrc = `
+      var run = function(v, a, b) {
+        for (var s = 2;;) switch (a * b * s) {
+          case 12: v = v + (a - 1); s += 3; break;
+          case 30: v = v ^ (b * 10); a += 1; break;
+          case 45: return v;
+        }
+      };
+    `;
+    const cffAst = parse(cffSrc);
+    let summary = [];
+    traverse(cffAst, { SwitchStatement(p) { summary = summarizeSwitchHandlers(p); p.stop(); } }, { noScope: true });
+    if (summary.length !== 3) throw new Error("summarizeSwitchHandlers count=" + summary.length);
+
+    const unf = transform(cffSrc, [
+      passes.unflattenStateMachine({ seedState: { a: 2, b: 3 } }),
+      passes.constantFold({ signedConst: true }),
+    ]);
+    if (unf.code.includes("switch")) throw new Error("multi-var CFF not unflattened:\n" + unf.code);
+
+    const rOrig = xdec.sandboxEval(cffSrc + "\nrun(10, 2, 3)");
+    const rUnf  = xdec.sandboxEval(unf.code + "\nrun(10, 2, 3)");
+    if (!rOrig.ok || !rUnf.ok || rOrig.value !== rUnf.value || rUnf.value !== ((10 + 1) ^ 30)) {
+      throw new Error("CFF equivalence failed: " + JSON.stringify({ rOrig, rUnf }));
+    }
+  )JS");
+  INFO(res.error);
+  REQUIRE(res.ok);
 }

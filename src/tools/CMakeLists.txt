@@ -37,7 +37,10 @@ xdec_add_library(xdec_cli
     cli/help.cpp
     cli/js_bind_dex.cpp
     cli/js_bind_image.cpp
+    cli/js_bind_toolkit.cpp
+    cli/js_bind_wasm.cpp
     cli/js_engine.cpp
+    cli/js_runtime_assets.cpp
     cli/options.cpp
     cli/run_context.cpp
     cli/session.cpp
@@ -47,6 +50,7 @@ xdec_add_library(xdec_cli
     xdec_il
     xdec_binary
     xdec_dex
+    xdec_wasm
     xdec_devirt
     xdec_exec
     xdec_pass

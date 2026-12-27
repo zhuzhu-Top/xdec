@@ -19,9 +19,11 @@
 #include "xdec/binary/cache_pointer.h"
 #include "xdec/il/function.h"
 #include "xdec/il/printer.h"
+#include "xdec/obs/job.h"
 #include "xdec/obs/log.h"
 #include "xdec/obs/span.h"
 #include "xdec/passes/const_fold_memory.h"
+#include "xdec/passes/resolve_indirect.h"
 #include "xdec/support/bits.h"
 
 namespace xdec::passes::cfg_detail {
@@ -172,8 +174,20 @@ std::vector<uint64_t> tableCandidates(pass::Context& context, const ByteReader& 
   // dispatch this analysis does not look at. A bad entry there is exactly
   // that fourth bit's combination, not a reason to distrust the other
   // three -- so it is dropped, not treated as proof the whole set is wrong.
+  std::vector<uint64_t> tableBases{table->base};
+  for (const uint64_t alt : table->extraBases) {
+    if (std::find(tableBases.begin(), tableBases.end(), alt) == tableBases.end()) {
+      tableBases.push_back(alt);
+    }
+  }
+  // Multiple bases come from a finite Select-of-offsets peel: each (base, index)
+  // pair is independently reachable under some arm, so a non-code slot is a
+  // dead combination rather than proof the whole table was misread.
+  const bool multiBase = tableBases.size() > 1;
+
   const auto entriesFor = [&](std::span<const uint64_t> indices, std::string_view provenance,
                               bool tolerateDeadCombinations) -> std::vector<uint64_t> {
+    const bool dropDead = tolerateDeadCombinations || multiBase;
     std::vector<uint64_t> out;
     for (const uint64_t index : indices) {
       if (proven.has_value() && (index < proven->low || index > proven->high)) {
@@ -183,47 +197,58 @@ std::vector<uint64_t> tableCandidates(pass::Context& context, const ByteReader& 
                        table->base, provenance, index, proven->low, proven->high);
         return {};
       }
-      uint64_t va = readJumpTableTarget(image, *table, index);
-      if (!table->relative && va == 0) {
-        continue;
-      }
-      // A computed target that does not read as code might still be a
-      // tagged shared-cache pointer rather than a misread table entry --
-      // see binary::CachePointerDecoder. Masking the fully-computed va
-      // (rather than just the raw entry) also covers an offset table whose
-      // *anchor* was itself read from a tagged slot: `tag|anchor + offset`
-      // masks down to `anchor + offset` exactly, since a table's offsets
-      // are bounded far below the tag's own low bit (kMaxOffsetSpan is
-      // 64 MiB; the tag starts above bit 34, comfortably clear of any
-      // carry). Only kept when the decoded address itself checks out; a
-      // table that was genuinely misread stays misread.
-      if (va != kNoJumpTarget && !isExecutableCode(context, image, va)) {
-        static constexpr binary::CachePointerDecoder kCachePointer;
-        if (const uint64_t decoded = kCachePointer.decode(va);
-            decoded != va && isExecutableCode(context, image, decoded)) {
-          XDEC_LOG_DEBUG(resolveLog(),
-                         "table at {:#x}: entry {} ({:#x}) is not code, but its low bits "
-                         "({:#x}) are -- treating it as a tagged shared-cache pointer "
-                         "(tag {:#x})",
-                         table->base, index, va, decoded, kCachePointer.tag(va));
-          va = decoded;
-        }
-      }
-      if (va == kNoJumpTarget || !isExecutableCode(context, image, va)) {
-        if (tolerateDeadCombinations) {
-          XDEC_LOG_DEBUG(resolveLog(),
-                         "table at {:#x}: entry {} from {} is not code; treated as a "
-                         "combination this call site cannot reach, not as a misread table",
-                         table->base, index, provenance);
+      bool sawCode = false;
+      for (const uint64_t base : tableBases) {
+        analysis::JumpTable slot = *table;
+        slot.base = base;
+        slot.extraBases.clear();
+        uint64_t va = readJumpTableTarget(image, slot, index);
+        if (!slot.relative && va == 0) {
           continue;
         }
+        // A computed target that does not read as code might still be a
+        // tagged shared-cache pointer rather than a misread table entry --
+        // see binary::CachePointerDecoder. Masking the fully-computed va
+        // (rather than just the raw entry) also covers an offset table whose
+        // *anchor* was itself read from a tagged slot: `tag|anchor + offset`
+        // masks down to `anchor + offset` exactly, since a table's offsets
+        // are bounded far below the tag's own low bit (kMaxOffsetSpan is
+        // 64 MiB; the tag starts above bit 34, comfortably clear of any
+        // carry). Only kept when the decoded address itself checks out; a
+        // table that was genuinely misread stays misread.
+        if (va != kNoJumpTarget && !isExecutableCode(context, image, va)) {
+          static constexpr binary::CachePointerDecoder kCachePointer;
+          if (const uint64_t decoded = kCachePointer.decode(va);
+              decoded != va && isExecutableCode(context, image, decoded)) {
+            XDEC_LOG_DEBUG(resolveLog(),
+                           "table at {:#x}: entry {} ({:#x}) is not code, but its low bits "
+                           "({:#x}) are -- treating it as a tagged shared-cache pointer "
+                           "(tag {:#x})",
+                           base, index, va, decoded, kCachePointer.tag(va));
+            va = decoded;
+          }
+        }
+        if (va == kNoJumpTarget || !isExecutableCode(context, image, va)) {
+          continue;
+        }
+        if (std::find(out.begin(), out.end(), va) == out.end()) {
+          out.push_back(va);
+        }
+        sawCode = true;
+      }
+      if (!sawCode && !dropDead) {
         XDEC_LOG_DEBUG(resolveLog(),
                        "table at {:#x}: entry {} from {} is not code, so it is being "
                        "misread; falling back",
                        table->base, index, provenance);
         return {};
       }
-      out.push_back(va);
+      if (!sawCode && dropDead) {
+        XDEC_LOG_DEBUG(resolveLog(),
+                       "table at {:#x}: entry {} from {} is not code; treated as a "
+                       "combination this call site cannot reach, not as a misread table",
+                       table->base, index, provenance);
+      }
     }
     if (!out.empty()) {
       XDEC_LOG_DEBUG(resolveLog(),
@@ -394,8 +419,31 @@ std::vector<uint64_t> tableCandidates(pass::Context& context, const ByteReader& 
   for (uint64_t index = proven->low; index <= proven->high; ++index) {
     guardedIndices.push_back(index);
   }
-  return entriesFor(guardedIndices, "the guard bounding its index",
-                    /*tolerateDeadCombinations=*/false);
+  std::vector<uint64_t> out = entriesFor(guardedIndices, "the guard bounding its index",
+                                         /*tolerateDeadCombinations=*/false);
+  // If we know the enclosing function's extent `[fnStart, fnEnd)` and a
+  // range-enumerated table (e.g. a shared whole-binary table indexed by an
+  // unguarded `zext(i8)` type width) sends a majority of its entries outside
+  // the function, decline the unguarded whole-table claim so guarded
+  // speculative dispatch can expand ONLY the in-function targets safely.
+  const uint64_t fnStart = context.functionStart();
+  const uint64_t fnEnd = context.functionEnd();
+  if (fnEnd > fnStart && out.size() > 8) {
+    std::size_t outside = 0;
+    for (const uint64_t va : out) {
+      if (va < fnStart || va >= fnEnd) {
+        ++outside;
+      }
+    }
+    if (outside * 2 > out.size()) {
+      XDEC_LOG_DEBUG(resolveLog(),
+                     "table at {:#x}: {} of {} range-enumerated entries lie outside function "
+                     "extent [{:#x}, {:#x}); declining unguarded whole-table claim",
+                     table->base, outside, out.size(), fnStart, fnEnd);
+      return {};
+    }
+  }
+  return out;
 }
 
 /// Uniqueness-gated solver for opaque keyed base indices: when one unknown
@@ -498,30 +546,11 @@ std::vector<uint64_t> keyedBaseCandidates(
     return std::nullopt;
   };
 
-  // 1. Collect all 64-bit loads from keyed immutable pointer tables.
-  std::unordered_map<uint32_t, PendingLoad> keyedLoads;
-  for (const il::BlockId bid : dominators.rpo()) {
-    for (const il::OpId oid : function.block(bid).ops) {
-      const il::Op& op = function.op(oid);
-      if (op.code != il::OpCode::Load || op.type.bits() != 64 || !op.result.valid()) {
-        continue;
-      }
-      const auto ops = function.operands(op);
-      if (ops.empty()) {
-        continue;
-      }
-      if (auto matched = matchKeyedAddr(ops[0])) {
-        keyedLoads.emplace(op.result.index(), *matched);
-      }
-    }
-  }
-  if (keyedLoads.empty()) {
-    return {};
-  }
-
-  // 2. Collect expressions reachable from `targetExpr` so we only solve keys
-  //    that actually feed this unresolved indirect branch.
+  // 1. Collect expressions reachable from `targetExpr` FIRST so branches whose
+  //    backward slice contains zero keyed 64-bit table loads exit in O(|target|)
+  //    instead of scanning tens of thousands of ops across the whole function.
   std::unordered_set<uint32_t> targetExprs;
+  bool targetTouchesKeyedLoad = false;
   {
     std::vector<il::ExprId> work{targetExpr};
     while (!work.empty() && targetExprs.size() < 1024) {
@@ -536,7 +565,14 @@ std::vector<uint64_t> keyedBaseCandidates(
         if (function.hasValue(vid)) {
           const il::OpId defId = function.value(vid).definition;
           if (defId.valid() && function.hasOp(defId)) {
-            for (const il::ExprId opArg : function.operands(function.op(defId))) {
+            const il::Op& defOp = function.op(defId);
+            const auto defOps = function.operands(defOp);
+            if (!targetTouchesKeyedLoad && defOp.code == il::OpCode::Load &&
+                defOp.type.bits() == 64 && !defOps.empty() &&
+                matchKeyedAddr(defOps[0]).has_value()) {
+              targetTouchesKeyedLoad = true;
+            }
+            for (const il::ExprId opArg : defOps) {
               work.push_back(opArg);
             }
           }
@@ -546,6 +582,32 @@ std::vector<uint64_t> keyedBaseCandidates(
         work.push_back(e.operands[i]);
       }
     }
+  }
+  if (!targetTouchesKeyedLoad) {
+    return {};
+  }
+
+  // 2. Collect all 64-bit loads from keyed immutable pointer tables whose key
+  //    actually feeds `targetExpr`.
+  std::unordered_map<uint32_t, PendingLoad> keyedLoads;
+  for (const il::BlockId bid : dominators.rpo()) {
+    for (const il::OpId oid : function.block(bid).ops) {
+      const il::Op& op = function.op(oid);
+      if (op.code != il::OpCode::Load || op.type.bits() != 64 || !op.result.valid()) {
+        continue;
+      }
+      const auto ops = function.operands(op);
+      if (ops.empty()) {
+        continue;
+      }
+      if (auto matched = matchKeyedAddr(ops[0]);
+          matched.has_value() && targetExprs.contains(matched->keyExpr.index())) {
+        keyedLoads.emplace(op.result.index(), *matched);
+      }
+    }
+  }
+  if (keyedLoads.empty()) {
+    return {};
   }
 
   // 3. Extract `(val(%p) +/- bias [+ shl(sext/zext(K + ...), shift)])` uses as
@@ -647,6 +709,11 @@ std::vector<uint64_t> keyedBaseCandidates(
   //    (plus the inner branch target itself as a second independent
   //    executable-code constraint), scan the finite readable extent of the
   //    anchor table and accept ONLY a unique solution.
+  KeyedBaseCache* kbCache = context.keyedBaseCache();
+  const auto& blkOps = function.block(blockId).ops;
+  const uint64_t branchVa =
+      blkOps.empty() ? function.block(blockId).va : function.op(blkOps.back()).va;
+
   for (const auto& [keyIdx, constraints] : constraintsByKey) {
     if (constraints.empty()) {
       continue;
@@ -657,30 +724,12 @@ std::vector<uint64_t> keyedBaseCandidates(
       // to uniquely pin K (e.g. a 1800-entry pointer table would probe 1800 slots).
       continue;
     }
-    constexpr int64_t kMaxScanSlots = 16384;
-    constexpr unsigned kMaxInnerProbes = 64;
+    const KeyedBaseFailedKey failedKey{branchVa, anchor.tableBase, anchor.offset, anchor.bias,
+                                       anchor.keyScale, constraints.size()};
 
-    int64_t minSlot = 0;
-    while (minSlot > -kMaxScanSlots &&
-           isReadableCodeWord(image, anchor.tableBase + static_cast<uint64_t>(minSlot - 1) * 8)) {
-      --minSlot;
-    }
-    int64_t maxSlot = 0;
-    while (maxSlot < kMaxScanSlots &&
-           isReadableCodeWord(image, anchor.tableBase + static_cast<uint64_t>(maxSlot + 1) * 8)) {
-      ++maxSlot;
-    }
-
-    std::vector<std::pair<uint64_t, std::vector<uint64_t>>> solutions;
-    unsigned innerProbes = 0;
     analysis::ImageEval probeEval(function, image, context.entryRegFacts(),
                                   context.memoryFacts().immutable, context.callSiteFacts());
-    for (int64_t slotIdx = minSlot; slotIdx <= maxSlot; ++slotIdx) {
-      const int64_t kSigned = slotIdx - anchor.offset;
-      const uint64_t kVal = anchor.keyBits == 32 ? zeroExtend(static_cast<uint64_t>(kSigned), 32)
-                                                 : static_cast<uint64_t>(kSigned);
-
-      bool allPtrsValid = true;
+    auto checkConstraints = [&](uint64_t kVal) -> bool {
       unsigned localPtrCount = 0;
       for (const TableUseConstraint& c : constraints) {
         const int64_t idx = c.keyBits == 32 ? signExtend(kVal + static_cast<uint64_t>(c.offset), 32)
@@ -694,28 +743,21 @@ std::vector<uint64_t> keyedBaseCandidates(
         }
         uint64_t raw = 0;
         if (!isImmutableSlot(slotVa) || !readU64(slotVa, raw) || raw == 0) {
-          allPtrsValid = false;
-          break;
+          return false;
         }
         const int64_t kTerm =
             c.keyBits == 32 ? signExtend(kVal, 32) : static_cast<int64_t>(kVal);
         const uint64_t resolved =
             raw + c.bias + static_cast<uint64_t>(kTerm) * c.keyScale;
-        if (c.mustBeCode ? !isExecutableCode(context, image, resolved) : !isReadableCodeWord(image, resolved)) {
-          allPtrsValid = false;
-          break;
+        if (c.mustBeCode ? !isExecutableCode(context, image, resolved)
+                         : !isReadableCodeWord(image, resolved)) {
+          return false;
         }
         ++localPtrCount;
       }
-      if (!allPtrsValid || localPtrCount == 0) {
-        continue;
-      }
-      if (++innerProbes > kMaxInnerProbes) {
-        solutions.clear();
-        break;
-      }
-
-      // Probe branch resolution under `K = kVal`.
+      return localPtrCount > 0;
+    };
+    auto probeUnderK = [&](uint64_t kVal) -> std::vector<uint64_t> {
       probeEval.clearExprOverrides();
       probeEval.setExprOverride(anchor.keyExpr, kVal);
       std::vector<uint64_t> cands =
@@ -725,16 +767,82 @@ std::vector<uint64_t> keyedBaseCandidates(
         cands = valueSetCandidates(context, image, probeEval, targetExpr);
         std::erase_if(cands, skipsOwnTableRead);
       }
-      if (!cands.empty()) {
-        solutions.emplace_back(kVal, std::move(cands));
-        if (solutions.size() > 1) {
-          break;  // ambiguous: refuse to guess
+      return cands;
+    };
+
+    std::vector<std::pair<uint64_t, std::vector<uint64_t>>> solutions;
+    bool fromCache = false;
+    if (kbCache != nullptr) {
+      for (const TableUseConstraint& c : constraints) {
+        const KeyedBaseAnchorKey ak{c.tableBase, c.offset, c.bias, c.keyScale};
+        if (const auto it = kbCache->solvedByAnchor.find(ak);
+            it != kbCache->solvedByAnchor.end()) {
+          if (checkConstraints(it->second)) {
+            std::vector<uint64_t> cands = probeUnderK(it->second);
+            if (!cands.empty()) {
+              solutions.emplace_back(it->second, std::move(cands));
+              fromCache = true;
+              break;
+            }
+          }
+        }
+      }
+      if (!fromCache && kbCache->failedAnchors.contains(failedKey)) {
+        continue;
+      }
+    }
+
+    if (!fromCache) {
+      constexpr int64_t kMaxScanSlots = 16384;
+      constexpr unsigned kMaxInnerProbes = 64;
+
+      int64_t minSlot = 0;
+      while (minSlot > -kMaxScanSlots &&
+             isReadableCodeWord(image,
+                                anchor.tableBase + static_cast<uint64_t>(minSlot - 1) * 8)) {
+        --minSlot;
+      }
+      int64_t maxSlot = 0;
+      while (maxSlot < kMaxScanSlots &&
+             isReadableCodeWord(image,
+                                anchor.tableBase + static_cast<uint64_t>(maxSlot + 1) * 8)) {
+        ++maxSlot;
+      }
+
+      unsigned innerProbes = 0;
+      for (int64_t slotIdx = minSlot; slotIdx <= maxSlot; ++slotIdx) {
+        if ((slotIdx & 0xff) == 0) {
+          obs::checkpoint("keyed-base");
+        }
+        const int64_t kSigned = slotIdx - anchor.offset;
+        const uint64_t kVal = anchor.keyBits == 32
+                                  ? zeroExtend(static_cast<uint64_t>(kSigned), 32)
+                                  : static_cast<uint64_t>(kSigned);
+        if (!checkConstraints(kVal)) {
+          continue;
+        }
+        if (++innerProbes > kMaxInnerProbes) {
+          solutions.clear();
+          break;
+        }
+        std::vector<uint64_t> cands = probeUnderK(kVal);
+        if (!cands.empty()) {
+          solutions.emplace_back(kVal, std::move(cands));
+          if (solutions.size() > 1) {
+            break;  // ambiguous: refuse to guess
+          }
         }
       }
     }
 
     if (solutions.size() == 1) {
       const uint64_t solvedK = solutions[0].first;
+      if (kbCache != nullptr) {
+        for (const TableUseConstraint& c : constraints) {
+          kbCache->solvedByAnchor.emplace(
+              KeyedBaseAnchorKey{c.tableBase, c.offset, c.bias, c.keyScale}, solvedK);
+        }
+      }
       eval.setExprOverride(anchor.keyExpr, solvedK);
       // Materialise the uniquely proven key constant directly in the IL so
       // downstream passes (const-fold-memory, resolve-call, apply-types,
@@ -795,14 +903,159 @@ std::vector<uint64_t> keyedBaseCandidates(
       eval.clearExprOverrides();
       XDEC_LOG_DEBUG(resolveLog(),
                      "keyed base {} uniquely solved to {:#x} across {} immutable table "
-                     "constraints ({} branch target(s))",
+                     "constraints ({} branch target(s){})",
                      il::printExpr(function, anchor.keyExpr), solvedK, constraints.size(),
-                     solutions[0].second.size());
+                     solutions[0].second.size(), fromCache ? ", cached" : "");
       return std::move(solutions[0].second);
+    } else if (kbCache != nullptr && !fromCache) {
+      kbCache->failedAnchors.insert(failedKey);
     }
   }
   return {};
 }
 
+std::vector<uint64_t> guardedSpeculativeCandidates(
+    pass::Context& context, const ByteReader& image, analysis::ImageEval& initialEval,
+    const analysis::Dominators& dominators, il::BlockId blockId, il::ExprId targetExpr,
+    const std::function<bool(uint64_t)>& skipsOwnTableRead) {
+  const il::Function& function = context.function();
+  const uint64_t fnStart = context.functionStart();
+  const uint64_t fnEnd = context.functionEnd();
+  const bool hasExtent = fnEnd > fnStart;
+  const MemoryFacts& facts = context.memoryFacts();
+
+  std::vector<uint64_t> collected;
+  auto addCandidate = [&](uint64_t va) {
+    if (va == 0 || va == kNoJumpTarget || (va & 3ULL) != 0 || skipsOwnTableRead(va)) {
+      return;
+    }
+    if (!isExecutableCode(context, image, va)) {
+      return;
+    }
+    if (hasExtent && (va < fnStart || va >= fnEnd)) {
+      return;
+    }
+    if (std::find(collected.begin(), collected.end(), va) == collected.end()) {
+      collected.push_back(va);
+    }
+  };
+  auto harvestFrom = [&](analysis::ImageEval& ev) {
+    for (const uint64_t va : valueSetCandidates(context, image, ev, targetExpr)) {
+      addCandidate(va);
+    }
+    for (const uint64_t va : tableCandidates(context, image, ev, dominators, blockId, targetExpr)) {
+      addCandidate(va);
+    }
+  };
+
+  // 1. Direct evaluation using initial image bytes (handles `.data` jump
+  //    tables without RELRO and mutable `.bss` flags at their initial value).
+  harvestFrom(initialEval);
+
+  // 2. Collect narrow (8-bit) loads from writable global addresses referenced
+  //    by `targetExpr` (e.g. a mutable `__common` boolean/state flag) and also
+  //    probe `{0, 1}` so both initial and toggled runtime states are expanded
+  //    under the runtime guard.
+  std::vector<il::ExprId> writableByteLoads;
+  {
+    std::vector<il::ExprId> work{targetExpr};
+    std::unordered_set<uint32_t> seenExpr;
+    std::unordered_set<uint32_t> seenVal;
+    while (!work.empty() && seenExpr.size() < 256 && writableByteLoads.size() < 2) {
+      const il::ExprId cur = work.back();
+      work.pop_back();
+      if (!cur.valid() || !seenExpr.insert(cur.index()).second) {
+        continue;
+      }
+      const il::Expr& e = function.expr(cur);
+      if (e.op == il::ExprOp::Value) {
+        const il::ValueId vid{static_cast<uint32_t>(e.immediate)};
+        if (!function.hasValue(vid) || !seenVal.insert(vid.index()).second) {
+          continue;
+        }
+        const il::ValueInfo& vi = function.value(vid);
+        if (!function.hasOp(vi.definition)) {
+          continue;
+        }
+        const il::Op& def = function.op(vi.definition);
+        if (def.code == il::OpCode::Load && def.type.isScalarInteger() && def.type.bits() == 8) {
+          const auto ops = function.operands(def);
+          if (!ops.empty()) {
+            const analysis::ValueSet addrVs = initialEval.eval(ops[0]);
+            if (!addrVs.isTop() && addrVs.values().size() == 1) {
+              const uint64_t gva = addrVs.values()[0];
+              if (!facts.isImmutable(gva, 1)) {
+                writableByteLoads.push_back(cur);
+                continue;
+              }
+            }
+          }
+        }
+        for (const il::ExprId opnd : function.operands(def)) {
+          work.push_back(opnd);
+        }
+        continue;
+      }
+      for (unsigned i = 0; i < e.operandCount; ++i) {
+        work.push_back(e.operands[i]);
+      }
+    }
+  }
+  if (!writableByteLoads.empty()) {
+    const std::size_t combos = std::size_t{1} << writableByteLoads.size();
+    for (std::size_t mask = 0; mask < combos; ++mask) {
+      for (std::size_t i = 0; i < writableByteLoads.size(); ++i) {
+        initialEval.setExprOverride(writableByteLoads[i], (mask >> i) & 1ULL);
+      }
+      harvestFrom(initialEval);
+    }
+    initialEval.clearExprOverrides();
+  }
+
+  // 3. Shared RO/initial table with narrow unsigned `zext(i<=8)` index: when
+  //    the enclosing function extent is known, enumerate all 2^K slots and
+  //    keep strictly in-function targets (sound under `kIndirectBranchGuarded`).
+  if (hasExtent) {
+    if (const auto tbl = analysis::matchJumpTable(function, targetExpr, singleValue(initialEval));
+        tbl.has_value() && tbl->stride != 0 && tbl->index.valid()) {
+      unsigned domainBits = 0;
+      const il::Expr& idxExpr = function.expr(tbl->index);
+      if (idxExpr.op == il::ExprOp::ZExt && idxExpr.operandCount == 1) {
+        const il::Expr& src = function.expr(idxExpr.operands[0]);
+        if (src.type.isScalarInteger() && src.type.bits() > 0 && src.type.bits() <= 8) {
+          domainBits = src.type.bits();
+        }
+      } else if (idxExpr.type.isScalarInteger() && idxExpr.type.bits() > 0 &&
+                 idxExpr.type.bits() <= 8) {
+        domainBits = idxExpr.type.bits();
+      }
+      if (domainBits > 0) {
+        std::vector<uint64_t> bases{tbl->base};
+        for (const uint64_t alt : tbl->extraBases) {
+          if (std::find(bases.begin(), bases.end(), alt) == bases.end()) {
+            bases.push_back(alt);
+          }
+        }
+        const uint64_t n = uint64_t{1} << domainBits;
+        for (const uint64_t base : bases) {
+          analysis::JumpTable slot = *tbl;
+          slot.base = base;
+          slot.extraBases.clear();
+          for (uint64_t idx = 0; idx < n; ++idx) {
+            addCandidate(readJumpTableTarget(image, slot, idx));
+          }
+        }
+      }
+    }
+  }
+
+  if (collected.empty() || collected.size() > 64) {
+    return {};
+  }
+  XDEC_LOG_DEBUG(resolveLog(),
+                 "guarded speculative dispatch at block {:#x}: {} candidate(s) (first {:#x})",
+                 function.block(blockId).va, collected.size(), collected.front());
+  return collected;
+}
 
 }  // namespace xdec::passes::cfg_detail

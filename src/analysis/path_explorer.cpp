@@ -73,16 +73,21 @@ struct Frontier {
 }  // namespace
 
 PathExplorer::PathExplorer(const il::Function& function, ByteReader reader,
-                           const EntryRegFacts* entryRegs, PathExploreOptions options)
-    : function_(&function), reader_(std::move(reader)), entryRegs_(entryRegs),
-      options_(options) {}
+                           const EntryRegFacts* entryRegs, PathExploreOptions options,
+                           ImmutableMemoryTest immutable)
+    : function_(&function),
+      reader_(std::move(reader)),
+      entryRegs_(entryRegs),
+      options_(options),
+      immutable_(std::move(immutable)) {}
 
 bool PathExplorer::readable(uint64_t va) const {
   std::array<std::byte, 4> word{};
   return static_cast<bool>(reader_(va, word));
 }
 
-void PathExplorer::recordIndirectTarget(uint64_t branchVa, const SymValueSet& targetSet) {
+void PathExplorer::recordIndirectTarget(uint64_t branchVa, const SymValueSet& targetSet,
+                                        bool usedWritable) {
   if (targetSet.isTop() || targetSet.values().empty()) {
     return;
   }
@@ -107,6 +112,9 @@ void PathExplorer::recordIndirectTarget(uint64_t branchVa, const SymValueSet& ta
   }
   if (filtered.empty()) {
     return;
+  }
+  if (usedWritable) {
+    writableBranches_.insert(branchVa);
   }
   std::vector<uint64_t>& out = results_[branchVa];
   for (const uint64_t candidate : filtered) {
@@ -156,7 +164,7 @@ void PathExplorer::explore() {
   const PathInterpreter interp(*function_);
   std::vector<Frontier> worklist;
   worklist.push_back(Frontier{function_->entryBlock(), il::BlockId::invalid(),
-                              PathState(*function_, reader_, entryRegs_)});
+                              PathState(*function_, reader_, entryRegs_, immutable_)});
 
   while (!worklist.empty() && pathsExplored_ < options_.maxPaths) {
     obs::checkpoint("path-explore");
@@ -219,7 +227,7 @@ void PathExplorer::explore() {
         SymValueSet evaluated = SymValueSet::top();
         if (outcome.indirectTarget.valid()) {
           evaluated = state.eval(outcome.indirectTarget);
-          recordIndirectTarget(outcome.va, evaluated);
+          recordIndirectTarget(outcome.va, evaluated, state.readWritableMemory());
         }
         if (!outcome.resolvedTargets.empty()) {
           // If the current path evaluates the indirect target to a single

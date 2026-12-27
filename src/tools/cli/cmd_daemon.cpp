@@ -597,6 +597,7 @@ int commandRun(std::span<const std::string_view> args) {
   std::string alias;
   std::string inlineCode;
   std::string scriptPath;
+  bool readStdin = false;
   bool hasCode = false;
   uint64_t timeoutMs = kDefaultRunTimeoutMs;
   uint64_t idleSec = kDefaultIdleSeconds;
@@ -609,13 +610,14 @@ int commandRun(std::span<const std::string_view> args) {
         return 1;
       }
       sessionName = std::string{args[++i]};
-    } else if (a == "-c" || a == "-e" || a == "--code") {
+    } else if (a == "-f" || a == "--file") {
       if (i + 1 >= args.size()) {
-        printError("run: '{}' requires JavaScript code", a);
+        printError("run: '{}' requires a script file path", a);
         return 1;
       }
-      inlineCode = std::string{args[++i]};
-      hasCode = true;
+      scriptPath = std::string{args[++i]};
+    } else if (a == "--stdin" || a == "-") {
+      readStdin = true;
     } else if (a == "--alias") {
       if (i + 1 >= args.size()) {
         printError("run: --alias requires a name");
@@ -642,18 +644,24 @@ int commandRun(std::span<const std::string_view> args) {
     }
   }
 
-  if (!scriptPath.empty() && !hasCode) {
-    std::ifstream in(std::filesystem::path{scriptPath}, std::ios::binary);
-    if (!in) {
+  if (readStdin && !scriptPath.empty()) {
+    printError("run: specify either --stdin or a script file, not both");
+    return 1;
+  }
+
+  if (readStdin) {
+    inlineCode = readStdinUtf8();
+    hasCode = true;
+  } else if (!scriptPath.empty()) {
+    if (!readScriptFileUtf8(scriptPath, inlineCode)) {
       printError("run: cannot open script '{}'", scriptPath);
       return 1;
     }
-    inlineCode.assign((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
     hasCode = true;
   }
 
   if (targetPath.empty() && !hasCode) {
-    printError("run: provide a target binary and/or -c \"<code>\" (or a .js file)");
+    printError("run: provide a target binary and/or --stdin or -f <script.js>");
     return 1;
   }
 

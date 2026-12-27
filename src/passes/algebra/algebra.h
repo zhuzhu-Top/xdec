@@ -36,4 +36,11 @@ namespace xdec::passes {
 /// Whole-function driver over op operands. Returns whether anything changed.
 bool simplifyAlgebra(il::Function& function);
 
+/// Discovery-probe driver: runs `simplifyAlgebra` strictly on the exact
+/// backward SSA dependency cone of all control-flow roots (`IndirectBranch`,
+/// `CondBranch`, `Call` targets, `Return`) and stack/constant-address `Store`s,
+/// skipping pure non-stack data-buffer stores during multi-round CFG discovery.
+/// `finish()` still runs full `simplifyAlgebra(function)` on 100% of ops.
+bool simplifyAlgebraControlFlowCone(il::Function& function);
+
 }  // namespace xdec::passes

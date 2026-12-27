@@ -134,3 +134,55 @@ TEST_CASE("no escape at all leaves every delta unescaped", "[analysis][stack-esc
   CHECK(escapes.regions().empty());
   CHECK_FALSE(escapes.isEscaped(-0x10));
 }
+
+TEST_CASE("non-pointer sp arithmetic and unescaped local sp stores do not trigger unbounded escape",
+          "[analysis][stack-escape]") {
+  Fixture f;
+  const ExprId sp = f.function.entryReg(f.reg("sp"));
+  const ExprId x0 = f.function.entryReg(f.reg("x0"));
+  // Low-bit residue mask `(sp + 0x123) & 0xf` and 32-bit truncated hash are not pointers.
+  const ExprId residue = f.function.binary(
+      ExprOp::And, f.function.binary(ExprOp::Add, sp, f.i64(0x123)), f.i64(0xf));
+  const ExprId truncHash = f.function.binary(
+      ExprOp::Sub, f.function.cast(ExprOp::Trunc, Type::integer(32), sp),
+      f.function.constant(Type::integer(32), 0x10));
+  // Dynamic sp expression stored into an unescaped local slot and never leaked to a Call/Other.
+  const ExprId maskedPtr = f.function.binary(ExprOp::Add, f.slot(-0x40), x0);
+
+  f.function.appendStore(f.entry, 0x1000, Type::integer(64), f.slot(-0x10), residue);
+  f.function.appendStore(f.entry, 0x1004, Type::integer(32), f.slot(-0x18), truncHash);
+  f.function.appendStore(f.entry, 0x1008, Type::integer(64), f.slot(-0x20), maskedPtr);
+  const il::OpId call = f.function.appendCall(f.entry, 0x100c, f.i64(0x9000));
+  f.function.setOperands(call, std::vector<ExprId>{f.i64(0x9000), residue});
+  f.function.appendReturn(f.entry, 0x1010);
+  f.function.rebuildEdges();
+
+  const StackFrame frame = StackFrame::compute(f.function);
+  const StackEscapeMap escapes = StackEscapeMap::compute(f.function, frame);
+  CHECK_FALSE(escapes.hasUnboundedEscape());
+  CHECK(escapes.regions().empty());
+  CHECK_FALSE(escapes.isEscaped(-0x80));
+}
+
+TEST_CASE("sp-derived pointer in a local slot escapes transitively when loaded into a call",
+          "[analysis][stack-escape]") {
+  Fixture f;
+  const ExprId x0 = f.function.entryReg(f.reg("x0"));
+  const ExprId dynPtr = f.function.binary(ExprOp::Add, f.slot(-0x40), x0);
+  f.function.appendStore(f.entry, 0x1000, Type::integer(64), f.slot(-0x80), f.i64(0x101228340));
+  f.function.appendStore(f.entry, 0x1004, Type::integer(64), f.slot(-0x20), dynPtr);
+  const ExprId loaded =
+      f.function.valueRef(f.function.appendLoad(f.entry, 0x1008, Type::integer(64), f.slot(-0x20)));
+  const il::OpId call = f.function.appendCall(f.entry, 0x100c, f.i64(0x9000));
+  f.function.setOperands(call, std::vector<ExprId>{f.i64(0x9000), loaded});
+  f.function.appendReturn(f.entry, 0x1010);
+  f.function.rebuildEdges();
+
+  const StackFrame frame = StackFrame::compute(f.function);
+  const StackEscapeMap escapes = StackEscapeMap::compute(f.function, frame);
+  CHECK(escapes.hasUnboundedEscape());
+  // Whole-function conservative query stays true, while concrete `regions()`
+  // is not polluted by unrelated slots.
+  CHECK(escapes.isEscaped(-0x80));
+  CHECK_FALSE(escapes.isEscapedInRegion(-0x80));
+}

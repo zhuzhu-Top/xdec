@@ -17,7 +17,6 @@
 
 #include "xdec/analysis/entry_reg.h"
 #include "xdec/analysis/lazy_table.h"
-#include "xdec/analysis/write_free_data.h"
 #include "xdec/binary/image.h"
 #include "xdec/binary/target_profile.h"
 #include "xdec/decompile/driver.h"
@@ -59,7 +58,6 @@ xdec::Result<xdec::types::TypeDatabase> loadTypes(std::span<const std::string> s
 /// the result is handed to, which for every caller here is the whole command.
 [[nodiscard]] xdec::MemoryFacts memoryFactsOf(
     const BinaryImage& image,
-    std::shared_ptr<const xdec::analysis::WriteFreeDataIndex> writeFreeData = {},
     std::shared_ptr<const xdec::analysis::LazyTableIndex> lazyTables = {});
 
 /// The image's symbol table, as the emitter asks about it (see
@@ -202,8 +200,7 @@ struct SessionContext : ToolSession {
   /// (names()/driverOptions()) captures these by reference (see names()'s
   /// own doc comment), so they must be stable member storage, not a fresh
   /// memoryFactsOf(*image)/imageReaderOf(*image) each time they are read.
-  std::shared_ptr<xdec::analysis::WriteFreeDataIndex> writeFreeData_;
-  std::shared_ptr<xdec::analysis::LazyTableIndex> lazyTables_;
+  std::shared_ptr<const xdec::analysis::LazyTableIndex> lazyTables_;
   xdec::MemoryFacts memory_;
   /// Reads the primary image, then -- once buildEntryRegFacts() has opened
   /// any companion it needed -- falls through to each of those in turn (see

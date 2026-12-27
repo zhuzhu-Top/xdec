@@ -28,5 +28,8 @@ namespace xdec::passes {
 /// Direct entry points for focused unit testing.
 [[nodiscard]] il::ExprId simplifyLinearMba(il::Function& function, il::ExprId id);
 [[nodiscard]] il::ExprId simplifyPoly2Mba(il::Function& function, il::ExprId id);
+/// Degree-2 Polynomial MBA simplification modulo 2^modBits (1 <= modBits <= ty.bits()).
+[[nodiscard]] il::ExprId simplifyPoly2MbaMod(il::Function& function, il::ExprId id,
+                                             unsigned modBits);
 
 }  // namespace xdec::passes

@@ -30,7 +30,6 @@ class SpecEngine;
 
 namespace xdec::analysis {
 class LazyTableIndex;
-class WriteFreeDataIndex;
 class CallSiteFacts;
 }
 
@@ -73,6 +72,7 @@ inline void bindHandle(py::module_& m, const char* name) {
 
 /// Movable owner for an `il::Function` shared across Python wrappers.
 struct PyFunctionBox {
+  std::shared_ptr<xdec::il::RegisterFile> ownedRegisters;
   std::unique_ptr<xdec::il::Function> fn;
 
   [[nodiscard]] const xdec::il::Function& ref() const {
@@ -164,9 +164,8 @@ class PyImage {
   [[nodiscard]] std::optional<std::string> symbolAt(uint64_t va) const;
   [[nodiscard]] std::optional<uint64_t> findSymbol(const std::string& name) const;
   [[nodiscard]] std::shared_ptr<PyLayeredMemory> makeLayeredMemory(
-      bool foldWriteFreeData = false, bool bindSymbolicImports = false) const;
+      bool bindSymbolicImports = false) const;
   [[nodiscard]] std::unordered_map<uint64_t, std::string> symbolicImportMap() const;
-  [[nodiscard]] bool isWriteFreeData(uint64_t va, uint64_t size = 8) const;
   [[nodiscard]] std::shared_ptr<PyFunctionBox> lift(
       uint64_t entryVa, const std::vector<uint64_t>& extraEntries = {});
   [[nodiscard]] PyDecompileResult decompile(
@@ -174,7 +173,7 @@ class PyImage {
       unsigned maxRounds = 8, uint64_t maxSpan = 0, bool captureAst = true,
       const std::shared_ptr<xdec::analysis::CallSiteFacts>& callsiteFacts = nullptr,
       const std::shared_ptr<PyLayeredMemory>& memory = nullptr,
-      bool foldWriteFreeData = true, const std::string& lang = "c");
+      const std::string& lang = "c");
   [[nodiscard]] std::shared_ptr<xdec::decompile::ProgramAnalysisResult> analyzeProgram(
       const std::vector<uint64_t>& roots, std::size_t maxFunctions = 128, unsigned maxDepth = 6,
       unsigned perFunctionRounds = 4);
@@ -183,14 +182,11 @@ class PyImage {
  private:
   [[nodiscard]] uint64_t resolveEntryVa(const py::object& entryOrName) const;
   [[nodiscard]] const xdec::spec::SpecEngine& ensureEngine() const;
-  [[nodiscard]] std::shared_ptr<const xdec::analysis::WriteFreeDataIndex>
-  ensureWriteFreeData() const;
   [[nodiscard]] std::shared_ptr<const xdec::analysis::LazyTableIndex>
   ensureLazyTables() const;
 
   std::shared_ptr<xdec::binary::BinaryImage> image_;
   mutable std::unique_ptr<xdec::spec::SpecEngine> engine_;
-  mutable std::shared_ptr<const xdec::analysis::WriteFreeDataIndex> writeFreeData_;
   mutable std::shared_ptr<const xdec::analysis::LazyTableIndex> lazyTables_;
   mutable xdec::ReturnSitesQuery returnSites_;
 };
@@ -202,6 +198,7 @@ void bindAnalysis(py::module_& m);
 void bindDevirt(py::module_& m);
 void bindImage(py::module_& m);
 void bindDex(py::module_& m);
+void bindWasm(py::module_& m);
 void bindExec(py::module_& m);
 void bindHelp(py::module_& m);
 [[nodiscard]] std::string helpTextForTopic(std::string_view topic);

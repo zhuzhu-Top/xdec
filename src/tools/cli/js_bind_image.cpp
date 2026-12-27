@@ -22,7 +22,6 @@
 #include "xdec/analysis/image_write_free.h"
 #include "xdec/analysis/lazy_table.h"
 #include "xdec/analysis/plt_stub.h"
-#include "xdec/analysis/write_free_data.h"
 #include "xdec/analysis/xrefs.h"
 #include "xdec/api.h"
 #include "xdec/binary/image.h"
@@ -378,7 +377,6 @@ JSValue sectionToJs(JSContext* ctx, const xdec::binary::Section& s) {
 struct JsImageData {
   std::shared_ptr<xdec::binary::BinaryImage> image;
   std::unique_ptr<xdec::spec::SpecEngine> engine;
-  std::shared_ptr<const xdec::analysis::WriteFreeDataIndex> writeFree;
   std::shared_ptr<const xdec::analysis::LazyTableIndex> lazyTables;
   xdec::ReturnSitesQuery returnSites;
   std::optional<xdec::binary::TargetProfile> profile;
@@ -428,20 +426,10 @@ struct JsImageData {
     return engine.get();
   }
 
-  xdec::Result<std::shared_ptr<const xdec::analysis::WriteFreeDataIndex>> ensureWriteFree() {
-    if (!writeFree) {
-      XDEC_TRY(const auto* eng, ensureEngine());
-      auto built = xdec::analysis::analyzeImageWriteFreeData(*eng, *image);
-      writeFree = std::make_shared<xdec::analysis::WriteFreeDataIndex>(std::move(built));
-    }
-    return writeFree;
-  }
-
   xdec::Result<std::shared_ptr<const xdec::analysis::LazyTableIndex>> ensureLazyTables() {
     if (!lazyTables) {
-      XDEC_TRY(auto wf, ensureWriteFree());
       XDEC_TRY(const auto* eng, ensureEngine());
-      auto built = xdec::analysis::analyzeImageLazyTables(*eng, *image, wf.get());
+      auto built = xdec::analysis::analyzeImageLazyTables(*eng, *image);
       lazyTables = std::make_shared<xdec::analysis::LazyTableIndex>(std::move(built));
     }
     return lazyTables;
@@ -1874,36 +1862,6 @@ JSValue jsImgFindSymbol(JSContext* ctx, JSValueConst thisVal, int argc, JSValueC
   });
 }
 
-JSValue jsImgIsWriteFree(JSContext* ctx, JSValueConst thisVal, int argc, JSValueConst* argv) {
-  return runChecked(ctx, [&] {
-    auto* d = getImg(ctx, thisVal);
-    if (d == nullptr) return JS_EXCEPTION;
-    uint64_t va = 0, sz = 8;
-    if (argc < 1 || !toUint64(ctx, argv[0], va)) return JS_ThrowTypeError(ctx, "va required");
-    if (argc >= 2 && !JS_IsUndefined(argv[1])) (void)toUint64(ctx, argv[1], sz);
-    auto wf = d->ensureWriteFree();
-    if (!wf) return throwError(ctx, wf.error().format());
-    return JS_NewBool(ctx, (*wf)->isWriteFree(va, sz));
-  });
-}
-
-JSValue jsImgBuildWriteFreeIndex(JSContext* ctx, JSValueConst thisVal, int, JSValueConst*) {
-  return runChecked(ctx, [&] {
-    auto* d = getImg(ctx, thisVal);
-    if (d == nullptr) return JS_EXCEPTION;
-    auto wf = d->ensureWriteFree();
-    if (!wf) return throwError(ctx, wf.error().format());
-    auto lt = d->ensureLazyTables();
-    if (!lt) return throwError(ctx, lt.error().format());
-    JSValue o = JS_NewObject(ctx);
-    JS_SetPropertyStr(ctx, o, "write_free_bytes", fromUint64Addr(ctx, (*wf)->writeFreeBytes()));
-    JS_SetPropertyStr(ctx, o, "total_data_bytes", fromUint64Addr(ctx, (*wf)->totalAnalyzedBytes()));
-    JS_SetPropertyStr(ctx, o, "lazy_tables",
-                      JS_NewUint32(ctx, static_cast<uint32_t>((*lt)->tables().size())));
-    return o;
-  });
-}
-
 JSValue jsImgAnalyzeProgram(JSContext* ctx, JSValueConst thisVal, int argc, JSValueConst* argv) {
   return runChecked(ctx, [&] {
     auto* d = getImg(ctx, thisVal);
@@ -1997,7 +1955,7 @@ JSValue jsImgAnalyzeProgram(JSContext* ctx, JSValueConst thisVal, int argc, JSVa
     const xdec::binary::TargetProfile& profile = d->ensureProfile();
     const xdec::types::TypeDatabase* typeDb = d->ensureTypes();
     const xdec::ByteReader reader = xdec::cli::imageReaderOf(img, d->lazyTables);
-    xdec::MemoryFacts facts = xdec::cli::memoryFactsOf(img, d->writeFree, d->lazyTables);
+    xdec::MemoryFacts facts = xdec::cli::memoryFactsOf(img, d->lazyTables);
 
     xdec::pass::Registry localRegistry;
     xdec::pass::Registry* activeRegistry = &localRegistry;
@@ -2125,9 +2083,6 @@ JSValue jsImgDecompile(JSContext* ctx, JSValueConst thisVal, int argc, JSValueCo
     }
 
     bool allowUnresolved = true;
-    // Default to false so single-function decompilation on huge binaries never
-    // triggers whole-image instruction/relocation scans unless opted in.
-    bool foldWriteFree = false;
     bool useReturnSites = false;
     bool resolveEnclosing = false;
     bool useTypes = true;
@@ -2153,7 +2108,6 @@ JSValue jsImgDecompile(JSContext* ctx, JSValueConst thisVal, int argc, JSValueCo
         JS_FreeValue(ctx, v);
       };
       getBoolOpt("allow_unresolved", allowUnresolved);
-      getBoolOpt("fold_write_free_data", foldWriteFree);
       getBoolOpt("return_sites", useReturnSites);
       getBoolOpt("resolve_enclosing", resolveEnclosing);
       getBoolOpt("use_types", useTypes);
@@ -2192,20 +2146,7 @@ JSValue jsImgDecompile(JSContext* ctx, JSValueConst thisVal, int argc, JSValueCo
     auto engRes = d->ensureEngine();
     if (!engRes) return throwError(ctx, engRes.error().format());
 
-    std::shared_ptr<const xdec::analysis::WriteFreeDataIndex> wf;
-    std::shared_ptr<const xdec::analysis::LazyTableIndex> lt;
-    if (foldWriteFree) {
-      auto wfRes = d->ensureWriteFree();
-      if (!wfRes) return throwError(ctx, wfRes.error().format());
-      wf = *wfRes;
-      auto ltRes = d->ensureLazyTables();
-      if (!ltRes) return throwError(ctx, ltRes.error().format());
-      lt = *ltRes;
-    } else {
-      // Reuse already-built indices if the user previously called buildWriteFreeIndex().
-      wf = d->writeFree;
-      lt = d->lazyTables;
-    }
+    const auto& lt = d->lazyTables;
 
     const auto& img = *d->image;
     const auto* machoMeta =
@@ -2219,7 +2160,7 @@ JSValue jsImgDecompile(JSContext* ctx, JSValueConst thisVal, int argc, JSValueCo
     const xdec::binary::TargetProfile& profile = d->ensureProfile();
     const xdec::types::TypeDatabase* typeDb = useTypes ? d->ensureTypes() : nullptr;
     const xdec::ByteReader reader = xdec::cli::imageReaderOf(img, lt);
-    xdec::MemoryFacts facts = xdec::cli::memoryFactsOf(img, wf, lt);
+    xdec::MemoryFacts facts = xdec::cli::memoryFactsOf(img, lt);
     if (useReturnSites) {
       facts.returnSites = d->ensureReturnSites(**engRes, facts);
     }
@@ -2374,8 +2315,6 @@ const JSCFunctionListEntry kImageFuncs[] = {
     JS_CFUNC_DEF("readCString", 2, jsImgReadCString),
     JS_CFUNC_DEF("symbolAt", 1, jsImgSymbolAt),
     JS_CFUNC_DEF("findSymbol", 1, jsImgFindSymbol),
-    JS_CFUNC_DEF("isWriteFreeData", 2, jsImgIsWriteFree),
-    JS_CFUNC_DEF("buildWriteFreeIndex", 0, jsImgBuildWriteFreeIndex),
     JS_CFUNC_DEF("analyzeProgram", 2, jsImgAnalyzeProgram),
     JS_CFUNC_DEF("decompile", 2, jsImgDecompile),
 };

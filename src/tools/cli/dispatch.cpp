@@ -31,7 +31,7 @@ int dispatch(std::span<const std::string_view> args) {
     return 0;
   }
 
-  // Forward `-h`/`--help` to per-command help (except for `js` after `-c` or a
+  // Forward `-h`/`--help` to per-command help (except for `js` after `-f` or a
   // `.js` script where flags belong to the user's script).
   if (command != "js") {
     for (std::size_t i = 1; i < args.size(); ++i) {

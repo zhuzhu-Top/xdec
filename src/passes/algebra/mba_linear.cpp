@@ -564,6 +564,14 @@ void collectAllMbaConstants(const il::Function& fn, il::ExprId id, il::Type ty,
 }  // namespace
 
 il::ExprId simplifyLinearMba(il::Function& function, il::ExprId id) {
+  return mba_detail::simplifyLinearMbaWithHints(function, id, /*mayHaveAffineBitwise=*/true,
+                                                /*mayHaveShiftedMasks=*/true);
+}
+
+namespace mba_detail {
+
+il::ExprId simplifyLinearMbaWithHints(il::Function& function, il::ExprId id,
+                                      bool mayHaveAffineBitwise, bool mayHaveShiftedMasks) {
   if (!isMbaCandidateRoot(function, id)) {
     return id;
   }
@@ -578,7 +586,7 @@ il::ExprId simplifyLinearMba(il::Function& function, il::ExprId id) {
   //    and expose `C` for shifted-mask unification & truth-table synthesis.
   il::ExprId workId = id;
   std::unordered_set<uint32_t> replacedBases;
-  if (ty.bits() > 1) {
+  if (ty.bits() > 1 && mayHaveAffineBitwise) {
     std::unordered_map<uint32_t, AffineBitwiseLeaf> affineByBase;
     std::unordered_set<uint64_t> affineSeen;
     collectAffineBitwiseLeaves(function, id, /*inBitwise=*/false, ty, affineByBase, affineSeen);
@@ -596,7 +604,7 @@ il::ExprId simplifyLinearMba(il::Function& function, il::ExprId id) {
   // 2. Normalize shifted masks `(x & (C & lowMask(n-k))) << k` to `(x & C) << k`
   //    when `C` already appears elsewhere in the expression (e.g. MSB=1 constant
   //    MBA `(x + C) - ((2*C) & (x << 1))` after shift-factoring).
-  if (ty.bits() > 1) {
+  if (ty.bits() > 1 && mayHaveShiftedMasks) {
     std::vector<uint64_t> allConsts;
     std::unordered_set<uint32_t> constSeen;
     collectAllMbaConstants(function, workId, ty, allConsts, constSeen);
@@ -628,9 +636,11 @@ il::ExprId simplifyLinearMba(il::Function& function, il::ExprId id) {
   const unsigned k = static_cast<unsigned>(dag.leaves.size());
   const unsigned rows = 1u << k;
   std::array<uint64_t, kMaxLinearRows> f{};
+  std::unordered_map<uint64_t, uint64_t> evalMemo;
+  evalMemo.reserve(dag.visitedOps * 2 + 8);
   for (unsigned m = 0; m < rows; ++m) {
-    std::unordered_map<uint64_t, uint64_t> memo;
-    f[m] = evalLinearNode(function, workId, false, m, dag, memo);
+    evalMemo.clear();
+    f[m] = evalLinearNode(function, workId, false, m, dag, evalMemo);
   }
 
   const SynthExpr synth = synthesizeFromTruthTable(function, ty, dag.leaves, f);
@@ -642,6 +652,8 @@ il::ExprId simplifyLinearMba(il::Function& function, il::ExprId id) {
   }
   return id;
 }
+
+}  // namespace mba_detail
 
 
 }  // namespace xdec::passes

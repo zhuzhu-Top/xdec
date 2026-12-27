@@ -102,4 +102,8 @@ void mobiusForward(uint64_t* vals, unsigned k, unsigned bits) noexcept;
     il::Function& fn, il::Type ty, const std::vector<il::ExprId>& leaves,
     const std::array<uint64_t, kMaxLinearRows>& f);
 
+[[nodiscard]] il::ExprId simplifyLinearMbaWithHints(il::Function& function, il::ExprId id,
+                                                    bool mayHaveAffineBitwise,
+                                                    bool mayHaveShiftedMasks);
+
 }  // namespace xdec::passes::mba_detail

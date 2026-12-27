@@ -885,20 +885,27 @@ void flattenChain(const il::Function& function, il::ExprOp op, il::ExprId id,
         return valuesOfWidth(width);
       }
       const std::span<const il::ExprId> arms = function.operands(function.op(info.definition));
+      const auto isIgnorable = [&](il::ExprId arm) {
+        const il::ExprOp armOp = function.expr(arm).op;
+        return arm == id || armOp == il::ExprOp::EntryReg || armOp == il::ExprOp::Undef;
+      };
       bool anyComputed = false;
       for (const il::ExprId arm : arms) {
-        if (function.expr(arm).op != il::ExprOp::EntryReg) {
+        if (!isIgnorable(arm)) {
           anyComputed = true;
           break;
         }
       }
+      if (!anyComputed) {
+        return std::nullopt;
+      }
       std::vector<uint64_t> out;
       for (const il::ExprId arm : arms) {
-        if (anyComputed && function.expr(arm).op == il::ExprOp::EntryReg) {
+        if (isIgnorable(arm)) {
           continue;
         }
-          const std::optional<std::vector<uint64_t>> armValues =
-              exactValues(function, arm, depth + 1, resolve);
+        const std::optional<std::vector<uint64_t>> armValues =
+            exactValues(function, arm, depth + 1, resolve);
         if (!armValues.has_value()) {
           return std::nullopt;
         }

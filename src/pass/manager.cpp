@@ -65,6 +65,9 @@ Result<std::vector<RunStats>> Manager::run(
     }
     context.setMemoryFacts(memory_);
     context.setSealUnresolvedBranches(seal_);
+    context.setAllowGuardedDispatch(allowGuardedDispatch_);
+    context.setFunctionExtent(functionStart_, functionEnd_);
+    context.setKeyedBaseCache(keyedBaseCache_);
     context.setTypeDatabase(types_);
     context.setSyscallTable(syscalls_);
     context.setEntryRegFacts(entryRegs_);

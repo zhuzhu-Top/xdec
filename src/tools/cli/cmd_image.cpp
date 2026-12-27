@@ -1,13 +1,17 @@
 // `xdec info <target>`: summarizes ELF, Mach-O, dyld shared cache, APK, or DEX.
 #include <cstdint>
+#include <filesystem>
+#include <fstream>
 #include <string>
 #include <string_view>
+#include <vector>
 
 #include "common.h"
 #include "session.h"
 #include "xdec/binary/dyld_cache_metadata.h"
 #include "xdec/binary/image.h"
 #include "xdec/dex/dex_workspace.h"
+#include "xdec/wasm/wasm_lift.h"
 
 namespace xdec::cli {
 
@@ -39,15 +43,52 @@ void printDyldCacheSummary(const xdec::binary::BinaryImage& image) {
   print("cache images: {}", cache->images.size());
 }
 
-[[nodiscard]] bool isApkOrDexPath(std::string_view path) noexcept {
-  return path.ends_with(".apk") || path.ends_with(".APK") ||
-         path.ends_with(".dex") || path.ends_with(".DEX");
-}
-
 }  // namespace
 
 int commandInfo(std::string_view path) {
-  if (isApkOrDexPath(path)) {
+  const TargetKind kind = detectTargetKind(path);
+  if (kind == TargetKind::Wasm) {
+    std::ifstream in(std::filesystem::path{path}, std::ios::binary);
+    if (!in) {
+      printError("cannot open wasm file '{}'", path);
+      return 1;
+    }
+    std::vector<uint8_t> raw((std::istreambuf_iterator<char>(in)),
+                             std::istreambuf_iterator<char>());
+    auto parsed = xdec::wasm::parseModule(std::as_bytes(std::span<const uint8_t>(raw)));
+    if (!parsed) {
+      return reportError(parsed.error());
+    }
+    const auto& mod = *parsed;
+    print("path        : {}", path);
+    print("format      : webassembly 1.0");
+    print("file size   : {} bytes", raw.size());
+    print("types       : {}", mod.types.size());
+    print("imports     : {} total ({} funcs, {} globals)", mod.imports.size(),
+          mod.numImportedFuncs, mod.numImportedGlobals);
+    print("functions   : {} defined", mod.functions.size());
+    print("globals     : {} defined", mod.globals.size());
+    print("memory      : {} initial pages ({} bytes), {} data segments",
+          mod.initialMemoryPages, static_cast<uint64_t>(mod.initialMemoryPages) * 65536ULL,
+          mod.dataSegments.size());
+    print("elements    : {} table segments", mod.elements.size());
+    if (mod.startFuncIndex.has_value()) {
+      print("start func  : func[{}] ({})", *mod.startFuncIndex, mod.funcName(*mod.startFuncIndex));
+    }
+    print("exports     : {} total", mod.exports.size());
+    const std::size_t maxShow = std::min<std::size_t>(mod.exports.size(), 30);
+    for (std::size_t i = 0; i < maxShow; ++i) {
+      const auto& exp = mod.exports[i];
+      const char* kindStr = exp.kind == 0 ? "func" : (exp.kind == 1 ? "table" : (exp.kind == 2 ? "memory" : "global"));
+      print("  {} [{} #{}]", exp.name, kindStr, exp.index);
+    }
+    if (mod.exports.size() > maxShow) {
+      print("  ... and {} more exports", mod.exports.size() - maxShow);
+    }
+    return 0;
+  }
+
+  if (kind == TargetKind::ApkOrDex) {
     auto ws = xdec::dex::DexWorkspace::openFile(std::filesystem::path{path});
     if (!ws) {
       return reportError(ws.error());

@@ -51,6 +51,39 @@ namespace {
          name == "memcmp" || name == "bcmp";
 }
 
+/// Recognizes non-escaping bounded buffer-write libc calls (`memcpy`/`memmove`/
+/// `memset`/`bzero`/`strncpy` and Darwin `*_chk` fortified wrappers) whose
+/// destination is `arg0` and whose exact write length is a compile-time
+/// constant.
+[[nodiscard]] bool matchBoundedBufferWriteCall(const il::Function& function,
+                                               std::string_view name,
+                                               std::span<const il::ExprId> operands,
+                                               il::ExprId& dstOut, uint64_t& sizeOut) noexcept {
+  if (!name.empty() && name.front() == '_') {
+    name.remove_prefix(1);
+  }
+  std::size_t sizeArgIdx = 0;
+  if (name == "bzero" || name == "__bzero") {
+    sizeArgIdx = 2;
+  } else if (name == "memcpy" || name == "memmove" || name == "memset" || name == "strncpy" ||
+             name == "__memcpy_chk" || name == "__memmove_chk" || name == "__memset_chk" ||
+             name == "__strncpy_chk") {
+    sizeArgIdx = 3;
+  } else {
+    return false;
+  }
+  if (operands.size() <= sizeArgIdx) {
+    return false;
+  }
+  uint64_t len = 0;
+  if (!function.asConstant(operands[sizeArgIdx], len) || len > (1ULL << 24)) {
+    return false;
+  }
+  dstOut = operands[1];
+  sizeOut = len;
+  return true;
+}
+
 [[nodiscard]] bool allValuesLiveAndDominate(
     const il::Function& function, il::ExprId root, const analysis::Dominators& dominators,
     il::BlockId targetBlock, const std::unordered_set<il::ValueId>& removedValues) {
@@ -229,11 +262,34 @@ class StackProp {
           }
           break;
         }
-        case il::OpCode::Call:
+        case il::OpCode::Call: {
+          const auto callOps = function_.operands(op);
+          if (!callOps.empty()) {
+            if (const auto calleeName =
+                    analysis::callTargetName(function_, callOps[0], nameSources_)) {
+              if (isStackPreservingLibcName(*calleeName)) {
+                break;
+              }
+              il::ExprId dstExpr{};
+              uint64_t len = 0;
+              if (matchBoundedBufferWriteCall(function_, *calleeName, callOps, dstExpr, len)) {
+                const analysis::AddressInfo dstInfo = frame_.classify(dstExpr);
+                if (dstInfo.kind == analysis::AddressKind::StackSlot && dstInfo.delta < 0) {
+                  const il::ExprId dstCanon = canonical(dstInfo.delta);
+                  std::erase_if(sources, [&](const MemSource& source) {
+                    return frame_.mayAlias(dstCanon, static_cast<unsigned>(len), source.address,
+                                           source.size) != analysis::AliasResult::No;
+                  });
+                  break;
+                }
+              }
+            }
+          }
+          sources.clear();
+          break;
+        }
         case il::OpCode::Intrinsic:
         case il::OpCode::Unimplemented:
-          // The callee reads its outgoing arguments off the stack and writes
-          // through every pointer it holds; the opaque may do anything at all.
           sources.clear();
           break;
         default:
@@ -242,11 +298,11 @@ class StackProp {
     }
   }
 
-  /// Cross-block forwarding for dominating stack stores: when a store in block
-  /// `S` strictly dominates a load in block `L` of the same canonical stack
-  /// slot, and no path from `S` to `L` can clobber that slot, forward the
-  /// stored expression. Clobber availability is computed via linear-time
-  /// forward must-dataflow over the dominated subgraph of `S`.
+  /// Cross-block (and same-block cross-call) forwarding for dominating stack
+  /// stores: when a store in block `S` dominates a load in block `L` of the
+  /// same canonical stack slot, and no path from `S` to `L` can clobber that
+  /// slot, forward the stored expression. Clobber availability is computed via
+  /// linear-time forward must-dataflow over the dominated subgraph of `S`.
   bool forwardDominatingStackStores() {
     const analysis::Dominators dominators = analysis::Dominators::compute(function_);
     const auto rpo = dominators.rpo();
@@ -308,23 +364,47 @@ class StackProp {
       uint8_t state = 0;  // 0=unvisited, 1=none, 2=minDelta, 3=dynSp
       int64_t minDelta = 0;
     };
-    std::vector<ExprEscapeInfo> exprEscapeCache(function_.exprCount());
-    auto classifyEscape = [&](il::ExprId exprId, bool includeNonOther) -> ExprEscapeInfo {
-      if (!exprId.valid() || exprId.index() >= exprEscapeCache.size()) {
+    auto mergeEscapeInfo = [](ExprEscapeInfo& dst, const ExprEscapeInfo& src) -> bool {
+      if (src.state <= 1) {
+        return false;
+      }
+      if (src.state == 3) {
+        if (dst.state != 3) {
+          dst = {3, 0};
+          return true;
+        }
+        return false;
+      }
+      if (dst.state == 3) {
+        return false;
+      }
+      if (dst.state <= 1 || src.minDelta < dst.minDelta) {
+        dst = {2, src.minDelta};
+        return true;
+      }
+      return false;
+    };
+    const unsigned spBits = function_.registers()[frame_.stackPointer()].bits;
+
+    // Transitive fixed-point over local stack slots holding stack-derived
+    // pointers: storing a stack pointer into an unescaped local slot does not
+    // escape at the store site, but any later Load of that slot feeding a Call
+    // or Other-Store inherits its exact escape provenance here.
+    std::unordered_map<int64_t, ExprEscapeInfo> slotEscapeProv;
+    auto classifyWithSlots = [&](il::ExprId exprId) -> ExprEscapeInfo {
+      if (!exprId.valid()) {
         return {1, 0};
       }
-      ExprEscapeInfo& cached = exprEscapeCache[exprId.index()];
-      if (cached.state != 0) {
-        return cached;
+      const il::Expr& rootExpr = function_.expr(exprId);
+      if (rootExpr.type.isScalarInteger() && spBits > 0 && rootExpr.type.bits() < spBits) {
+        return {1, 0};
       }
       const analysis::AddressInfo opInfo = frame_.classify(exprId);
       if (opInfo.kind == analysis::AddressKind::StackSlot) {
-        cached = opInfo.delta < 0 ? ExprEscapeInfo{2, opInfo.delta} : ExprEscapeInfo{1, 0};
-        return cached;
+        return opInfo.delta < 0 ? ExprEscapeInfo{2, opInfo.delta} : ExprEscapeInfo{1, 0};
       }
-      if (!includeNonOther && opInfo.kind != analysis::AddressKind::Other) {
-        cached = {1, 0};
-        return cached;
+      if (opInfo.kind != analysis::AddressKind::Other) {
+        return {1, 0};
       }
       const auto phiDeltas = frame_.exactStackPhiDeltas(exprId);
       if (!phiDeltas.empty()) {
@@ -336,18 +416,127 @@ class StackProp {
             hasNeg = true;
           }
         }
-        cached = hasNeg ? ExprEscapeInfo{2, minD} : ExprEscapeInfo{1, 0};
-        return cached;
+        return hasNeg ? ExprEscapeInfo{2, minD} : ExprEscapeInfo{1, 0};
       }
       if (const auto lb = frame_.lowerBoundedStackDelta(exprId); lb.has_value()) {
-        cached = *lb < 0 ? ExprEscapeInfo{2, *lb} : ExprEscapeInfo{1, 0};
-        return cached;
+        return *lb < 0 ? ExprEscapeInfo{2, *lb} : ExprEscapeInfo{1, 0};
       }
       if (frame_.mayDeriveSpPointer(exprId)) {
-        cached = {3, 0};
+        return {3, 0};
+      }
+      if (slotEscapeProv.empty()) {
+        return {1, 0};
+      }
+      // Trace through pointer-preserving ops, Phis, and Loads of slots in
+      // `slotEscapeProv`.
+      ExprEscapeInfo acc{1, 0};
+      struct WorkItem {
+        il::ExprId id;
+        bool transformed;
+      };
+      std::vector<WorkItem> work{{exprId, false}};
+      std::unordered_set<uint64_t> seen;
+      while (!work.empty() && seen.size() < 256) {
+        const WorkItem item = work.back();
+        work.pop_back();
+        if (!item.id.valid()) {
+          continue;
+        }
+        const uint64_t key = (static_cast<uint64_t>(item.id.index()) << 1) |
+                             static_cast<uint64_t>(item.transformed ? 1u : 0u);
+        if (!seen.insert(key).second) {
+          continue;
+        }
+        const il::Expr& e = function_.expr(item.id);
+        if (e.type.isScalarInteger() && spBits > 0 && e.type.bits() < spBits) {
+          continue;
+        }
+        if (e.op == il::ExprOp::Value) {
+          const il::ValueId vid{static_cast<uint32_t>(e.immediate)};
+          if (!function_.hasValue(vid) || !function_.hasOp(function_.value(vid).definition)) {
+            continue;
+          }
+          const il::Op& def = function_.op(function_.value(vid).definition);
+          if (def.code == il::OpCode::Phi) {
+            for (const il::ExprId arm : function_.operands(def)) {
+              work.push_back({arm, item.transformed});
+            }
+          } else if (def.code == il::OpCode::Load) {
+            const auto ops = function_.operands(def);
+            if (!ops.empty()) {
+              const analysis::AddressInfo li = frame_.classify(ops[0]);
+              if (li.kind == analysis::AddressKind::StackSlot) {
+                if (const auto it = slotEscapeProv.find(li.delta); it != slotEscapeProv.end()) {
+                  if (!item.transformed) {
+                    mergeEscapeInfo(acc, it->second);
+                  } else if (it->second.state >= 2) {
+                    return {3, 0};
+                  }
+                }
+              }
+            }
+          }
+          continue;
+        }
+        if (e.op == il::ExprOp::And && e.operandCount == 2) {
+          uint64_t mask = 0;
+          if (spBits == 64 &&
+              ((function_.asConstant(e.operands[1], mask) && (mask >> 32) == 0) ||
+               (function_.asConstant(e.operands[0], mask) && (mask >> 32) == 0))) {
+            continue;
+          }
+        }
+        switch (e.op) {
+          case il::ExprOp::Add:
+          case il::ExprOp::Sub:
+          case il::ExprOp::And:
+          case il::ExprOp::Or:
+          case il::ExprOp::ZExt:
+          case il::ExprOp::SExt:
+          case il::ExprOp::Bitcast:
+            for (unsigned i = 0; i < e.operandCount; ++i) {
+              work.push_back({e.operands[i], true});
+            }
+            break;
+          case il::ExprOp::Select:
+            if (e.operandCount == 3) {
+              work.push_back({e.operands[1], item.transformed});
+              work.push_back({e.operands[2], item.transformed});
+            }
+            break;
+          default:
+            break;
+        }
+      }
+      return acc;
+    };
+    {
+      for (unsigned iter = 0; iter < 6; ++iter) {
+        bool changed = false;
+        for (const IndexedSlotStore& s : slotStores_) {
+          const ExprEscapeInfo prov = classifyWithSlots(s.data);
+          if (prov.state >= 2) {
+            if (mergeEscapeInfo(slotEscapeProv[s.delta], prov)) {
+              changed = true;
+            }
+          }
+        }
+        if (!changed) {
+          break;
+        }
+      }
+    }
+
+    std::vector<ExprEscapeInfo> exprEscapeCache(function_.exprCount());
+    auto classifyEscape = [&](il::ExprId exprId) -> ExprEscapeInfo {
+      if (!exprId.valid() || exprId.index() >= exprEscapeCache.size()) {
+        return {1, 0};
+      }
+      ExprEscapeInfo& cached = exprEscapeCache[exprId.index()];
+      if (cached.state != 0) {
         return cached;
       }
-      cached = {1, 0};
+      cached = classifyWithSlots(exprId);
       return cached;
     };
 
@@ -359,23 +548,50 @@ class StackProp {
         const il::Op& op = function_.op(opId);
         const auto operands = function_.operands(op);
 
+        // Classify Call semantics upfront so read-only stack-preserving libc
+        // calls (`memcmp`, `strlen`, `free`, ...) and bounded-write leaf calls
+        // (`memcpy`/`memset`/`bzero`/`strncpy` with constant N) neither
+        // clobber unrelated slots nor pollute the persistent escape waterline.
+        bool callPreservesStack = false;
+        bool callBoundedWrite = false;
+        int64_t callWriteDelta = 0;
+        uint64_t callWriteSize = 0;
+        if (op.code == il::OpCode::Call && !operands.empty()) {
+          if (const auto calleeName =
+                  analysis::callTargetName(function_, operands[0], nameSources_)) {
+            if (isStackPreservingLibcName(*calleeName)) {
+              callPreservesStack = true;
+            } else {
+              il::ExprId dstExpr{};
+              uint64_t len = 0;
+              if (matchBoundedBufferWriteCall(function_, *calleeName, operands, dstExpr, len)) {
+                const analysis::AddressInfo dstInfo = frame_.classify(dstExpr);
+                if (dstInfo.kind == analysis::AddressKind::StackSlot && dstInfo.delta < 0) {
+                  callBoundedWrite = true;
+                  callWriteDelta = dstInfo.delta;
+                  callWriteSize = len;
+                }
+              }
+            }
+          }
+        }
+
         // Only ops that can pass an address to external code or store it into
         // memory reachable by external code can escape a stack pointer:
-        //   - Call / Intrinsic / Unimplemented operands
+        //   - General Call / Intrinsic / Unimplemented operands
         //   - Store data (`operands[1]`) into an `Other` address or an escaped StackSlot
         //   - Store address (`operands[0]`) when `Other` (for lower-bound tracking)
-        //   - Phi arms feeding later uses
-        // Pure comparisons (CondBranch), IndirectBranch, Return, and Load never
-        // escape a pointer to a callee or write to memory.
+        // Pure comparisons (CondBranch), IndirectBranch, Phi, Return, Load, and
+        // non-escaping libc leaf calls never leak a stack pointer to future calls.
         const bool opCanEscapeOperand =
-            op.code == il::OpCode::Call || op.code == il::OpCode::Intrinsic ||
-            op.code == il::OpCode::Unimplemented || op.code == il::OpCode::Store ||
-            op.code == il::OpCode::Phi;
+            (op.code == il::OpCode::Call && !callPreservesStack && !callBoundedWrite) ||
+            op.code == il::OpCode::Intrinsic || op.code == il::OpCode::Unimplemented ||
+            op.code == il::OpCode::Store;
         bool storeDestIsUnescapedStack = false;
         if (op.code == il::OpCode::Store && !operands.empty()) {
           const analysis::AddressInfo dstInfo = frame_.classify(operands[0]);
           if (dstInfo.kind == analysis::AddressKind::StackSlot &&
-              !escapes.isEscaped(dstInfo.delta)) {
+              !escapes.isEscapedInRegion(dstInfo.delta)) {
             storeDestIsUnescapedStack = true;
           }
         }
@@ -396,11 +612,10 @@ class StackProp {
             if (op.code == il::OpCode::Store && i == 1 && storeDestIsUnescapedStack) {
               // Storing a pointer into a non-escaped local stack slot does not
               // expose it to any callee; any later load that feeds a Store or
-              // Call is checked at that sink.
+              // Call is tracked via `slotEscapeProv` at that sink.
               continue;
             }
-            const ExprEscapeInfo esc =
-                classifyEscape(operands[i], op.code == il::OpCode::Phi);
+            const ExprEscapeInfo esc = classifyEscape(operands[i]);
             if (esc.state == 2) {
               recordEscape(esc.minDelta);
             } else if (esc.state == 3) {
@@ -421,12 +636,13 @@ class StackProp {
         }
 
         if (op.code == il::OpCode::Call) {
-          bool preservesStack = false;
-          if (!operands.empty()) {
-            const auto calleeName = analysis::callTargetName(function_, operands[0], nameSources_);
-            preservesStack = calleeName.has_value() && isStackPreservingLibcName(*calleeName);
-          }
-          if (!preservesStack) {
+          if (callBoundedWrite) {
+            if (callWriteSize > 0) {
+              events.push_back({opIdx, false, false, false, false, callWriteDelta,
+                                static_cast<unsigned>(callWriteSize), std::nullopt, std::nullopt,
+                                {}, std::nullopt});
+            }
+          } else if (!callPreservesStack) {
             events.push_back({opIdx, /*isCall=*/true, /*isOpaque=*/false, false, false, 0,
                               0, function_.callSpDelta(opId), std::nullopt, {}, std::nullopt});
           }
@@ -961,7 +1177,7 @@ class StackProp {
           if (!ops.empty()) {
             const analysis::AddressInfo loadInfo = frame_.classify(ops[0]);
             if (loadInfo.kind == analysis::AddressKind::StackSlot &&
-                !escapes.isEscaped(loadInfo.delta)) {
+                !escapes.isEscapedInRegion(loadInfo.delta) && !escapes.hasUnboundedEscape()) {
               bool sawStore = false;
               bool allNonStack = true;
               const int64_t loadEnd = loadInfo.delta + static_cast<int64_t>(def.type.bits() / 8);

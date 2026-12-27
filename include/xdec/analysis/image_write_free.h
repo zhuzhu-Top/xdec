@@ -1,6 +1,7 @@
 // Header-only bridge between `xdec::binary::BinaryImage` and
-// `xdec::analysis::WriteFreeDataIndex` (plus deterministic synthetic binding
-// for unresolved symbolic GOT imports during static IL evaluation).
+// `xdec::analysis::LazyTableIndex` / `CallSiteIndex` (plus deterministic
+// synthetic binding for unresolved symbolic GOT imports during static IL
+// evaluation).
 //
 // Keeping this bridge header-only lets CLI tools and Python bindings share one
 // exact implementation without introducing a library dependency from
@@ -20,7 +21,6 @@
 #include "xdec/analysis/call_sites.h"
 #include "xdec/analysis/lazy_table.h"
 #include "xdec/analysis/plt_stub.h"
-#include "xdec/analysis/write_free_data.h"
 #include "xdec/binary/image.h"
 #include "xdec/obs/job.h"
 
@@ -85,70 +85,6 @@ namespace xdec::analysis {
   };
 }
 
-/// Runs whole-image conservative write-free `.data` analysis using `engine`'s
-/// compiled `.xspec` semantics (architecture-independent).
-[[nodiscard]] inline WriteFreeDataIndex analyzeImageWriteFreeData(
-    const spec::SpecEngine& engine, const binary::BinaryImage& image) {
-  if (engine.program().arch != image.arch()) {
-    return {};
-  }
-  const std::vector<CodeSpan> codeSpans = codeSpansOf(image);
-
-  std::vector<WritableDataSpan> dataSpans;
-  for (const auto& sec : image.sections()) {
-    if (!sec.allocated || !sec.programData || sec.code || sec.zeroFilled || sec.size == 0) {
-      continue;
-    }
-    if ((sec.permissions & binary::MemoryPermissions::Write) ==
-        binary::MemoryPermissions::None) {
-      continue;
-    }
-    if (isLoaderTableSectionName(sec.name)) {
-      continue;
-    }
-    // Only analyze file-backed portion; trailing zero-filled tail is mutable.
-    const uint64_t backedSize = std::min(sec.size, sec.fileSize);
-    if (backedSize != 0) {
-      dataSpans.push_back(WritableDataSpan{sec.va, backedSize});
-    }
-  }
-  if (codeSpans.empty() || dataSpans.empty()) {
-    return {};
-  }
-
-  std::vector<MutableRange> preExcluded;
-  for (const auto& sym : image.symbols()) {
-    if (sym.defined && sym.exported && sym.kind != binary::SymbolKind::Function && sym.va != 0) {
-      const uint64_t sz = std::max<uint64_t>(sym.size, 8u);
-      preExcluded.push_back(MutableRange{sym.va, sym.va + sz});
-    }
-  }
-
-  std::vector<uint64_t> dataPointerTargets;
-  std::size_t relIdx = 0;
-  for (const auto& rel : image.relocations()) {
-    if ((relIdx++ & 65535u) == 0) {
-      obs::checkpoint("write-free-relocs");
-    }
-    if (!rel.hasValue) {
-      preExcluded.push_back(MutableRange{rel.va, rel.va + 8u});
-    } else if (rel.value != 0 && image.isImmutable(rel.va, 8u)) {
-      // Only relocations in immutable sections (e.g. `.data.rel.ro`) represent
-      // genuine static pointers targeting into writable `.data` (relocations
-      // inside `.data` itself may be obfuscated dispatch-table slots holding
-      // biased values before runtime initialization).
-      for (const auto& ds : dataSpans) {
-        if (rel.value >= ds.va && rel.value - ds.va < ds.size) {
-          dataPointerTargets.push_back(rel.value);
-          break;
-        }
-      }
-    }
-  }
-
-  return WriteFreeDataIndex::analyze(engine, codeSpans, dataSpans, preExcluded, dataPointerTargets);
-}
-
 /// Deterministic synthetic address bindings for unresolved symbolic GOT/PLT
 /// imports, enabling static IL evaluation of pure dispatch-table initializers
 /// to resolve both internal `.text` addresses and imported libc symbols.
@@ -194,9 +130,7 @@ struct SymbolicImportBindings {
 /// slots (resolved relocations pointing into executable code) and evaluates
 /// each through `LazyTableIndex::analyze`.
 [[nodiscard]] inline LazyTableIndex analyzeImageLazyTables(
-    const spec::SpecEngine& engine,
-    const binary::BinaryImage& image,
-    const WriteFreeDataIndex* writeFreeData = nullptr) {
+    const spec::SpecEngine& engine, const binary::BinaryImage& image) {
   if (engine.program().arch != image.arch()) {
     return {};
   }
@@ -204,9 +138,8 @@ struct SymbolicImportBindings {
     return image.read(va, out);
   };
   MemoryFacts baseFacts;
-  baseFacts.immutable = [&image, writeFreeData](uint64_t va, uint64_t sz) {
-    return image.isImmutable(va, sz) ||
-           (writeFreeData != nullptr && writeFreeData->isWriteFree(va, sz));
+  baseFacts.immutable = [&image](uint64_t va, uint64_t sz) {
+    return image.isImmutable(va, sz);
   };
   baseFacts.executable = [&image](uint64_t va) { return image.isExecutable(va); };
 

@@ -334,7 +334,6 @@ def test_dex_submodule_and_arch_dalvik():
     assert hasattr(xdec.ast.StmtKind, "TryCatch")
     assert hasattr(xdec.Image, "make_layered_memory")
     assert hasattr(xdec.Image, "symbolic_import_map")
-    assert hasattr(xdec.Image, "is_write_free_data")
 
     rf = xdec.il.RegisterFile()
     x0 = rf.add("x0", 64, xdec.il.RegClass.General)

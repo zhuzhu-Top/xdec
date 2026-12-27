@@ -1,4 +1,4 @@
-// `xdec js [target] [-c "<code>" | <script.js> [args...]]`
+// `xdec js [target] [--stdin|-|-f <file>|<script.js> [args...]]`
 // Embedded QuickJS-ng runner & interactive REPL backed by `JsEngine`.
 #include <cstdio>
 #include <span>
@@ -22,6 +22,7 @@ int commandJs(std::span<const std::string_view> args) {
   std::string targetPath;
   std::string inlineCode;
   bool hasInlineCode = false;
+  bool readStdin = false;
   std::string scriptPath;
   std::size_t scriptArgsStart = args.size();
   uint64_t timeoutMs = 0;
@@ -34,13 +35,17 @@ int commandJs(std::span<const std::string_view> args) {
 
   for (; i < args.size(); ++i) {
     const std::string_view arg = args[i];
-    if (arg == "-c" || arg == "-e" || arg == "--code") {
+    if (arg == "-f" || arg == "--file") {
       if (i + 1 >= args.size()) {
-        printError("js: '{}' requires a JavaScript code string", arg);
+        printError("js: '{}' requires a script file path", arg);
         return 1;
       }
-      inlineCode = std::string{args[++i]};
-      hasInlineCode = true;
+      scriptPath = std::string{args[++i]};
+      scriptArgsStart = i + 1;
+      break;
+    }
+    if (arg == "--stdin" || arg == "-") {
+      readStdin = true;
       continue;
     }
     if (arg == "--target" || arg == "-t") {
@@ -65,6 +70,11 @@ int commandJs(std::span<const std::string_view> args) {
     scriptPath = std::string{arg};
     scriptArgsStart = i + 1;
     break;
+  }
+
+  if (readStdin) {
+    inlineCode = readStdinUtf8();
+    hasInlineCode = true;
   }
 
   JsEngine engine;

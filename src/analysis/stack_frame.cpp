@@ -150,6 +150,13 @@ bool StackFrame::mayDeriveSpPointer(il::ExprId root) const {
   if (!root.valid() || !spRoot_.valid()) {
     return false;
   }
+  const unsigned spBits = function_->registers()[spRoot_].bits;
+  const il::Expr& rootExpr = function_->expr(root);
+  if (rootExpr.type.isScalarInteger() && spBits > 0 && rootExpr.type.bits() < spBits) {
+    // A narrower integer (e.g. 32-bit truncated hash/offset on 64-bit) cannot
+    // represent a full stack pointer.
+    return false;
+  }
   std::vector<il::ExprId> work{root};
   std::unordered_set<uint32_t> seen;
   while (!work.empty() && seen.size() < 256) {
@@ -159,9 +166,35 @@ bool StackFrame::mayDeriveSpPointer(il::ExprId root) const {
       continue;
     }
     const il::Expr& expr = function_->expr(id);
+    if (expr.type.isScalarInteger() && spBits > 0 && expr.type.bits() < spBits) {
+      continue;
+    }
     if (expr.op == il::ExprOp::EntryReg &&
         il::RegId{static_cast<uint32_t>(expr.immediate)} == spRoot_) {
       return true;
+    }
+    if (expr.op == il::ExprOp::Value) {
+      const il::ValueId vid{static_cast<uint32_t>(expr.immediate)};
+      if (function_->hasValue(vid) && function_->hasOp(function_->value(vid).definition)) {
+        const il::Op& def = function_->op(function_->value(vid).definition);
+        if (def.code == il::OpCode::Phi) {
+          for (const il::ExprId arm : function_->operands(def)) {
+            work.push_back(arm);
+          }
+        }
+      }
+      continue;
+    }
+    if (expr.op == il::ExprOp::And && expr.operandCount == 2) {
+      // Masking away all high address bits (`sp & 0xf`, `sp & 0xfff`) extracts
+      // an alignment/mod residue rather than a stack pointer, whereas pointer
+      // alignment (`sp & ~0xfULL`) keeps the high bits set.
+      uint64_t mask = 0;
+      if (spBits == 64 &&
+          ((function_->asConstant(expr.operands[1], mask) && (mask >> 32) == 0) ||
+           (function_->asConstant(expr.operands[0], mask) && (mask >> 32) == 0))) {
+        continue;
+      }
     }
     switch (expr.op) {
       case il::ExprOp::Add:

@@ -29,6 +29,7 @@
 
 #include <cstdint>
 #include <unordered_map>
+#include <unordered_set>
 #include <vector>
 
 #include "xdec/analysis/entry_reg.h"
@@ -72,7 +73,7 @@ struct PathExploreOptions {
 class PathExplorer {
  public:
   PathExplorer(const il::Function& function, ByteReader reader, const EntryRegFacts* entryRegs,
-              PathExploreOptions options);
+               PathExploreOptions options, ImmutableMemoryTest immutable = {});
 
   /// Runs the walk. Idempotent and lazy in spirit -- callers on the common
   /// case (tableCandidates or valueSetCandidates already answered every
@@ -90,19 +91,30 @@ class PathExplorer {
   /// add.
   [[nodiscard]] const std::vector<uint64_t>* targetsFor(uint64_t branchVa) const;
 
+  /// True when any explored path contributing targets for `branchVa` read from
+  /// writable (non-immutable) image memory. Such targets MUST NOT be accepted
+  /// as proven-complete; callers may use them only behind a runtime guard
+  /// (`kIndirectBranchGuarded`).
+  [[nodiscard]] bool usedWritableMemory(uint64_t branchVa) const noexcept {
+    return writableBranches_.contains(branchVa);
+  }
+
   [[nodiscard]] unsigned pathsExplored() const noexcept { return pathsExplored_; }
 
  private:
-  void recordIndirectTarget(uint64_t branchVa, const class SymValueSet& targetSet);
+  void recordIndirectTarget(uint64_t branchVa, const class SymValueSet& targetSet,
+                            bool usedWritable);
   [[nodiscard]] bool readable(uint64_t va) const;
 
   const il::Function* function_;
   ByteReader reader_;
   const EntryRegFacts* entryRegs_;
   PathExploreOptions options_;
+  ImmutableMemoryTest immutable_;
   bool explored_ = false;
   unsigned pathsExplored_ = 0;
   std::unordered_map<uint64_t, std::vector<uint64_t>> results_;
+  std::unordered_set<uint64_t> writableBranches_;
   /// A canary check's OpId index -> the successor BlockId that looks like
   /// its mismatch arm (see isLikelyCanaryFailArm). Absent entries mean no
   /// arm looked distinguishable enough to call -- both stay explorable.

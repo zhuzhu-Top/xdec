@@ -36,12 +36,74 @@
 // The pass needs the image: wire Manager::setImage or it fails loudly.
 #pragma once
 
+#include <cstdint>
 #include <memory>
+#include <unordered_map>
+#include <unordered_set>
 
 #include "xdec/pass/pass.h"
 
 namespace xdec::passes {
 
+/// Per-function multi-round cache for uniquely solved and negative keyed-base
+/// table scans (`keyedBaseCandidates`). The image's immutable table bytes never
+/// change across lift/settle rounds, so caching the exact anchor fingerprint
+/// turns repeated 32K-slot scans (~440 ms/round) into O(1) verification (~0.02 ms).
+struct KeyedBaseAnchorKey {
+  uint64_t anchorTableBase = 0;
+  int64_t anchorOffset = 0;
+  uint64_t anchorBias = 0;
+  uint64_t anchorKeyScale = 0;
+
+  bool operator==(const KeyedBaseAnchorKey&) const noexcept = default;
+};
+
+struct KeyedBaseAnchorKeyHash {
+  std::size_t operator()(const KeyedBaseAnchorKey& k) const noexcept {
+    std::size_t h = std::hash<uint64_t>{}(k.anchorTableBase);
+    h ^= std::hash<int64_t>{}(k.anchorOffset) + 0x9e3779b97f4a7c15ULL + (h << 6) + (h >> 2);
+    h ^= std::hash<uint64_t>{}(k.anchorBias) + 0x9e3779b97f4a7c15ULL + (h << 6) + (h >> 2);
+    h ^= std::hash<uint64_t>{}(k.anchorKeyScale) + 0x9e3779b97f4a7c15ULL + (h << 6) + (h >> 2);
+    return h;
+  }
+};
+
+struct KeyedBaseFailedKey {
+  uint64_t branchVa = 0;
+  uint64_t anchorTableBase = 0;
+  int64_t anchorOffset = 0;
+  uint64_t anchorBias = 0;
+  uint64_t anchorKeyScale = 0;
+  std::size_t constraintCount = 0;
+
+  bool operator==(const KeyedBaseFailedKey&) const noexcept = default;
+};
+
+struct KeyedBaseFailedKeyHash {
+  std::size_t operator()(const KeyedBaseFailedKey& k) const noexcept {
+    std::size_t h = std::hash<uint64_t>{}(k.branchVa);
+    h ^= std::hash<uint64_t>{}(k.anchorTableBase) + 0x9e3779b97f4a7c15ULL + (h << 6) + (h >> 2);
+    h ^= std::hash<int64_t>{}(k.anchorOffset) + 0x9e3779b97f4a7c15ULL + (h << 6) + (h >> 2);
+    h ^= std::hash<uint64_t>{}(k.anchorBias) + 0x9e3779b97f4a7c15ULL + (h << 6) + (h >> 2);
+    h ^= std::hash<uint64_t>{}(k.anchorKeyScale) + 0x9e3779b97f4a7c15ULL + (h << 6) + (h >> 2);
+    h ^= std::hash<std::size_t>{}(k.constraintCount) + 0x9e3779b97f4a7c15ULL + (h << 6) + (h >> 2);
+    return h;
+  }
+};
+
+struct KeyedBaseCache {
+  std::unordered_set<uint64_t> noKeyedBaseBranches;
+  std::unordered_map<KeyedBaseAnchorKey, uint64_t, KeyedBaseAnchorKeyHash> solvedByAnchor;
+  std::unordered_set<KeyedBaseFailedKey, KeyedBaseFailedKeyHash> failedAnchors;
+};
+
 [[nodiscard]] std::unique_ptr<pass::Pass> makeResolveIndirectPass();
+
+/// Re-materializes uniquely proven keyed-base constants on already-resolved
+/// `IndirectBranch`es (whose constant substitution was lost across a re-lift).
+/// Running this before `fold-resolved-branch` lets 2-way branches fold into
+/// `CondBranch` and `dom-cond` prune spurious dead edges before downstream
+/// branches are probed.
+[[nodiscard]] bool materializeResolvedKeyedBases(pass::Context& context);
 
 }  // namespace xdec::passes

@@ -130,6 +130,12 @@ class Manager {
   /// What resolution does with a branch it cannot answer (see
   /// Context::setSealUnresolvedBranches).
   void setSealUnresolvedBranches(bool seal) noexcept { seal_ = seal; }
+  void setAllowGuardedDispatch(bool allow) noexcept { allowGuardedDispatch_ = allow; }
+  void setFunctionExtent(uint64_t start, uint64_t end) noexcept {
+    functionStart_ = start;
+    functionEnd_ = end;
+  }
+  void setKeyedBaseCache(passes::KeyedBaseCache* cache) noexcept { keyedBaseCache_ = cache; }
 
   /// The discovery sink every pass's Context reports newly found code into
   /// (see Context::setDiscoverySink).
@@ -161,6 +167,10 @@ class Manager {
   const types::SyscallTable* syscalls_ = nullptr;
   NameAt names_;
   bool seal_ = false;
+  bool allowGuardedDispatch_ = false;
+  uint64_t functionStart_ = 0;
+  uint64_t functionEnd_ = 0;
+  passes::KeyedBaseCache* keyedBaseCache_ = nullptr;
   std::function<void(const Discovery&)> discoverySink_;
   const analysis::EntryRegFacts* entryRegs_ = nullptr;
   const analysis::CallSiteFacts* callSiteFacts_ = nullptr;

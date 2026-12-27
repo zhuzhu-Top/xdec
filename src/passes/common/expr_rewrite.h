@@ -7,6 +7,7 @@
 #include <vector>
 
 #include "xdec/il/function.h"
+#include "xdec/obs/job.h"
 
 namespace xdec::passes {
 
@@ -242,8 +243,12 @@ template <typename RewriteFn>
 bool rewriteAllOperands(il::Function& function, RewriteFn&& rewrite) {
   bool changed = false;
   std::vector<il::ExprId> rewritten;
+  unsigned opsVisited = 0;
   for (const il::BlockId bid : function.blockHandles()) {
     for (const il::OpId oid : function.block(bid).ops) {
+      if ((++opsVisited & 0x3ffu) == 0) {
+        obs::checkpoint("expr-rewrite");
+      }
       const auto operands = function.operands(function.op(oid));
       if (!operands.empty()) {
         rewritten.assign(operands.begin(), operands.end());

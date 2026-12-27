@@ -24,6 +24,7 @@
 #include <functional>
 #include <optional>
 #include <span>
+#include <vector>
 
 #include "xdec/il/function.h"
 #include "xdec/support/bits.h"
@@ -76,6 +77,8 @@ struct JumpTable {
   ///   - Offset tables:  `anchor + sext(((load32(...) ^ entryXor) + entryBias))`
   uint64_t entryBias = 0;
   uint64_t entryXor = 0;
+  /// Alternate bases from a finite Select-of-constant-offsets affine peel.
+  std::vector<uint64_t> extraBases{};
 };
 
 /// Matches `target` (an IndirectBranch's operand) against the table families

@@ -60,7 +60,6 @@ add_executable(xdec_tests
   analysis/test_typed_variables.cpp
   analysis/test_variables.cpp
   analysis/test_vtable_call.cpp
-  analysis/test_write_free_data.cpp
   analysis/test_xrefs.cpp
   decompile/test_callee_contracts.cpp
   decompile/test_driver.cpp

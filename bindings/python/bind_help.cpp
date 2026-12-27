@@ -74,9 +74,8 @@ Navigation, Disassembly & Analysis:
   img.callees(func_va)                     # direct/stub/branch-island callees inside function
   img.coverage(limit=20)                   # AArch64 spec coverage summary across executable code
   img.discover_roots() -> list[int]
-  img.is_write_free_data(va, size=8) -> bool
   img.symbolic_import_map() -> dict[int, str]
-  img.make_layered_memory(fold_write_free_data=False, bind_symbolic_imports=False)
+  img.make_layered_memory(bind_symbolic_imports=False)
 )";
 
 constexpr const char* kTopicDecompile = R"(# Topic: decompile (Native C/ObjC & Mid-Pipeline IL Decompilation)
@@ -91,7 +90,6 @@ Single-function decompilation:
       capture_ast=True,          # populates out.ast (HlFunction)
       callsite_facts=None,       # optional CallSiteFacts from analyze_program()
       memory=None,               # optional LayeredMemory overlay
-      fold_write_free_data=True,
       lang="c",                  # "c" or "objc"
   )
   out.c_text                     # str: clean Hex-Rays-style C or ObjC
@@ -161,7 +159,7 @@ Submodule `xdec.il`:
 constexpr const char* kTopicDevirt = R"(# Topic: devirt (Library-First VM Devirtualization SDK)
 
 Submodule `xdec.devirt`:
-  mem = img.make_layered_memory(fold_write_free_data=True, bind_symbolic_imports=True)
+  mem = img.make_layered_memory(bind_symbolic_imports=True)
   mem.add_overlay(base_va, raw_bytes, immutable=True)
   reg = xdec.devirt.MemoryRegion(...)            # PrivateStack / ReadOnlyTable / GlobalMutable
   spec = xdec.devirt.Specializer(...)            # state-driven constant-propagation CFG specialization

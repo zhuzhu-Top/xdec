@@ -36,17 +36,21 @@
 #include "xdec/binary/macho_metadata.h"
 #include "xdec/decompile/driver.h"
 #include "xdec/decompile/emit.h"
+#include "xdec/decompile/from_il.h"
 #include "xdec/decompile/program_analyzer.h"
+#include "xdec/devirt/specializer.h"
 #include "xdec/il/printer.h"
 #include "xdec/pass/observe.h"
 #include "xdec/pass/registry.h"
 #include "xdec/passes/builtin.h"
+#include "xdec/passes/local_simplify.h"
 #include "xdec/plugin/loader.h"
 #include "xdec/obs/span.h"
 #include "xdec/spec/lift.h"
 #include "xdec/storage/tracedb.h"
 #include "xdec/support/json.h"
 #include "xdec/types/syscall_table.h"
+#include "xdec/wasm/wasm_lift.h"
 
 namespace xdec::cli {
 
@@ -315,10 +319,121 @@ int commandObserve(std::string_view path, uint64_t address, std::span<const std:
   return best;
 }
 
+int commandDecompileWasm(std::string_view path, std::span<const std::string_view> options) {
+  std::ifstream in(std::filesystem::path{path}, std::ios::binary);
+  if (!in) {
+    printError("cannot open wasm file '{}'", path);
+    return 1;
+  }
+  std::vector<uint8_t> raw((std::istreambuf_iterator<char>(in)),
+                           std::istreambuf_iterator<char>());
+  auto parsed = xdec::wasm::parseModule(std::as_bytes(std::span<const uint8_t>(raw)));
+  if (!parsed) {
+    return reportError(parsed.error());
+  }
+  const auto& mod = *parsed;
+
+  std::filesystem::path outPath;
+  std::filesystem::path outDir;
+  std::string matchPattern;
+  std::vector<std::string> queries;
+  bool dumpIl = false;
+  bool specialize = false;
+  bool immutableData = false;
+
+  for (std::size_t i = 0; i < options.size(); ++i) {
+    const std::string_view opt = options[i];
+    const auto val = [&]() -> std::string_view {
+      return (++i < options.size()) ? options[i] : std::string_view{};
+    };
+    if (!opt.starts_with("-")) {
+      queries.emplace_back(opt);
+    } else if (opt == "-s" || opt == "--symbol") {
+      queries.emplace_back(val());
+    } else if (opt == "--match") {
+      matchPattern = std::string{val()};
+    } else if (opt == "-o" || opt == "--out") {
+      outPath = std::filesystem::path{std::string{val()}};
+    } else if (opt == "--out-dir") {
+      outDir = std::filesystem::path{std::string{val()}};
+    } else if (opt == "--dump-il") {
+      dumpIl = true;
+    } else if (opt == "--specialize") {
+      specialize = true;
+    } else if (opt == "--immutable-data") {
+      immutableData = true;
+    }
+  }
+
+  std::vector<std::size_t> targets;
+  for (const auto& q : queries) {
+    if (const auto byName = mod.findCodeIndexByName(q)) {
+      targets.push_back(*byName);
+      continue;
+    }
+    uint64_t idx = 0;
+    if (parseNumber(q, idx) && idx < mod.functions.size()) {
+      targets.push_back(static_cast<std::size_t>(idx));
+      continue;
+    }
+    printError("wasm function '{}' not found (use export name, wasm_func_<id>, or code_index)", q);
+    return 1;
+  }
+  if (!matchPattern.empty()) {
+    for (const auto& fn : mod.functions) {
+      if (matchesQueryCI(mod.funcName(fn.funcIndex), matchPattern)) {
+        targets.push_back(fn.codeIndex);
+      }
+    }
+  }
+  if (targets.empty()) {
+    printError("decompile <wasm> requires at least one function name, code_index, or --match");
+    return 1;
+  }
+
+  xdec::wasm::WasmDecompileOptions wOpts;
+  wOpts.immutableData = immutableData;
+  wOpts.specialize = specialize;
+  wOpts.maxNodes = 32768;
+  wOpts.captureAst = false;
+
+  std::string combined;
+  for (const std::size_t codeIdx : targets) {
+    auto res = xdec::wasm::decompileFunction(mod, codeIdx, wOpts);
+    if (!res) {
+      return reportError(res.error());
+    }
+    std::string cSrc = std::move(res->cSource);
+    if (dumpIl && res->function) {
+      cSrc += "\n/* IL:\n" + xdec::il::print(*res->function) + "\n*/\n";
+    }
+    if (!outDir.empty()) {
+      std::filesystem::create_directories(outDir);
+      const auto file = outDir / (res->name + ".c");
+      std::ofstream out(file, std::ios::binary | std::ios::trunc);
+      out.write(cSrc.data(), static_cast<std::streamsize>(cSrc.size()));
+    } else {
+      if (!combined.empty()) combined += "\n";
+      combined += cSrc;
+    }
+  }
+
+  if (!outPath.empty()) {
+    std::ofstream out(outPath, std::ios::binary | std::ios::trunc);
+    out.write(combined.data(), static_cast<std::streamsize>(combined.size()));
+  } else if (outDir.empty()) {
+    printLine(combined);
+  }
+  return 0;
+}
+
 /// The full pipeline: discover and lift, resolve, recover variables,
 /// structure, emit C. Supports single address, multiple addresses, `-s <sym>`,
 /// and `--match <pattern> [--out-dir <dir>] [-j <threads>]` batch mode.
 int commandDecompile(std::string_view path, std::span<const std::string_view> options) {
+  if (detectTargetKind(path) == TargetKind::Wasm) {
+    return commandDecompileWasm(path, options);
+  }
   std::filesystem::path outPath;
   std::filesystem::path outDir;
   std::filesystem::path enginePath;

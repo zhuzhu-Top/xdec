@@ -301,6 +301,12 @@ class FoldResolvedBranch final : public pass::FunctionPass {
       if (terminator.code != il::OpCode::IndirectBranch) {
         continue;
       }
+      // Guarded speculative dispatches carry a runtime target check + fallback
+      // (`kIndirectBranchGuarded`); never collapse them into an unconditional
+      // Branch or unguarded 2-way CondBranch.
+      if ((terminator.payload & il::kIndirectBranchGuarded) != 0) {
+        continue;
+      }
       // First prune stale carried jump-table targets if the index set has
       // strictly narrowed (e.g. from 4 round-1 targets down to 2).
       if (image != nullptr && !function.operands(terminator).empty() &&

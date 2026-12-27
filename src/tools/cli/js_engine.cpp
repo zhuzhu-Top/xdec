@@ -17,6 +17,7 @@
 #include <thread>
 #include <vector>
 
+#include "common.h"
 #include "js_bind_internal.h"
 #include "xdec/dex/apk_zip.h"
 #include "xdec/obs/job.h"
@@ -180,9 +181,10 @@ std::string helpTextForTopic(std::string_view topic) {
   static constexpr const char* kOverview = R"(# xdec Embedded JavaScript (QuickJS-ng ES2023) API Map
 
 Pre-bound globals in `xdec js` / `xdec serve --mcp`:
-  xdec          Core API namespace (`xdec.open`, `xdec.help`, `xdec.openImage`, `xdec.openApk`)
+  xdec          Core API namespace (`xdec.open`, `xdec.help`, `xdec.openImage`, `xdec.openApk`, `xdec.openWasm`)
   img           Active native BinaryImage (ELF / Mach-O / dyld shared cache), if opened
   apk           Active Android DexWorkspace (APK / DEX), if opened
+  wasm          Active WebAssembly WasmModule (.wasm), if opened
   targets       Map of all opened targets (`targets[alias]`); `open_target(path, alias?)`
   fs / zlib     Unrestricted local file I/O & RFC-1951 inflate
   hex / hexdump Formatting helpers (`hex(va)`, `hexdump(u8arr, baseVa?)`)
@@ -195,6 +197,12 @@ Call `xdec.help("<topic>")` for full signatures & recipes:
   "ast"         Structured Dual-View AST (out.ast: name, params, body, switches)
   "dex"         APK/DEX: info, decodeManifest, nativeLibs, listClasses/Methods/Strings,
                 findXrefs, disasmMethod, decompileClass/Method, openSo, jniBridges
+  "wasm"        WebAssembly: openWasm, listFunctions/Imports/Exports/Globals/Elements,
+                callers/callees/xrefs, decompileFunction, specializeFunction, evalFunction
+  "js"          Built-in Babel-style JS AST & Anti-OLLVM/VMP: xdec.js.parse/generate/traverse/
+                transform/types/passes (Scope, Binding, NodePath, evaluate, summarizeSwitchHandlers)
+  "toolkit"     JS Deobfuscation & Custom VMP: xdec.sandboxEval, xdec.simplifyExpr,
+                xdec.createILBuilder (direct custom bytecode -> xdec IL -> decompile/specialize)
   "exec"        Bit-exact IL Interpreter: out.exec({ args: [...], regs: {...}, mem: {...} })
   "fs"          Local I/O: fs.readText, fs.writeText, fs.readBytes, fs.writeBytes, fs.listDir
 
@@ -234,8 +242,6 @@ Navigation & Disassembly:
   img.callers(targetVa, depthOrOpts?, limit?) // recursive callers; opts: { depth, limit, section, start, end, allow_large }
   img.callees(funcVa)                       // [{ call_va, target_va, name }]
   img.coverage(limitOrOpts?)                // { covered, total, pct, top_rules }; opts: { limit, section, start, end, allow_large }
-  img.isWriteFreeData(va, size=8) -> bool
-  img.buildWriteFreeIndex()                 // explicitly build whole-image write-free & lazy-table indices
   img.analyzeProgram(roots?, opts?)         // whole-program inter-procedural analysis (WPA); caches CallSiteFacts for subsequent decompile() calls
 )";
 
@@ -249,7 +255,6 @@ Navigation & Disassembly:
     max_blocks: 0,              // 0 = unlimited; >0 caps lifted basic blocks for bounded subgraph slicing
     seed_regs: {},              // optional entry register constants (e.g. { x30: 0x10127a2d0, x22: 0x10 })
     resolve_enclosing: false,   // true = snap mid-function VA to functionAt(va).start
-    fold_write_free_data: false,// true = run whole-image write-free & lazy-table analysis (slow on huge binaries)
     return_sites: false,        // true = build whole-image call-site return index for callee demand
     capture_ast: true,
   });
@@ -290,6 +295,86 @@ Returned in `out.ast` from `img.decompile(va, { capture_ast: true })`:
   const so = apk.openSo("libfoo.so")        // returns full Image object (in-memory, zero temp files)
 )";
 
+  static constexpr const char* kWasm = R"(# Topic: wasm (WebAssembly Inspection, Decompilation & Anti-OLLVM)
+
+  const m = xdec.openWasm("module.wasm")    // or `xdec run module.wasm` (binds global `wasm`)
+  m.info()                                  // { num_types, num_imports, num_functions, num_exports, ... }
+  m.listFunctions(grep="", limit=200)       // [{ code_index, func_index, name, export_name, params, results, code_size }]
+  m.listExports()                           // [{ name, kind, kind_name, index, func_name? }]
+  m.listImports()                           // [{ module, name, kind, type_index, func_index? }]
+  m.listGlobals()                           // [{ index, imported, type, mutable, init_value, has_init, va }]
+  m.listElements()                          // [{ table_index, offset, func_indices, func_names }]
+  m.resolveTableSlot(slot, tableIdx=0)      // resolve call_indirect table slot -> function info or null
+  m.listDataSegments() / m.readDataSegment(idx)
+  m.readMemory(offset, len) -> Uint8Array   // assembled linear memory view across active data segments
+  m.strings(grep="", minLen=4, limit=200)   // printable ASCII strings in active data segments
+  m.callers(indexOrName, limit=200)         // direct callers of a defined or imported function
+  m.callees(indexOrName)                    // direct callees and indirect call sites inside a function
+  m.xrefs(addrOrStart, endOrOpts?, limit?)  // functions referencing constant / memory offset
+  m.liftFunction(indexOrName)               // raw xdec IL (accepts export name, "wasm_func_<id>", or code_index)
+  m.decompileFunction(indexOrName, {
+    immutable_data: false,
+    names: { "a.I": "js_host_helper" },     // rename host imports (adds extern provenance header)
+    capture_ast: true,
+    dump_il: false,
+  })
+  m.specializeFunction(indexOrName, {       // anti-OLLVM state-machine specialization
+    state_regs: "auto" | ["l2"],            // omit or "auto" to auto-detect CFF state register
+    max_nodes: 8192,
+    names: {},
+  })
+  m.evalFunction(indexOrName, [arg0, ...], { // bit-exact IL interpreter (supports inter-procedural calls & signed ints)
+    max_steps: 200000, max_depth: 32,
+  })
+)";
+
+  static constexpr const char* kJsAst = R"HELP(# Topic: js (Built-in Babel-style ES2023 AST, Scope/Binding & Anti-OLLVM/VMP)
+
+  const { parse, parseExpression, generate, traverse, transform, types: t, passes } = xdec.js;
+
+  // 1. Standard ES2023 ESTree Parser & Codegen (bundled acorn 8.8.2, zero Node.js dep)
+  const ast = parse(code, { locations: false });
+  const out = generate(ast, { indent: "  ", compact: false });
+
+  // 2. Babel-compatible Visitor Traversal with NodePath + Scope + Binding
+  traverse(ast, {
+    CallExpression(path) {
+      const b = path.scope.getBinding(path.node.callee.name); // { constant, referencePaths, constantViolations }
+      const ev = path.get("arguments.0").evaluate();          // folds constants & xdec.simplifyExpr MBA
+      path.replaceWith(t.stringLiteral("decoded"));           // also replaceWithMultiple, remove, insertBefore/After
+    },
+  });
+
+  // 3. Built-in Generic Deobfuscation Passes & Multi-Round Fixpoint Driver
+  const res = transform(code, [
+    passes.propertyNormalize(),                // a["b"] -> a.b, !0 -> true, void 0 -> undefined
+    passes.sequenceSplit(),                    // split statement-level comma expressions
+    passes.inlineConstants(),                  // inline immutable literal bindings via Scope
+    passes.constantFold({ signedConst: true }),// literal + xdec.simplifyExpr MBA + dead branch elim
+    passes.unflattenOrder(),                   // "3|0|2|1".split("|") order-array CFF
+    passes.unflattenStateMachine({ seedState: {} }), // single-var & multi-var CFF unflattening
+  ], { maxRounds: 6 });
+
+  // 4. VMP Handler Discovery Helper (for lifting custom JS VMP -> xdec.createILBuilder)
+  const handlers = xdec.js.summarizeSwitchHandlers(switchNode);
+)HELP";
+
+  static constexpr const char* kToolkit = R"HELP(# Topic: toolkit (JS Deobfuscation & Custom VMP Devirtualization)
+
+  // 1. Isolated QuickJS sandbox (no fs/xdec access, enforces timeout & memory limit)
+  const r = xdec.sandboxEval(code, { timeout_ms: 500, memory_limit: 16*1024*1024, globals: {} })
+  // -> { ok, value, json, error, timed_out }
+
+  // 2. General Algebra / MBA / Poly2 mod-2^k / KnownBits expression simplifier
+  const s = xdec.simplifyExpr("(x ^ y) + 2 * (x & y)", { bits: 32, unsigned: false })
+  // -> { simplified, is_const, value, changed, vars }
+
+  // 3. Direct custom VMP bytecode -> xdec IL -> Decompile / Specialize / Eval
+  const b = xdec.createILBuilder({ name: "vmp_fn", params: ["p0", "p1"], ret: "ret0", regs: ["r0", "pc"], bits: 32 })
+  // b.block(va), b.const(v, bits), b.readReg/writeReg, b.binary/unary/cast/select, b.load/store,
+  // b.branch/condBranch/ret, b.seedMemory(baseVa, bytes, immutable), b.decompile(), b.specialize(), b.eval(args)
+)HELP";
+
   static constexpr const char* kExec = R"(# Topic: exec (Deterministic Bit-Exact IL Interpreter)
 
 Run directly on any decompile result `out = img.decompile(va)`:
@@ -325,10 +410,15 @@ Run directly on any decompile result `out = img.decompile(va)`:
   if (key == "decompile" || key == "c") return kDecompile;
   if (key == "ast" || key == "hl") return kAst;
   if (key == "dex" || key == "apk" || key == "jni" || key == "java") return kDex;
+  if (key == "wasm" || key == "webassembly") return kWasm;
+  if (key == "js" || key == "babel" || key == "jsast" || key == "deobf") return kJsAst;
+  if (key == "toolkit" || key == "vmp" || key == "sandbox" || key == "il" || key == "algebra")
+    return kToolkit;
   if (key == "exec" || key == "interp" || key == "interpreter") return kExec;
   if (key == "fs" || key == "io" || key == "zlib") return kFs;
   return std::string{"Unknown help topic '"} + std::string{topic} +
-         "'. Available topics: overview, image, decompile, ast, dex, exec, fs.\n\n" + kOverview;
+         "'. Available topics: overview, image, decompile, ast, dex, wasm, js, toolkit, exec, fs.\n\n" +
+         kOverview;
 }
 
 }  // namespace js
@@ -504,6 +594,11 @@ JSValue jsOpenApk(JSContext* ctx, JSValueConst, int argc, JSValueConst* argv) {
   return js::openDexJs(ctx, js::toStdString(ctx, argv[0]));
 }
 
+JSValue jsOpenWasm(JSContext* ctx, JSValueConst, int argc, JSValueConst* argv) {
+  if (argc < 1) return JS_ThrowTypeError(ctx, "openWasm(path) requires a path");
+  return js::openWasmJs(ctx, js::toStdString(ctx, argv[0]));
+}
+
 JSValue jsOpenTarget(JSContext* ctx, JSValueConst, int argc, JSValueConst* argv) {
   if (argc < 1) return JS_ThrowTypeError(ctx, "open_target(path, alias?) requires a path");
   const std::string path = js::toStdString(ctx, argv[0]);
@@ -514,15 +609,16 @@ JSValue jsOpenTarget(JSContext* ctx, JSValueConst, int argc, JSValueConst* argv)
   if (alias.empty()) {
     alias = std::filesystem::path{path}.filename().string();
   }
-  std::string low = path;
-  for (char& c : low) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
-  const bool isDex = low.ends_with(".apk") || low.ends_with(".dex");
+  const TargetKind kind = detectTargetKind(path);
+  const bool isDex = (kind == TargetKind::ApkOrDex);
+  const bool isWasm = (kind == TargetKind::Wasm);
 
-  JSValue obj = isDex ? js::openDexJs(ctx, path) : js::openImageJs(ctx, path);
+  JSValue obj = isDex ? js::openDexJs(ctx, path)
+                      : (isWasm ? js::openWasmJs(ctx, path) : js::openImageJs(ctx, path));
   if (JS_IsException(obj)) return obj;
 
   JSValue global = JS_GetGlobalObject(ctx);
-  JS_SetPropertyStr(ctx, global, isDex ? "apk" : "img", JS_DupValue(ctx, obj));
+  JS_SetPropertyStr(ctx, global, isDex ? "apk" : (isWasm ? "wasm" : "img"), JS_DupValue(ctx, obj));
   JSValue targets = JS_GetPropertyStr(ctx, global, "targets");
   if (JS_IsObject(targets)) {
     JS_SetPropertyStr(ctx, targets, alias.c_str(), JS_DupValue(ctx, obj));
@@ -553,6 +649,7 @@ constexpr const char* kBootstrapJs = R"JS(
 globalThis.targets = {};
 globalThis.img = null;
 globalThis.apk = null;
+globalThis.wasm = null;
 globalThis._last_out = "";
 globalThis.__xdec_fmt = function(v) {
   if (v instanceof Error) {
@@ -600,6 +697,7 @@ JsEngine::JsEngine() : impl_(std::make_unique<Impl>()) {
 
   js::initImageClass(impl_->ctx);
   js::initDexClass(impl_->ctx);
+  js::initWasmClass(impl_->ctx);
 
   JSContext* ctx = impl_->ctx;
   JSValue global = JS_GetGlobalObject(ctx);
@@ -638,7 +736,9 @@ JsEngine::JsEngine() : impl_(std::make_unique<Impl>()) {
   JS_SetPropertyStr(ctx, xdecObj, "open", JS_NewCFunction(ctx, jsOpenTarget, "open", 2));
   JS_SetPropertyStr(ctx, xdecObj, "openImage", JS_NewCFunction(ctx, jsOpenImage, "openImage", 1));
   JS_SetPropertyStr(ctx, xdecObj, "openApk", JS_NewCFunction(ctx, jsOpenApk, "openApk", 1));
+  JS_SetPropertyStr(ctx, xdecObj, "openWasm", JS_NewCFunction(ctx, jsOpenWasm, "openWasm", 1));
   JS_SetPropertyStr(ctx, xdecObj, "help", JS_NewCFunction(ctx, jsHelp, "help", 1));
+  js::initToolkitApis(ctx, xdecObj);
   JS_SetPropertyStr(ctx, global, "xdec", xdecObj);
 
   JS_FreeValue(ctx, global);
@@ -670,9 +770,12 @@ JsOpenResult JsEngine::openTarget(std::string_view path, std::string_view alias)
     return res;
   }
 
+  const TargetKind kind = detectTargetKind(path);
   std::string low{path};
   for (char& c : low) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
-  res.kind = low.ends_with(".apk") ? "apk" : (low.ends_with(".dex") ? "dex" : "image");
+  res.kind = (kind == TargetKind::ApkOrDex)
+                 ? (low.ends_with(".dex") ? "dex" : "apk")
+                 : (kind == TargetKind::Wasm ? "wasm" : "image");
   res.alias = alias.empty() ? std::filesystem::path{path}.filename().string() : std::string{alias};
 
   JSValue infoFn = JS_GetPropertyStr(ctx, obj, "info");
@@ -834,7 +937,7 @@ struct EvalRunOutcome {
 
 JsEvalResult JsEngine::eval(std::string_view code, uint64_t timeoutMs,
                             std::size_t maxOutputBytes,
-                            const std::atomic<bool>* externalCancel) {
+                            const std::atomic<bool>* externalCancel, bool echoResult) {
   JsEvalResult res;
   std::string captured;
   impl_->state.activeOut = &captured;
@@ -859,7 +962,7 @@ JsEvalResult JsEngine::eval(std::string_view code, uint64_t timeoutMs,
     }
   } else {
     res.ok = true;
-    if (!JS_IsUndefined(run.value)) {
+    if (echoResult && !JS_IsUndefined(run.value)) {
       const std::string repr = js::formatJsValue(ctx, run.value);
       if (!repr.empty()) {
         if (!captured.empty() && captured.back() != '\n') captured.push_back('\n');
@@ -892,13 +995,12 @@ JsEvalResult JsEngine::eval(std::string_view code, uint64_t timeoutMs,
 int JsEngine::runFile(std::string_view scriptPath,
                       std::span<const std::string_view> scriptArgs,
                       uint64_t timeoutMs) {
-  std::ifstream in(std::filesystem::path{scriptPath}, std::ios::binary);
-  if (!in) {
+  std::string src;
+  if (!readScriptFileUtf8(scriptPath, src)) {
     std::fprintf(stderr, "error: cannot open script '%.*s'\n",
                  static_cast<int>(scriptPath.size()), scriptPath.data());
     return 1;
   }
-  const std::string src((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
 
   JSContext* ctx = impl_->ctx;
   JSValue argvArr = JS_NewArray(ctx);
@@ -939,7 +1041,8 @@ int JsEngine::runRepl() {
     if (!std::getline(std::cin, line)) break;
     if (line == ".exit" || line == ".quit") break;
     if (line.empty()) continue;
-    const JsEvalResult r = eval(line, /*timeoutMs=*/0, /*maxOutputBytes=*/0);
+    const JsEvalResult r =
+        eval(line, /*timeoutMs=*/0, /*maxOutputBytes=*/0, nullptr, /*echoResult=*/true);
     if (!r.output.empty()) {
       std::fwrite(r.output.data(), 1, r.output.size(), stdout);
       std::fflush(stdout);

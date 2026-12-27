@@ -42,6 +42,14 @@ void initImageClass(JSContext* ctx);
 void initDexClass(JSContext* ctx);
 [[nodiscard]] JSValue openDexJs(JSContext* ctx, std::string_view path);
 
+/// Registers the `WasmModule` JS class.
+void initWasmClass(JSContext* ctx);
+[[nodiscard]] JSValue openWasmJs(JSContext* ctx, std::string_view path);
+
+/// Registers JS deobfuscation & devirtualization toolkit APIs (`sandboxEval`,
+/// `simplifyExpr`, `createILBuilder`) on the `xdec` namespace object.
+void initToolkitApis(JSContext* ctx, JSValue xdecObj);
+
 /// Returns concise JS API overview or topic reference.
 [[nodiscard]] std::string helpTextForTopic(std::string_view topic);
 

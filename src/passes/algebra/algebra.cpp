@@ -21,7 +21,9 @@
 
 #include "xdec/analysis/known_bits.h"
 #include "xdec/analysis/predicate.h"
+#include "xdec/analysis/stack_frame.h"
 #include "xdec/il/ceval.h"
+#include "xdec/obs/job.h"
 #include "xdec/obs/log.h"
 #include "xdec/passes/algebra_rules.h"
 #include "xdec/support/bits.h"
@@ -149,9 +151,21 @@ class Algebra {
 
     if (expr.operandCount > 0 && expr.op != il::ExprOp::Const &&
         expr.type.isScalarInteger() && expr.type.bits() <= 64) {
-      il::ConcreteValue value;
-      if (il::tryEvalConst(function_, id, value)) {
-        return function_.constant(expr.type, value.lo);
+      // Bottom-up post-order has already simplified every immediate operand, so
+      // a constant-foldable expression already has all-Const immediate operands;
+      // checking that in O(1) avoids recursive subtree walks on non-const DAGs.
+      bool allConst = true;
+      for (unsigned i = 0; i < expr.operandCount; ++i) {
+        if (function_.expr(expr.operands[i]).op != il::ExprOp::Const) {
+          allConst = false;
+          break;
+        }
+      }
+      if (allConst) {
+        il::ConcreteValue value;
+        if (il::tryEvalConst(function_, id, value)) {
+          return function_.constant(expr.type, value.lo);
+        }
       }
     }
 
@@ -294,7 +308,7 @@ class Algebra {
                                 function_.constant(expr.type, k1 & k2));
       }
       // Top-down DemandedBits pruning under constant mask `k2`.
-      const il::ExprId demLhs = simplifyDemandedBits(function_, x, k2);
+      const il::ExprId demLhs = simplifyDemandedBits(function_, x, k2, 0, &kbCache_);
       if (demLhs != x) {
         return function_.binary(il::ExprOp::And, demLhs, y);
       }
@@ -305,7 +319,7 @@ class Algebra {
     if (const il::ExprId s = matchMaskedShift(function_, expr); s.valid()) {
       return s;
     }
-    if (const il::ExprId bw = simplifyBitwiseAnd(function_, expr); bw.valid()) {
+    if (const il::ExprId bw = simplifyBitwiseAnd(function_, expr, &kbCache_); bw.valid()) {
       return bw;
     }
     if (const il::ExprId carry = matchCarryCompare(function_, expr); carry.valid()) {
@@ -321,8 +335,8 @@ class Algebra {
       il::ExprId mulB;
       if (topBits < w && pat::match(function_, x, pat::m_Mul(pat::m_Any(mulA), pat::m_Any(mulB)))) {
         const uint64_t demMask = lowMask(topBits);
-        const analysis::KnownBits kbA = analysis::computeKnownBits(function_, mulA, 12);
-        const analysis::KnownBits kbB = analysis::computeKnownBits(function_, mulB, 12);
+        const analysis::KnownBits kbA = analysis::computeKnownBits(function_, mulA, 12, &kbCache_);
+        const analysis::KnownBits kbB = analysis::computeKnownBits(function_, mulB, 12, &kbCache_);
         const uint64_t oneA = kbA.one & demMask;
         const uint64_t oneB = kbB.one & demMask;
         const uint64_t unkA = (~(kbA.one | kbA.zero)) & demMask;
@@ -414,7 +428,7 @@ class Algebra {
     if (function_.asConstant(expr.operands[1], amt) && amt == 0) {
       return expr.operands[0];
     }
-    if (const il::ExprId sr = simplifyShiftAndRotate(function_, expr); sr.valid()) {
+    if (const il::ExprId sr = simplifyShiftAndRotate(function_, expr, &kbCache_); sr.valid()) {
       return sr;
     }
     return id;
@@ -516,7 +530,7 @@ class Algebra {
         if (expr.type.isScalarInteger() && expr.type.bits() > 0 && expr.type.bits() <= 64 &&
             sourceType.isScalarInteger() && sourceType.bits() <= 64) {
           const uint64_t dem = expr.type.bits() >= 64 ? ~uint64_t{0} : lowMask(expr.type.bits());
-          const il::ExprId pruned = simplifyDemandedBits(function_, source, dem);
+          const il::ExprId pruned = simplifyDemandedBits(function_, source, dem, 0, &kbCache_);
           if (pruned != source) {
             return simplify(function_.cast(il::ExprOp::Trunc, expr.type, pruned), depth + 1);
           }
@@ -578,6 +592,177 @@ bool simplifyAlgebra(il::Function& function) {
       "domain={}, boolVal={}, mba={}){}",
       s.entries, s.memoHits, s.interned, s.depthCap, s.roundCap, s.hitAffine, s.hitBool,
       s.hitDomain, s.hitBoolVal, s.hitMba, changed ? ", changed" : "");
+  return changed;
+}
+
+bool simplifyAlgebraControlFlowCone(il::Function& function) {
+  const std::size_t exprN = function.exprCount();
+  const std::size_t valN = function.valueCount();
+  const analysis::StackFrame frame = analysis::StackFrame::compute(function);
+  const il::RegId spRoot = frame.stackPointer();
+
+  // Linear bottom-up pass over interned expressions (operands always precede
+  // parent in `Function`'s append-only expr pool) to detect `entry(sp)` refs.
+  std::vector<uint8_t> exprHasSp(exprN, 0);
+  if (spRoot.valid()) {
+    for (uint32_t i = 0; i < exprN; ++i) {
+      const il::Expr& e = function.expr(il::ExprId{i});
+      if (e.op == il::ExprOp::EntryReg &&
+          il::RegId{static_cast<uint32_t>(e.immediate)} == spRoot) {
+        exprHasSp[i] = 1;
+        continue;
+      }
+      for (unsigned k = 0; k < e.operandCount; ++k) {
+        const il::ExprId c = e.operands[k];
+        if (c.valid() && c.index() < exprN && exprHasSp[c.index()] != 0) {
+          exprHasSp[i] = 1;
+          break;
+        }
+      }
+    }
+  }
+
+  std::vector<uint8_t> opInCone(function.opCount(), 0);
+  std::vector<uint8_t> exprVisited(exprN, 0);
+  std::vector<il::OpId> opWork;
+  std::vector<il::ExprId> exprWork;
+
+  auto seedExpr = [&](il::ExprId root) {
+    if (!root.valid() || root.index() >= exprN || exprVisited[root.index()] != 0) {
+      return;
+    }
+    exprWork.push_back(root);
+    while (!exprWork.empty()) {
+      const il::ExprId cur = exprWork.back();
+      exprWork.pop_back();
+      if (!cur.valid() || cur.index() >= exprN || exprVisited[cur.index()] != 0) {
+        continue;
+      }
+      exprVisited[cur.index()] = 1;
+      const il::Expr& e = function.expr(cur);
+      if (e.op == il::ExprOp::Value) {
+        const il::ValueId vid{static_cast<uint32_t>(e.immediate)};
+        if (vid.valid() && vid.index() < valN && function.hasValue(vid)) {
+          const il::OpId def = function.value(vid).definition;
+          if (def.valid() && def.index() < opInCone.size() && function.hasOp(def) &&
+              opInCone[def.index()] == 0) {
+            opInCone[def.index()] = 1;
+            opWork.push_back(def);
+          }
+        }
+        continue;
+      }
+      for (unsigned k = 0; k < e.operandCount; ++k) {
+        exprWork.push_back(e.operands[k]);
+      }
+    }
+  };
+
+  auto seedOp = [&](il::OpId oid, bool targetOnly) {
+    if (!oid.valid() || oid.index() >= opInCone.size()) {
+      return;
+    }
+    if (opInCone[oid.index()] == 0) {
+      opInCone[oid.index()] = 1;
+    }
+    const auto ops = function.operands(function.op(oid));
+    if (targetOnly) {
+      if (!ops.empty()) {
+        seedExpr(ops[0]);
+      }
+    } else {
+      for (const il::ExprId arg : ops) {
+        seedExpr(arg);
+      }
+    }
+  };
+
+  for (const il::BlockId bid : function.blockHandles()) {
+    for (const il::OpId oid : function.block(bid).ops) {
+      const il::Op& op = function.op(oid);
+      switch (op.code) {
+        case il::OpCode::IndirectBranch:
+        case il::OpCode::CondBranch:
+        case il::OpCode::Return:
+          seedOp(oid, /*targetOnly=*/false);
+          break;
+        case il::OpCode::Call:
+          seedOp(oid, /*targetOnly=*/true);
+          break;
+        case il::OpCode::Store: {
+          const auto ops = function.operands(op);
+          if (!ops.empty()) {
+            const il::ExprId addr = ops[0];
+            const bool isConst = function.expr(addr).op == il::ExprOp::Const;
+            const bool touchesSp = addr.index() < exprN && exprHasSp[addr.index()] != 0;
+            if (isConst || touchesSp) {
+              seedOp(oid, /*targetOnly=*/false);
+            }
+          }
+          break;
+        }
+        default:
+          break;
+      }
+    }
+  }
+
+  while (!opWork.empty()) {
+    const il::OpId oid = opWork.back();
+    opWork.pop_back();
+    const auto ops = function.operands(function.op(oid));
+    for (const il::ExprId arg : ops) {
+      seedExpr(arg);
+    }
+  }
+
+  Algebra algebra(function);
+  bool changed = false;
+  std::vector<il::ExprId> rewritten;
+  unsigned opsVisited = 0;
+  for (const il::BlockId bid : function.blockHandles()) {
+    for (const il::OpId oid : function.block(bid).ops) {
+      if (oid.index() >= opInCone.size() || opInCone[oid.index()] == 0) {
+        continue;
+      }
+      if ((++opsVisited & 0x3ffu) == 0) {
+        obs::checkpoint("algebra-cone");
+      }
+      const il::Op& op = function.op(oid);
+      const auto operands = function.operands(op);
+      if (operands.empty()) {
+        continue;
+      }
+      if (op.code == il::OpCode::Call) {
+        // Only simplify the call target during discovery probes.
+        const il::ExprId next = algebra.simplify(operands[0]);
+        if (next != operands[0]) {
+          rewritten.assign(operands.begin(), operands.end());
+          rewritten[0] = next;
+          function.setOperands(oid, rewritten);
+          changed = true;
+        }
+        continue;
+      }
+      rewritten.assign(operands.begin(), operands.end());
+      bool touched = false;
+      for (il::ExprId& arg : rewritten) {
+        const il::ExprId next = algebra.simplify(arg);
+        touched |= next != arg;
+        arg = next;
+      }
+      if (touched) {
+        function.setOperands(oid, rewritten);
+        changed = true;
+      }
+    }
+  }
+  const auto& s = algebra.stats();
+  XDEC_LOG_DEBUG(
+      algebraLog(),
+      "algebra-cone: {} visits ({} memo, {} interned, affine={}, bool={}, domain={}, boolVal={}, mba={}){}",
+      s.entries, s.memoHits, s.interned, s.hitAffine, s.hitBool, s.hitDomain, s.hitBoolVal,
+      s.hitMba, changed ? ", changed" : "");
   return changed;
 }
 

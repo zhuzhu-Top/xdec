@@ -456,10 +456,10 @@ class Verifier {
         break;
       case OpCode::Call:
         // Below Ssa a call carries only its target; SSA construction appends
-        // the calling-convention argument values (target plus up to eight), and
-        // `vars` may append outgoing stack-passed arguments past those eight.
+        // the calling-convention argument values (which may exceed 8 for
+        // virtual/WASM ABIs), and `vars` may append outgoing stack arguments.
         if (atLeast(Maturity::Ssa)) {
-          const std::size_t maxOperands = atLeast(Maturity::Vars) ? 64 : 9;
+          constexpr std::size_t maxOperands = 64;
           if (operands.empty() || operands.size() > maxOperands) {
             error(std::format("op #{} call has {} operands, want 1..{}", opId.index(),
                               operands.size(), maxOperands),

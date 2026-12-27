@@ -14,12 +14,15 @@
 #include <span>
 #include <string>
 #include <string_view>
+#include <tuple>
 
 #include "il/il_test_support.h"
 #include "xdec/analysis/entry_reg.h"
+#include "xdec/analysis/path_explorer.h"
 #include "xdec/il/function.h"
 #include "xdec/il/verify.h"
 #include "xdec/pass/pass.h"
+#include "xdec/passes/fold_resolved_branch.h"
 #include "xdec/passes/resolve_indirect.h"
 
 namespace il = xdec::il;
@@ -413,4 +416,101 @@ TEST_CASE("uniquely-constrained keyed 2-level biased pointer table resolves with
   REQUIRE(targets.size() == 2);
   CHECK(std::find(targets.begin(), targets.end(), t0) != targets.end());
   CHECK(std::find(targets.begin(), targets.end(), t1) != targets.end());
+}
+
+TEST_CASE("guarded speculative dispatch resolves writable-data table pointer without write-free proof",
+          "[passes][resolve-indirect]") {
+  // A branch dispatching through a table base stored in writable `.data`
+  // (`0x40000`, initially `0x30000`) must stay unresolved under strict mode
+  // (`allowGuardedDispatch=false`), and resolve to in-function targets tagged
+  // `kIndirectBranchGuarded` when guarded dispatch is enabled — preserving
+  // runtime fallback semantics even through `fold-resolved-branch`.
+  auto buildFn = []() {
+    Function fn(Arch::AArch64, xdec::test::arm64Registers(), 0x1000);
+    const BlockId entry = fn.createBlock(0x1000);
+    fn.setEntryBlock(entry);
+    const BlockId t0 = fn.createBlock(0x1100);
+    const BlockId t1 = fn.createBlock(0x1200);
+    fn.appendReturn(t0, 0x1100);
+    fn.appendReturn(t1, 0x1200);
+
+    const ExprId x0 = fn.entryReg(fn.registers().find("x0"));
+    const ExprId cond = fn.binary(ExprOp::CmpEq, x0, fn.constant(Type::integer(64), 0));
+    const ExprId idx = fn.select(cond, fn.constant(Type::integer(64), 0),
+                                 fn.constant(Type::integer(64), 1));
+    const ExprId tblBase = fn.valueRef(
+        fn.appendLoad(entry, 0x1000, Type::integer(64), fn.constant(Type::integer(64), 0x40000)));
+    const ExprId addr = fn.binary(
+        ExprOp::Add, tblBase,
+        fn.binary(ExprOp::Shl, idx, fn.constant(Type::integer(64), 3)));
+    const ExprId target = fn.valueRef(fn.appendLoad(entry, 0x1004, Type::integer(64), addr));
+    fn.appendIndirectBranch(entry, 0x1008, target);
+    fn.rebuildEdges();
+    fn.setMaturity(Maturity::Ssa);
+    return std::tuple{std::move(fn), entry, t0, t1};
+  };
+
+  FakeTableImage image;
+  image.qwords[0x40000] = 0x30000;  // writable `.data` pointer to jump table
+  image.qwords[0x30000] = 0x1100;   // index 0 -> in-function t0
+  image.qwords[0x30008] = 0x1200;   // index 1 -> in-function t1
+  image.qwords[0x1100] = 0;
+  image.qwords[0x1200] = 0;
+
+  xdec::MemoryFacts facts;
+  facts.immutable = [](uint64_t va, uint64_t) { return va >= 0x30000 && va < 0x31000; };
+  facts.executable = [](uint64_t va) { return va == 0x1100 || va == 0x1200; };
+
+  xdec::analysis::PathExploreOptions noPathExplore;
+  noPathExplore.enabled = false;
+
+  // Strict mode (`allowGuardedDispatch=false`): even with PathExplorer enabled,
+  // targets derived from writable image bytes must be refused.
+  {
+    auto [fn, entry, t0, t1] = buildFn();
+    (void)t0;
+    (void)t1;
+    const auto pass = xdec::passes::makeResolveIndirectPass();
+    xdec::pass::Context ctx(fn);
+    ctx.setImage(image.reader());
+    ctx.setMemoryFacts(facts);
+    ctx.setFunctionExtent(0x1000, 0x2000);
+    const auto res = pass->run(ctx);
+    REQUIRE(res);
+    CHECK_FALSE(*res);
+    CHECK(fn.targets(terminatorOf(fn, entry)).empty());
+  }
+
+  // Guarded mode (`allowGuardedDispatch=true`): both PathExplorer and
+  // guardedSpeculativeCandidates resolve `{t0, t1}`, tag `kIndirectBranchGuarded`,
+  // and refuse unguarded folding.
+  for (const bool enablePathExplore : {true, false}) {
+    auto [fn, entry, t0, t1] = buildFn();
+    const auto pass = xdec::passes::makeResolveIndirectPass();
+    xdec::pass::Context ctx(fn);
+    ctx.setImage(image.reader());
+    ctx.setMemoryFacts(facts);
+    if (!enablePathExplore) {
+      ctx.setPathExploreOptions(&noPathExplore);
+    }
+    ctx.setFunctionExtent(0x1000, 0x2000);
+    ctx.setAllowGuardedDispatch(true);
+    const auto res = pass->run(ctx);
+    REQUIRE(res);
+    REQUIRE(*res);
+    const xdec::il::Op& term = terminatorOf(fn, entry);
+    CHECK((term.payload & xdec::il::kIndirectBranchGuarded) != 0);
+    const auto targets = fn.targets(term);
+    REQUIRE(targets.size() == 2);
+    CHECK(std::find(targets.begin(), targets.end(), t0) != targets.end());
+    CHECK(std::find(targets.begin(), targets.end(), t1) != targets.end());
+
+    // `fold-resolved-branch` must NOT collapse a guarded branch.
+    fn.setMaturity(Maturity::Resolved);
+    const auto fold = xdec::passes::makeFoldResolvedBranchPass();
+    const auto foldRes = fold->run(ctx);
+    REQUIRE(foldRes);
+    CHECK(terminatorOf(fn, entry).code == xdec::il::OpCode::IndirectBranch);
+    CHECK((terminatorOf(fn, entry).payload & xdec::il::kIndirectBranchGuarded) != 0);
+  }
 }

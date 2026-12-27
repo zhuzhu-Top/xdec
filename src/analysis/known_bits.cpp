@@ -840,6 +840,22 @@ std::optional<std::vector<uint64_t>> enumerateSmallDomainValues(
       rootExpr.op == il::ExprOp::Const || rootExpr.operandCount == 0) {
     return std::nullopt;
   }
+  // Fast reject / accept via KnownBits before paying for cut construction: a
+  // root whose approximate varying-bit count already exceeds the budget cannot
+  // become a small-domain constant under the same budget, and a root KnownBits
+  // already proves constant needs no enumeration.
+  {
+    const KnownBits rootKb = computeKnownBits(function, root, 6, cache);
+    if (rootKb.width == rootExpr.type.bits() && !rootKb.hasConflict()) {
+      if (rootKb.isConstant()) {
+        return std::vector<uint64_t>{rootKb.constantValue()};
+      }
+      const uint64_t varying = rootKb.widthMask() & ~(rootKb.zero | rootKb.one);
+      if (static_cast<unsigned>(std::popcount(varying)) > maxVaryingBits) {
+        return std::nullopt;
+      }
+    }
+  }
 
   std::vector<CutNode> dag;
   std::vector<BoundedVar> vars;

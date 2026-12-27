@@ -1,5 +1,6 @@
 #include "algebra_compare.h"
 
+#include "xdec/analysis/known_bits.h"
 #include "xdec/analysis/predicate.h"
 #include "xdec/support/bits.h"
 
@@ -36,6 +37,56 @@ namespace {
   return false;
 }
 
+/// Sound abstract-domain bitwise subset partial order: returns true when every
+/// bit that can possibly be 1 in `sub` is guaranteed to be 1 in `sup`
+/// (`(sub & ~sup) == 0`), which implies `sub <=u sup` for all inputs.
+[[nodiscard]] bool isBitSubset(const il::Function& fn, il::ExprId sub, il::ExprId sup,
+                               unsigned depth = 0) {
+  if (sub == sup) {
+    return true;
+  }
+  const il::Expr esub = fn.expr(sub);
+  const il::Expr esup = fn.expr(sup);
+  if (!esub.type.isScalarInteger() || esub.type != esup.type || esub.type.bits() > 64) {
+    return false;
+  }
+  const uint64_t mask = esub.type.bits() >= 64 ? ~uint64_t{0} : lowMask(esub.type.bits());
+  const analysis::KnownBits kbSub = analysis::computeKnownBits(fn, sub, 4);
+  const analysis::KnownBits kbSup = analysis::computeKnownBits(fn, sup, 4);
+  const uint64_t subPossibleOnes = (~kbSub.zero) & mask;
+  if ((subPossibleOnes & ~kbSup.one) == 0) {
+    return true;
+  }
+  if (depth >= 4) {
+    return false;
+  }
+  if (esup.op == il::ExprOp::Or && esup.operandCount == 2) {
+    if (isBitSubset(fn, sub, esup.operands[0], depth + 1) ||
+        isBitSubset(fn, sub, esup.operands[1], depth + 1)) {
+      return true;
+    }
+  }
+  if (esub.op == il::ExprOp::And && esub.operandCount == 2) {
+    if (isBitSubset(fn, esub.operands[0], sup, depth + 1) ||
+        isBitSubset(fn, esub.operands[1], sup, depth + 1)) {
+      return true;
+    }
+  }
+  if (esub.op == il::ExprOp::Or && esub.operandCount == 2) {
+    if (isBitSubset(fn, esub.operands[0], sup, depth + 1) &&
+        isBitSubset(fn, esub.operands[1], sup, depth + 1)) {
+      return true;
+    }
+  }
+  if (esup.op == il::ExprOp::And && esup.operandCount == 2) {
+    if (isBitSubset(fn, sub, esup.operands[0], depth + 1) &&
+        isBitSubset(fn, sub, esup.operands[1], depth + 1)) {
+      return true;
+    }
+  }
+  return false;
+}
+
 }  // namespace
 
 il::ExprId simplifyCompareExpr(il::Function& function, const il::Expr& expr, il::ExprId id) {
@@ -52,6 +103,34 @@ il::ExprId simplifyCompareExpr(il::Function& function, const il::Expr& expr, il:
         return function.constant(expr.type, 0);
       default:
         break;
+    }
+  }
+  // Abstract-domain unsigned comparison via bitwise subset partial order & KnownBits bounds.
+  if ((expr.op == il::ExprOp::CmpLtU || expr.op == il::ExprOp::CmpLeU) && expr.operandCount == 2) {
+    const il::ExprId lhs = expr.operands[0];
+    const il::ExprId rhs = expr.operands[1];
+    const il::Type opTy = function.expr(lhs).type;
+    if (opTy.isScalarInteger() && opTy.bits() >= 1 && opTy.bits() <= 64) {
+      if (expr.op == il::ExprOp::CmpLtU && isBitSubset(function, rhs, lhs)) {
+        return function.constant(expr.type, 0);
+      }
+      if (expr.op == il::ExprOp::CmpLeU && isBitSubset(function, lhs, rhs)) {
+        return function.constant(expr.type, 1);
+      }
+      const uint64_t mask = opTy.bits() >= 64 ? ~uint64_t{0} : lowMask(opTy.bits());
+      const analysis::KnownBits kbL = analysis::computeKnownBits(function, lhs, 4);
+      const analysis::KnownBits kbR = analysis::computeKnownBits(function, rhs, 4);
+      const uint64_t minL = kbL.one & mask;
+      const uint64_t maxL = (~kbL.zero) & mask;
+      const uint64_t minR = kbR.one & mask;
+      const uint64_t maxR = (~kbR.zero) & mask;
+      if (expr.op == il::ExprOp::CmpLtU) {
+        if (maxL < minR) return function.constant(expr.type, 1);
+        if (minL >= maxR) return function.constant(expr.type, 0);
+      } else {
+        if (maxL <= minR) return function.constant(expr.type, 1);
+        if (minL > maxR) return function.constant(expr.type, 0);
+      }
     }
   }
   if ((expr.op == il::ExprOp::CmpEq || expr.op == il::ExprOp::CmpNe) && expr.operandCount == 2) {

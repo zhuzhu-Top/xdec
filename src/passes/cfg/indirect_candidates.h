@@ -41,4 +41,16 @@ namespace xdec::passes::cfg_detail {
     const analysis::Dominators& dominators, il::BlockId blockId, il::ExprId targetExpr,
     const std::function<bool(uint64_t)>& skipsOwnTableRead);
 
+/// Guarded speculative dispatch candidate generator: runs ONLY after all
+/// proven-complete sources fail, without assuming writable memory is immutable.
+/// Evaluates initial mapped image bytes (`.data` / `__common`) and probes
+/// small-domain writable global byte flags (`{0, 1}` / narrow `zext(i<=8)`
+/// in-function table slots), returning strictly in-function executable targets
+/// to be emitted behind an explicit runtime guard (`kIndirectBranchGuarded`)
+/// with a `default: __xdec_unimplemented(...)` fallback.
+[[nodiscard]] std::vector<uint64_t> guardedSpeculativeCandidates(
+    pass::Context& context, const ByteReader& image, analysis::ImageEval& initialEval,
+    const analysis::Dominators& dominators, il::BlockId blockId, il::ExprId targetExpr,
+    const std::function<bool(uint64_t)>& skipsOwnTableRead);
+
 }  // namespace xdec::passes::cfg_detail

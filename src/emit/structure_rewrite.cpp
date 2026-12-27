@@ -37,6 +37,9 @@ StmtPtr cloneStmt(const Stmt* node) {
   }
   copy->caseValues = node->caseValues;
   copy->caseAliases = node->caseAliases;
+  copy->addressCases = node->addressCases;
+  copy->guarded = node->guarded;
+  copy->guardedNote = node->guardedNote;
   copy->casePreds = node->casePreds;
   copy->defaultCase = node->defaultCase;
   copy->defaultPred = node->defaultPred;

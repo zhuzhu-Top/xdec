@@ -76,6 +76,10 @@ void configure(pass::Manager& manager, const ByteReader& reader,
   // Inert below Resolved, which is as far as every round but the last goes, so
   // it belongs here with the rest rather than only on the finishing Manager.
   manager.setSealUnresolvedBranches(options.sealUnresolvedBranches);
+  manager.setAllowGuardedDispatch(options.sealUnresolvedBranches);
+  if (options.fence.active()) {
+    manager.setFunctionExtent(options.fence.start, options.fence.end);
+  }
 }
 
 /// Which targets an indirect branch was proved to have, keyed by the branch's
@@ -83,7 +87,8 @@ void configure(pass::Manager& manager, const ByteReader& reader,
 using Resolutions = std::map<uint64_t, std::vector<uint64_t>>;
 
 /// Harvests every resolved indirect branch, for the next round to re-apply.
-[[nodiscard]] Resolutions harvest(const il::Function& function) {
+[[nodiscard]] Resolutions harvest(const il::Function& function,
+                                  std::set<uint64_t>* guardedOut = nullptr) {
   Resolutions out;
   for (const il::BlockId blockId : function.blockHandles()) {
     const il::Block& block = function.block(blockId);
@@ -99,6 +104,13 @@ using Resolutions = std::map<uint64_t, std::vector<uint64_t>>;
     addresses.reserve(targets.size());
     for (const il::BlockId target : targets) {
       addresses.push_back(function.block(target).va);
+    }
+    if (guardedOut != nullptr) {
+      if ((terminator.payload & il::kIndirectBranchGuarded) != 0) {
+        guardedOut->insert(terminator.va);
+      } else {
+        guardedOut->erase(terminator.va);
+      }
     }
     out.emplace(terminator.va, std::move(addresses));
   }
@@ -137,7 +149,8 @@ using Resolutions = std::map<uint64_t, std::vector<uint64_t>>;
 /// starts: a resolution whose target this round's lifting placed differently is
 /// dropped rather than forced, because the address is the claim and a block
 /// boundary that moved means the claim was about something else.
-void applyResolutions(il::Function& function, const Resolutions& known) {
+void applyResolutions(il::Function& function, const Resolutions& known,
+                      const std::set<uint64_t>& guardedBranches = {}) {
   bool changed = false;
   for (const il::BlockId blockId : function.blockHandles()) {
     const il::Block& block = function.block(blockId);
@@ -145,7 +158,7 @@ void applyResolutions(il::Function& function, const Resolutions& known) {
       continue;
     }
     const il::OpId terminatorId = block.ops.back();
-    const il::Op& terminator = function.op(terminatorId);
+    il::Op& terminator = function.op(terminatorId);
     if (terminator.code != il::OpCode::IndirectBranch ||
         !function.targets(terminator).empty()) {
       continue;
@@ -171,6 +184,9 @@ void applyResolutions(il::Function& function, const Resolutions& known) {
       function.setOperands(terminatorId, std::vector<il::ExprId>{ops[0]});
     }
     function.setTargets(terminatorId, targets);
+    if (guardedBranches.contains(terminator.va)) {
+      terminator.payload |= il::kIndirectBranchGuarded;
+    }
     changed = true;
   }
   if (changed) {
@@ -188,6 +204,8 @@ struct Probe {
   /// The edges those addresses belong to, so the next round can put them back
   /// before it builds SSA over the blocks it is about to lift.
   Resolutions pending;
+  /// Branches whose `pending` discovery came from guarded speculative dispatch.
+  std::set<uint64_t> guarded;
   /// Strictly tighter target sets produced when fold-resolved-branch prunes
   /// stale carried targets on an already-resolved branch.
   Resolutions tightened;
@@ -225,7 +243,8 @@ struct Probe {
 
   Result<bool> run(il::Function& function, const spec::SpecEngine& engine,
                    const ByteReader& reader, pass::Registry& registry,
-                   const DriverOptions& options, LeafHelperCache& leafCache) {
+                   const DriverOptions& options, LeafHelperCache& leafCache,
+                   passes::KeyedBaseCache& keyedBaseCache) {
     const bool checkVerify = shouldVerifyProbes(options);
     std::unique_ptr<pass::Pass> pass = passes::makeResolveIndirectPass();
     pass::Context context(function);
@@ -239,6 +258,11 @@ struct Probe {
     context.setEntryRegFacts(options.entryRegs);
     context.setCallSiteFacts(options.callSiteFacts);
     context.setPathExploreOptions(&options.pathExplore);
+    context.setAllowGuardedDispatch(options.sealUnresolvedBranches);
+    context.setKeyedBaseCache(&keyedBaseCache);
+    if (options.fence.active()) {
+      context.setFunctionExtent(options.fence.start, options.fence.end);
+    }
     context.setDiscoverySink([this, &options](const pass::Discovery& found) {
       std::vector<uint64_t> filteredTargets = found.targets;
       std::vector<uint64_t> filteredMissing = found.missing;
@@ -268,7 +292,20 @@ struct Probe {
       }
       discoveries.insert(filteredMissing.begin(), filteredMissing.end());
       pending[found.branch] = std::move(filteredTargets);
+      if (found.guarded) {
+        guarded.insert(found.branch);
+      } else {
+        guarded.erase(found.branch);
+      }
     });
+    // 0. Re-materialize uniquely proven keyed-base constants on already-carried
+    //    branches BEFORE `fold-resolved-branch`, so 2-way branches fold into
+    //    `CondBranch` and `dom-cond`/SCCP prune spurious dead edges and fake
+    //    loop Phis on the very first pass.
+    bool foldedAny = false;
+    if (passes::materializeResolvedKeyedBases(context)) {
+      foldedAny = true;
+    }
     // 1. Fold already-carried 1-target and 2-way boolean jump tables into
     //    native Branch/CondBranch BEFORE probing unresolved branches, so
     //    dominating branch conditions and edge-sensitive Phi constants clean up
@@ -276,7 +313,6 @@ struct Probe {
     //    them (preventing dead combinations from polluting `discoveries`).
     const Resolutions preFold = harvest(function);
     std::unique_ptr<pass::Pass> foldPass = passes::makeFoldResolvedBranchPass();
-    bool foldedAny = false;
     auto runFoldBurst = [&]() -> Result<void> {
       for (unsigned iter = 0; iter < 32; ++iter) {
         XDEC_TRY(const bool step, foldPass->run(context));
@@ -305,7 +341,7 @@ struct Probe {
       XDEC_TRY_VOID(runFoldBurst());
       XDEC_TRY_VOID(verifyProbeStep(function, "post-inline-fold", checkVerify));
     }
-    if (foldedAny) {
+    auto harvestTightened = [&]() {
       for (const il::BlockId bid : function.blockHandles()) {
         const il::Block& blk = function.block(bid);
         if (blk.ops.empty()) {
@@ -331,6 +367,9 @@ struct Probe {
           }
         }
       }
+    };
+    if (foldedAny) {
+      harvestTightened();
     }
     // 2. Now probe unresolved indirect branches once on the cleaned IL.
     XDEC_TRY(const bool resolvedAny, pass->run(context));
@@ -364,6 +403,9 @@ Result<DriverResult> decompileImpl(const spec::SpecEngine& engine, const ByteRea
   std::set<uint64_t> known{entry};
   // What the rounds proved about the branches leading to them.
   Resolutions resolved;
+  std::set<uint64_t> guardedBranches;
+  std::set<uint64_t> everTightened;
+  passes::KeyedBaseCache keyedBaseCache;
   std::size_t resolvedEdges = 0;
 
   // A verified Maturity::Ssa function already built from (entryCount,
@@ -643,7 +685,7 @@ Result<DriverResult> decompileImpl(const spec::SpecEngine& engine, const ByteRea
       }
       finalFn = std::move(whole->function);
       XDEC_TRY_VOID(manager.runTo(*finalFn, registry, il::Maturity::Cfg));
-      applyResolutions(*finalFn, resolved);
+      applyResolutions(*finalFn, resolved, guardedBranches);
       if (options.target > il::Maturity::Ssa) {
         XDEC_TRY_VOID(manager.runTo(*finalFn, registry, il::Maturity::Ssa));
         if (tryInlineLeafHelpers(*finalFn, engine, reader, registry, options, leafCache)) {
@@ -658,6 +700,8 @@ Result<DriverResult> decompileImpl(const spec::SpecEngine& engine, const ByteRea
           foldCtx.setEntryRegFacts(options.entryRegs);
           foldCtx.setCallSiteFacts(options.callSiteFacts);
           foldCtx.setPathExploreOptions(&options.pathExplore);
+          foldCtx.setKeyedBaseCache(&keyedBaseCache);
+          (void)passes::materializeResolvedKeyedBases(foldCtx);
           auto foldPass = passes::makeFoldResolvedBranchPass();
           for (unsigned iter = 0; iter < 32; ++iter) {
             XDEC_TRY(const bool step, foldPass->run(foldCtx));
@@ -774,6 +818,7 @@ Result<DriverResult> decompileImpl(const spec::SpecEngine& engine, const ByteRea
     if (options.target <= il::Maturity::Ssa) {
       pass::Manager manager(options.observer);
       configure(manager, reader, options);
+      manager.setKeyedBaseCache(&keyedBaseCache);
       XDEC_TRY_VOID(manager.runTo(*lifted->function, registry, options.target));
       report.stop = DriverStop::NoDiscovery;
       return DriverResult{std::move(lifted->function), std::move(report)};
@@ -821,7 +866,7 @@ Result<DriverResult> decompileImpl(const spec::SpecEngine& engine, const ByteRea
           // Stop at Cfg to put the last pass's edges back before SSA is built
           // over them; see the header for why doing it after would be too late.
           XDEC_TRY_VOID(manager.runTo(*lifted->function, registry, il::Maturity::Cfg));
-          applyResolutions(*lifted->function, resolved);
+          applyResolutions(*lifted->function, resolved, guardedBranches);
         }
         auto runSettleSsa = [&](bool includeDeep) -> Result<void> {
           const il::Maturity fromMat =
@@ -872,7 +917,7 @@ Result<DriverResult> decompileImpl(const spec::SpecEngine& engine, const ByteRea
       {
         XDEC_SPAN(probeSpan, "driver", "probe");
         XDEC_TRY(const bool mutated,
-                 probe.run(*lifted->function, engine, reader, registry, options, leafCache));
+                 probe.run(*lifted->function, engine, reader, registry, options, leafCache, keyedBaseCache));
         probeChanged = mutated;
         probeSpan.set("discoveries", probe.discoveries.size());
       }
@@ -893,7 +938,7 @@ Result<DriverResult> decompileImpl(const spec::SpecEngine& engine, const ByteRea
           XDEC_TRY(auto cleanLifted, liftKnown());
           lifted = std::move(cleanLifted);
           XDEC_TRY_VOID(manager.runTo(*lifted->function, registry, il::Maturity::Cfg));
-          applyResolutions(*lifted->function, resolved);
+          applyResolutions(*lifted->function, resolved, guardedBranches);
           XDEC_TRY(const std::vector<pass::Pass*> plan,
                    registry.resolve(lifted->function->maturity(), il::Maturity::Ssa));
           std::vector<pass::Pass*> filtered;
@@ -912,7 +957,7 @@ Result<DriverResult> decompileImpl(const spec::SpecEngine& engine, const ByteRea
             XDEC_TRY_VOID(manager.run(*lifted->function, filtered));
           }
           XDEC_TRY(const bool deepMutated,
-                   probe.run(*lifted->function, engine, reader, registry, options, leafCache));
+                   probe.run(*lifted->function, engine, reader, registry, options, leafCache, keyedBaseCache));
           probeChanged = deepMutated;
         } else {
           XDEC_TRY(const std::vector<pass::Pass*> plan,
@@ -927,7 +972,7 @@ Result<DriverResult> decompileImpl(const spec::SpecEngine& engine, const ByteRea
           if (!deepOnly.empty()) {
             XDEC_TRY_VOID(manager.run(*lifted->function, deepOnly));
             XDEC_TRY(const bool deepMutated,
-                     probe.run(*lifted->function, engine, reader, registry, options, leafCache));
+                     probe.run(*lifted->function, engine, reader, registry, options, leafCache, keyedBaseCache));
             probeChanged |= deepMutated;
           }
         }
@@ -948,8 +993,11 @@ Result<DriverResult> decompileImpl(const spec::SpecEngine& engine, const ByteRea
       // Measured per edge, not per branch, because a dispatcher's target set
       // widens a few entries at a time while the count of branches holding
       // one stands still.
-      const Resolutions found = harvest(*lifted->function);
+      const Resolutions found = harvest(*lifted->function, &guardedBranches);
       std::size_t passEdges = absorb(resolved, found);
+      for (const uint64_t gVa : probe.guarded) {
+        guardedBranches.insert(gVa);
+      }
       for (const auto& [branchVa, pendingVas] : probe.pending) {
         if (probe.tightened.contains(branchVa)) continue;
         std::vector<uint64_t>& mine = resolved[branchVa];
@@ -962,6 +1010,9 @@ Result<DriverResult> decompileImpl(const spec::SpecEngine& engine, const ByteRea
       }
       std::size_t tightenedChanged = 0;
       for (const auto& [branchVa, tightVas] : probe.tightened) {
+        if (everTightened.contains(branchVa)) {
+          continue;
+        }
         std::vector<uint64_t> sortedNew = tightVas;
         std::sort(sortedNew.begin(), sortedNew.end());
         sortedNew.erase(std::unique(sortedNew.begin(), sortedNew.end()), sortedNew.end());
@@ -975,6 +1026,7 @@ Result<DriverResult> decompileImpl(const spec::SpecEngine& engine, const ByteRea
         }
         if (differs) {
           resolved[branchVa] = std::move(sortedNew);
+          everTightened.insert(branchVa);
           ++tightenedChanged;
         }
       }
@@ -1040,7 +1092,7 @@ Result<DriverResult> decompileImpl(const spec::SpecEngine& engine, const ByteRea
             }
           }
           passes::simplifyLocalBlocks(*lifted->function, newBlocks);
-          applyResolutions(*lifted->function, resolved);
+          applyResolutions(*lifted->function, resolved, guardedBranches);
           if (passes::spliceForwardFrontierIntoSsa(*lifted->function, newBlocks, ssaSnapshot)) {
             alreadySsa = true;
           }

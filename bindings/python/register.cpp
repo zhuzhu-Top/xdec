@@ -27,6 +27,7 @@ void registerXdecModule(py::module_& m) {
   bindDevirt(m);
   bindImage(m);
   bindDex(m);
+  bindWasm(m);
   bindExec(m);
   bindHelp(m);
 }

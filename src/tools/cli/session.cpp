@@ -75,15 +75,10 @@ xdec::Result<xdec::types::TypeDatabase> loadTypes(std::span<const std::string> s
 
 [[nodiscard]] xdec::MemoryFacts memoryFactsOf(
     const BinaryImage& image,
-    std::shared_ptr<const xdec::analysis::WriteFreeDataIndex> writeFreeData,
     std::shared_ptr<const xdec::analysis::LazyTableIndex> lazyTables) {
   xdec::MemoryFacts facts;
-  facts.immutable = [&image, wf = std::move(writeFreeData), lt = lazyTables](uint64_t va,
-                                                                             uint64_t size) {
+  facts.immutable = [&image, lt = lazyTables](uint64_t va, uint64_t size) {
     if (image.isImmutable(va, size)) {
-      return true;
-    }
-    if (wf != nullptr && wf->isWriteFree(va, size)) {
       return true;
     }
     return lt != nullptr && lt->isImmutable(va, size);
@@ -326,11 +321,9 @@ xdec::Result<SessionContext> SessionContext::open(std::string_view path,
   // driverOptions()) captures these by reference, and a fresh one recomputed
   // on every call would leave those closures pointing at a destroyed
   // temporary (see SessionContext::names()'s doc comment).
-  ctx.writeFreeData_ = std::make_shared<xdec::analysis::WriteFreeDataIndex>(
-      xdec::analysis::analyzeImageWriteFreeData(*ctx.engine, *ctx.image));
   ctx.lazyTables_ = std::make_shared<xdec::analysis::LazyTableIndex>(
-      xdec::analysis::analyzeImageLazyTables(*ctx.engine, *ctx.image, ctx.writeFreeData_.get()));
-  ctx.memory_ = memoryFactsOf(*ctx.image, ctx.writeFreeData_, ctx.lazyTables_);
+      xdec::analysis::analyzeImageLazyTables(*ctx.engine, *ctx.image));
+  ctx.memory_ = memoryFactsOf(*ctx.image, ctx.lazyTables_);
   ctx.memory_.returnSites = xdec::analysis::returnSitesOf(*ctx.engine, *ctx.image, ctx.memory_);
   ctx.reader_ = imageReaderOf(*ctx.image, ctx.lazyTables_);
   ctx.profile = xdec::binary::inferTargetProfile(*ctx.image);

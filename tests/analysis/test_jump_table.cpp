@@ -180,6 +180,41 @@ TEST_CASE("affine-stride jump table normalizes base and stride soundly",
   CHECK(!table->relative);
 }
 
+TEST_CASE("affine-stride with Select-of-constant offsets yields extraBases",
+          "[analysis][jump-table]") {
+  Fixture f;
+  const Type i1 = Type::boolean();
+  const Type u8 = Type::integer(8);
+  const Type u32 = Type::integer(32);
+  const Type u64 = Type::integer(64);
+  const ExprId narrow = f.function.cast(ExprOp::Trunc, u8, f.anyIndex());
+  const ExprId idx = f.function.cast(ExprOp::ZExt, u32, narrow);
+  const ExprId mul = f.function.binary(ExprOp::Mul, idx, f.function.constant(u32, 0xf));
+  // offset = K + select(c, -0x3393, 0x41ea) with K = 0x4e17
+  //   → offsets {0x1a84, 0x9001}
+  const ExprId k = f.function.constant(u32, 0x4e17);
+  const ExprId cond = f.function.undefined(i1);
+  const ExprId sel = f.function.select(cond, f.function.constant(u32, static_cast<uint32_t>(-0x3393)),
+                                       f.function.constant(u32, 0x41ea));
+  const ExprId offset = f.function.binary(ExprOp::Add, k, sel);
+  const ExprId biased = f.function.binary(ExprOp::Add, mul, offset);
+  const ExprId sext = f.function.cast(ExprOp::SExt, u64, biased);
+  const ExprId scaled = f.function.binary(ExprOp::Shl, sext, f.i64(3));
+  const ExprId address = f.function.binary(ExprOp::Add, scaled, f.i64(0x101228340));
+
+  const auto table = matchJumpTable(f.function, f.load64(address));
+  REQUIRE(table.has_value());
+  CHECK(table->stride == 0xfU * 8U);
+  CHECK(table->index == idx);
+  const uint64_t baseA = 0x101228340ULL + 0x1a84ULL * 8ULL;
+  const uint64_t baseB = 0x101228340ULL + 0x9001ULL * 8ULL;
+  const bool ab = table->base == baseA && table->extraBases.size() == 1 &&
+                  table->extraBases[0] == baseB;
+  const bool ba = table->base == baseB && table->extraBases.size() == 1 &&
+                  table->extraBases[0] == baseA;
+  CHECK((ab || ba));
+}
+
 TEST_CASE("a data-dependent address is not a table", "[analysis][jump-table]") {
   Fixture f;
   const ExprId address =

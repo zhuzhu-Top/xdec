@@ -5,6 +5,7 @@
 // rules cleanly without duplicating boilerplate.
 #pragma once
 
+#include "xdec/analysis/known_bits.h"
 #include "xdec/il/expr.h"
 #include "xdec/il/function.h"
 
@@ -12,7 +13,8 @@ namespace xdec::passes {
 
 /// Bitwise AND rewrites (absorption, KnownBits redundant mask stripping,
 /// shift-factoring `(x << k) & mask` / `(a << k) & (b << k)`).
-[[nodiscard]] il::ExprId simplifyBitwiseAnd(il::Function& function, const il::Expr& expr);
+[[nodiscard]] il::ExprId simplifyBitwiseAnd(il::Function& function, const il::Expr& expr,
+                                            analysis::KnownBitsCache* kbCache = nullptr);
 
 /// Bitwise OR rewrites (absorption, mask-distributive `(v & M1) | (v & M2)`,
 /// `zext(a_i1) | zext(b_i1)` pullout).
@@ -29,7 +31,8 @@ namespace xdec::passes {
 /// Shift & rotate rewrites: nested constant rotates, rotate-pair cancellation
 /// across constant bitwise ops, nested constant logical shifts, and KnownBits-
 /// proven split masked-bit shifts `sh(sh(x, s), s ^ k) -> sh(x, k)`.
-[[nodiscard]] il::ExprId simplifyShiftAndRotate(il::Function& function, const il::Expr& expr);
+[[nodiscard]] il::ExprId simplifyShiftAndRotate(il::Function& function, const il::Expr& expr,
+                                                analysis::KnownBitsCache* kbCache = nullptr);
 
 /// Narrowing `Trunc` rules: `trunc(zext/sext/trunc)` and pushing `Trunc`
 /// through low-bit-closed binary ops (`Add/Sub/Mul/And/Or/Xor`) when at least

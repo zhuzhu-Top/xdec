@@ -741,4 +741,108 @@ TEST_CASE("breakSubstitutionCycles preserves a cycle-breaking op so transitive r
   CHECK(xdec::il::verify(fn, Maturity::Ssa).ok());
 }
 
+TEST_CASE("bounded memset/memcmp to a lower buffer spares unrelated higher and lower spill slots",
+          "[passes][stackprop]") {
+  Function fn(Arch::AArch64, xdec::test::arm64Registers(), 0x1000);
+  const BlockId entry = fn.createBlock(0x1000);
+  fn.setEntryBlock(entry);
+  const Type i64 = Type::integer(64);
+  const ExprId sp = fn.entryReg(fn.registers().find("sp"));
+  auto slot = [&](int64_t delta) {
+    return fn.binary(ExprOp::Add, sp, fn.constant(i64, static_cast<uint64_t>(delta)));
+  };
+
+  // Spill below buffer (-0x60), inside buffer [-0x50, -0x40), and above buffer (-0x20).
+  fn.appendStore(entry, 0x1000, i64, slot(-0x60), fn.constant(i64, 0x101228340ULL));
+  fn.appendStore(entry, 0x1004, i64, slot(-0x48), fn.constant(i64, 0xaaaaULL));
+  fn.appendStore(entry, 0x1008, i64, slot(-0x20), fn.constant(i64, 0xbbbbULL));
+
+  // memset(sp - 0x50, 0, 0x10): clobbers ONLY [-0x50, -0x40).
+  const il::OpId memsetCall = fn.appendCall(entry, 0x100c, fn.constant(i64, 0x9000));
+  fn.setOperands(memsetCall,
+                 std::vector{fn.constant(i64, 0x9000), slot(-0x50), fn.constant(i64, 0),
+                             fn.constant(i64, 0x10)});
+  fn.setCallSpDelta(memsetCall, -0x80);
+
+  // memcmp(sp - 0x50, sp - 0x30, 0x10): read-only, neither clobbers nor escapes.
+  const il::OpId memcmpCall = fn.appendCall(entry, 0x1010, fn.constant(i64, 0x9010));
+  fn.setOperands(memcmpCall,
+                 std::vector{fn.constant(i64, 0x9010), slot(-0x50), slot(-0x30),
+                             fn.constant(i64, 0x10)});
+  fn.setCallSpDelta(memcmpCall, -0x80);
+
+  const il::ValueId ldBelow = fn.appendLoad(entry, 0x1014, i64, slot(-0x60));
+  const il::ValueId ldInside = fn.appendLoad(entry, 0x1018, i64, slot(-0x48));
+  const il::ValueId ldAbove = fn.appendLoad(entry, 0x101c, i64, slot(-0x20));
+  const ExprId sum = fn.binary(ExprOp::Add, fn.valueRef(ldBelow),
+                               fn.binary(ExprOp::Add, fn.valueRef(ldInside), fn.valueRef(ldAbove)));
+  const il::OpId ret = fn.appendReturn(entry, 0x1020);
+  fn.setOperands(ret, std::vector{sum});
+  fn.rebuildEdges();
+  fn.setMaturity(Maturity::Ssa);
+
+  xdec::pass::Registry registry;
+  xdec::passes::registerBuiltinPasses(registry);
+  xdec::pass::Pass* pass = registry.find("stack-prop");
+  REQUIRE(pass != nullptr);
+  xdec::pass::Context ctx(fn);
+  ctx.setNames([](uint64_t va) -> xdec::pass::SymbolName {
+    if (va == 0x9000) return {"_memset", /*isFunction=*/true};
+    if (va == 0x9010) return {"_memcmp", /*isFunction=*/true};
+    return {};
+  });
+  REQUIRE(pass->run(ctx));
+  CHECK(xdec::il::verify(fn, Maturity::Ssa).ok());
+  // Both disjoint slots (-0x60 below, -0x20 above) forward; overlapping (-0x48) must survive.
+  CHECK_FALSE(fn.hasOp(fn.value(ldBelow).definition));
+  CHECK(fn.hasOp(fn.value(ldInside).definition));
+  CHECK_FALSE(fn.hasOp(fn.value(ldAbove).definition));
+}
+
+TEST_CASE("unescaped local sp-derived store does not block cross-call forwarding unless loaded into call",
+          "[passes][stackprop]") {
+  auto runCase = [](bool leakToCall) -> bool {
+    Function fn(Arch::AArch64, xdec::test::arm64Registers(), 0x1000);
+    const BlockId entry = fn.createBlock(0x1000);
+    const BlockId tail = fn.createBlock(0x1010);
+    fn.setEntryBlock(entry);
+    const Type i64 = Type::integer(64);
+    const ExprId sp = fn.entryReg(fn.registers().find("sp"));
+    const ExprId x0 = fn.entryReg(fn.registers().find("x0"));
+    auto slot = [&](int64_t delta) {
+      return fn.binary(ExprOp::Add, sp, fn.constant(i64, static_cast<uint64_t>(delta)));
+    };
+
+    fn.appendStore(entry, 0x1000, i64, slot(-0x60), fn.constant(i64, 0x101228340ULL));
+    fn.appendStore(entry, 0x1004, i64, slot(-0x30), fn.binary(ExprOp::Add, slot(-0x20), x0));
+    il::ValueId leaked{};
+    if (leakToCall) {
+      leaked = fn.appendLoad(entry, 0x1006, i64, slot(-0x30));
+    }
+    const il::OpId call = fn.appendCall(entry, 0x1008, fn.constant(i64, 0x8000));
+    if (leakToCall) {
+      fn.setOperands(call, std::vector{fn.constant(i64, 0x8000), fn.valueRef(leaked)});
+    }
+    fn.setCallSpDelta(call, -0x80);
+    fn.appendBranch(entry, 0x100c, tail);
+
+    const il::ValueId reloaded = fn.appendLoad(tail, 0x1010, i64, slot(-0x60));
+    const il::OpId ret = fn.appendReturn(tail, 0x1014);
+    fn.setOperands(ret, std::vector{fn.valueRef(reloaded)});
+    fn.rebuildEdges();
+    fn.setMaturity(Maturity::Ssa);
+
+    xdec::pass::Registry registry;
+    xdec::passes::registerBuiltinPasses(registry);
+    xdec::pass::Pass* pass = registry.find("stack-prop");
+    REQUIRE(pass != nullptr);
+    xdec::pass::Context ctx(fn);
+    REQUIRE(pass->run(ctx));
+    CHECK(xdec::il::verify(fn, Maturity::Ssa).ok());
+    return !fn.hasOp(fn.value(reloaded).definition);
+  };
+  CHECK(runCase(false));
+  CHECK_FALSE(runCase(true));
+}
+
 }  // namespace

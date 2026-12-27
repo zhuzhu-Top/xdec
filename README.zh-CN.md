@@ -17,7 +17,7 @@
 
 ---
 
-**xdec** 支持将 AArch64 机器码与自定义虚拟机字节码提升为类型化 SSA 中间语言（IL），化简混淆控制流（OLLVM / VMP）与 MBA 表达式，输出可读的结构化 C / Objective-C 代码，并提供 `pyxdec` Python 绑定与 Bit-Exact 执行校验闭环。
+**xdec** 支持将 AArch64 机器码、WebAssembly（WASM 1.0+）、Android Dalvik/DEX 及自定义虚拟机字节码提升为类型化 SSA 中间语言（IL），化简混淆控制流（OLLVM / VMP）与 MBA 表达式，输出可读的结构化 C / Objective-C / Java 代码；同时内置零依赖 QuickJS-ng 常驻会话（`xdec run` / `xdec js`）、类 Babel ES2023 JS AST 引擎（`xdec.js`）以及 `pyxdec` Python 绑定与 Bit-Exact 执行校验闭环。
 
 > 当前回归状态：**889 个 Catch2 单元测试在 Windows / macOS / Linux 全平台通过** · **`pyxdec` pytest 全部通过** · **自包含 128 寄存器 VM 去虚拟化示例 Bit-Exact 通过**
 
@@ -27,6 +27,8 @@
 
 | 能力 | 说明 |
 |---|---|
+| **WebAssembly 前端（`xdec_wasm`）** | 原生 WASM 1.0 + sign-ext + bulk-memory + SIMD fallback 提升至 `xdec::il`；保留可变 `global.set` 语义；支持 `xdec info`/`decompile`/`run` 原生接入、`callers`/`callees`/`xrefs`/函数表解析、自动反 OLLVM（`specializeFunction`）与跨函数 Bit-Exact IL 解释执行（见 [samples/wasm/README.md](samples/wasm/README.md)） |
+| **内置 QuickJS-ng 与类 Babel JS AST（`xdec.js`）** | 零配置常驻交互会话（`xdec run` / `xdec js`）；内置懒加载 ES2023 ESTree 解析器（`acorn 8.8.2`）、代码生成器、类 Babel `traverse`/`NodePath`/`Scope`/`Binding`、通用去混淆 Pass 库（`passes.*`）、隔离沙箱 `xdec.sandboxEval`、MBA 求解器 `xdec.simplifyExpr` 与 `xdec.createILBuilder`（见 [docs/30-js-deobf-architecture.md](docs/30-js-deobf-architecture.md)） |
 | **Library-First 去 VMP (`xdec_devirt` + `pyxdec`)** | Dual-View 结构化 AST（`HlStmt`/`HlExpr` + `il_expr`/`il_op` 溯源）、通用 `summarizeCaseEffects`、架构无关 `AbiSpec` + `FunctionBuilder` + `decompileFromIL()`、`LayeredByteReader` + `RegionMem2Reg`/`RegionDSE`、`devirt::Specializer` 上下文敏感部分求值、`DiffVerifier` 差分验证 |
 | **多级 IL** | `Lifted` → `Local` → `CFG` → `SSA` → `Resolved` → `Vars` → `Structured` → `Typed`；每个成熟度层级可独立查看、文本可 round-trip |
 | **全量 SSA（含浮点/向量）** | 通用、标志位、栈指针及 `v0..v31`/`d0..d31`/`q0..q31` 浮点/向量寄存器完整接入 SSA，支持 IEEE-754 浮点比较与转型 |
@@ -44,8 +46,8 @@
 
 | 维度 | 状态 |
 |---|---|
-| **架构** | AArch64（原生机器码提升） + `Arch::Custom32` / `Arch::Custom64`（自定义虚拟 ISA 中段接入） |
-| **二进制格式** | ELF64（`.so`、可执行文件）、Mach-O（iOS/macOS 可执行文件与 dylib，含只读 `mmap`、`__objc_*`、`__unwind_info`）、dyld shared cache |
+| **架构** | AArch64（原生机器码提升）、`Arch::Wasm32`（WebAssembly 1.0+）、`Arch::Dalvik`（Android DEX） + `Arch::Custom32` / `Arch::Custom64`（自定义虚拟 ISA 中段接入） |
+| **二进制格式** | ELF64（`.so`、可执行文件）、Mach-O（iOS/macOS 可执行文件与 dylib，含只读 `mmap`、`__objc_*`、`__unwind_info`）、dyld shared cache、WebAssembly（`.wasm`）、Android APK/DEX、JavaScript（内置 `xdec.js` ES2023 AST） |
 | **平台配置** | Android NDK / AArch64 Linux / iOS Mach-O — 由 `TargetProfile` 从镜像自动推断，无需手动指定 |
 | **EntryReg** | iOS 平台 loader 泄漏的入口寄存器（`x21`/`x22` dyld 基址、`x28` 内核残留）通过 `TargetProfile` 公式 + companion 镜像解析（见 [docs/21-entry-reg-platform.md](docs/21-entry-reg-platform.md)） |
 | **混淆类型** | VMP 字节码虚拟机（寄存器机 / 栈机 / 滚动 key）、OLLVM 控制流平坦化、scatter-dispatcher、MBA、不透明谓词 |

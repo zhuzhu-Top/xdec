@@ -640,6 +640,14 @@ class AstLowerer {
         }
       }
       if (rootIf) {
+        if (stmt.guarded && tailIf != nullptr) {
+          StmtList fallback;
+          fallback.push_back(HlStmt::makeSimple(
+              HlStmtKind::Unimplemented,
+              stmt.guardedNote.empty() ? std::string{"guarded indirect branch"}
+                                       : stmt.guardedNote));
+          tailIf->elseArm = makeSeq(std::move(fallback));
+        }
         out.push_back(std::move(rootIf));
       }
       if (stmt.epilogue) {
@@ -711,6 +719,16 @@ class AstLowerer {
       } else {
         bodyItems.push_back(HlStmt::makeGoto(labelName(stmt.defaultCase)));
       }
+      def.body = makeSeq(std::move(bodyItems));
+      sw->cases.push_back(std::move(def));
+    } else if (stmt.guarded) {
+      HlSwitchCase def;
+      def.isDefault = true;
+      StmtList bodyItems;
+      bodyItems.push_back(HlStmt::makeSimple(
+          HlStmtKind::Unimplemented,
+          stmt.guardedNote.empty() ? std::string{"guarded indirect branch"}
+                                   : stmt.guardedNote));
       def.body = makeSeq(std::move(bodyItems));
       sw->cases.push_back(std::move(def));
     }

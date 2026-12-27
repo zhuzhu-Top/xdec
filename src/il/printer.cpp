@@ -233,9 +233,17 @@ class Printer {
     }
   }
 
-  void appendExpr(ExprId id) {
+  void appendExpr(ExprId id, unsigned depth = 0) {
     if (!function_.hasExpr(id)) {
       out_ += "<invalid>";
+      return;
+    }
+    // Bound recursion: MBA/obfuscated targets can nest thousands of shared nodes.
+    // A depth-capped rendering is enough for Unimplemented notes and debug logs;
+    // full dumps go through the block printer which already walks ops, not trees.
+    static constexpr unsigned kMaxPrintDepth = 48;
+    if (depth > kMaxPrintDepth) {
+      out_ += "...";
       return;
     }
     const Expr& expr = function_.expr(id);
@@ -273,13 +281,13 @@ class Printer {
         out_ += function_.registers().nameOf(RegId{static_cast<uint32_t>(expr.immediate)});
         break;
       case ExprOp::Extract:
-        appendExpr(expr.operands[0]);
+        appendExpr(expr.operands[0], depth + 1);
         out_ += std::format(", {}", expr.immediate);
         break;
       default:
         for (unsigned index = 0; index < expr.operandCount; ++index) {
           out_ += index == 0 ? "" : ", ";
-          appendExpr(expr.operands[index]);
+          appendExpr(expr.operands[index], depth + 1);
         }
         break;
     }

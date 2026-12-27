@@ -163,6 +163,9 @@ SymValueSet PathState::loadFrom(const SymValueSet& addresses, il::Type type) {
     if (!reader_(address, std::span<std::byte>(bytes).subspan(0, width))) {
       return SymValueSet::top();  // unmapped memory is not zero
     }
+    if (immutable_ && !immutable_(address, width)) {
+      readWritableMemory_ = true;
+    }
     uint64_t value = 0;
     for (std::size_t index = 0; index < width; ++index) {
       value |= static_cast<uint64_t>(bytes[index]) << (index * 8);

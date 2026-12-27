@@ -8,7 +8,8 @@
 
 namespace xdec::passes {
 
-il::ExprId simplifyBitwiseAnd(il::Function& function, const il::Expr& expr) {
+il::ExprId simplifyBitwiseAnd(il::Function& function, const il::Expr& expr,
+                              analysis::KnownBitsCache* kbCache) {
   const il::ExprId x = expr.operands[0];
   const il::ExprId y = expr.operands[1];
 
@@ -54,7 +55,7 @@ il::ExprId simplifyBitwiseAnd(il::Function& function, const il::Expr& expr) {
       }
     }
 
-    const analysis::KnownBits kb = analysis::computeKnownBits(function, x, 8);
+    const analysis::KnownBits kb = analysis::computeKnownBits(function, x, 8, kbCache);
     if (kb.width == bits) {
       if ((mask & kb.possibleOnes()) == 0) {
         return function.constant(expr.type, 0);
@@ -210,7 +211,8 @@ il::ExprId simplifyBitSplitSub(il::Function& function, const il::Expr& expr) {
   return {};
 }
 
-il::ExprId simplifyShiftAndRotate(il::Function& function, const il::Expr& expr) {
+il::ExprId simplifyShiftAndRotate(il::Function& function, const il::Expr& expr,
+                                  analysis::KnownBitsCache* kbCache) {
   if (!expr.type.isScalarInteger() || expr.type.bits() == 0 || expr.type.bits() > 64) {
     return {};
   }
@@ -295,7 +297,7 @@ il::ExprId simplifyShiftAndRotate(il::Function& function, const il::Expr& expr) 
       uint64_t k = 0;
       if (bx.op == il::ExprOp::Xor && bx.operandCount == 2 && bx.operands[0] == a &&
           function.asConstant(bx.operands[1], k) && k > 0 && k < bits && std::has_single_bit(k)) {
-        const analysis::KnownBits kb = analysis::computeKnownBits(function, a, 8);
+        const analysis::KnownBits kb = analysis::computeKnownBits(function, a, 8, kbCache);
         if (kb.width == function.expr(a).type.bits() && (kb.possibleOnes() & ~k) == 0) {
           return k;
         }

@@ -44,8 +44,12 @@ struct PathStoreRecord {
 /// Copyable by design (see the header); every member is a value type.
 class PathState {
  public:
-  PathState(const il::Function& function, ByteReader reader, const EntryRegFacts* entryRegs)
-      : function_(&function), reader_(std::move(reader)), entryRegs_(entryRegs) {}
+  PathState(const il::Function& function, ByteReader reader, const EntryRegFacts* entryRegs,
+            ImmutableMemoryTest immutable = {})
+      : function_(&function),
+        reader_(std::move(reader)),
+        entryRegs_(entryRegs),
+        immutable_(std::move(immutable)) {}
 
   /// The values `id` can take, given what this path has resolved of its own
   /// SSA values and local stores so far. Mirrors ImageEval::eval's op
@@ -84,6 +88,13 @@ class PathState {
   [[nodiscard]] unsigned blockVisits(il::BlockId block) const;
   void markVisited(il::BlockId block);
 
+  /// True if any image load along this path read from an address that
+  /// `MemoryFacts::immutable` did not certify immutable (e.g. writable `.data`
+  /// or `.bss`). Callers must treat targets derived from such a path as
+  /// guarded speculative dispatch (`kIndirectBranchGuarded`), never as
+  /// proven-complete.
+  [[nodiscard]] bool readWritableMemory() const noexcept { return readWritableMemory_; }
+
   /// Total blocks this path has stepped through since the entry, for
   /// PathExploreOptions::maxStepsPerPath.
   unsigned steps = 0;
@@ -104,6 +115,8 @@ class PathState {
   const il::Function* function_;
   ByteReader reader_;
   const EntryRegFacts* entryRegs_;
+  ImmutableMemoryTest immutable_;
+  bool readWritableMemory_ = false;
 
   /// ValueId index -> resolved value, valid for this path only.
   std::unordered_map<uint32_t, SymValueSet> values_;
