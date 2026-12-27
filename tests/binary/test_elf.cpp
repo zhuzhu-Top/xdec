@@ -444,6 +444,43 @@ TEST_CASE("corrupted relocation section headers fall back to PT_DYNAMIC", "[elf]
   CHECK(rel->value == ElfBuilder::kRelativeTarget);
 }
 
+TEST_CASE("PT_GNU_RELRO makes resolved relative slots immutable while keeping imports mutable",
+          "[elf]") {
+  // Without PT_GNU_RELRO, writable PT_LOAD slots are never immutable.
+  {
+    ElfBuilder builder;
+    auto loaded = loadBuilt(builder);
+    REQUIRE(loaded);
+    CHECK_FALSE(loaded.value()->isImmutable(ElfBuilder::kRelativeSlot, 8));
+  }
+
+  // With PT_GNU_RELRO covering [0x2000, 0x2020) inside the writable data
+  // segment, resolved R_AARCH64_RELATIVE slots and unrelocated bytes inside
+  // RELRO are immutable, while unresolved GOT imports and bytes past the RELRO
+  // boundary stay mutable.
+  ElfBuilder builder;
+  builder.put16(56, 3);  // e_phnum = 3
+  // Program header 2 at 0xB0: PT_GNU_RELRO (0x6474e552), flags = R (4).
+  builder.put32(0xB0 + 0, 0x6474e552u);
+  builder.put32(0xB0 + 4, 4);
+  builder.put64(0xB0 + 8, 0x1000);
+  builder.put64(0xB0 + 16, ElfBuilder::kDataVa);
+  builder.put64(0xB0 + 24, ElfBuilder::kDataVa);
+  builder.put64(0xB0 + 32, 0x20);
+  builder.put64(0xB0 + 40, 0x20);
+  builder.put64(0xB0 + 48, 1);
+
+  auto loaded = loadBuilt(builder);
+  REQUIRE(loaded);
+  const BinaryImage& image = *loaded.value();
+
+  CHECK(image.isImmutable(ElfBuilder::kRelativeSlot, 8));
+  CHECK(image.isImmutable(ElfBuilder::kDataVa + 0x10, 8));
+  CHECK_FALSE(image.isImmutable(ElfBuilder::kImportSlot, 8));
+  CHECK_FALSE(image.isImmutable(ElfBuilder::kDataVa + 0x18, 16));
+  CHECK_FALSE(image.isImmutable(ElfBuilder::kDataVa + 0x20, 8));
+}
+
 TEST_CASE("openBinary names formats it cannot load yet", "[elf]") {
   const std::filesystem::path missing = "definitely-not-here.bin";
   auto loaded = openBinary(missing);

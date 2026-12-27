@@ -148,6 +148,9 @@ struct ImageContents {
   std::vector<Section> sections;
   std::vector<Symbol> symbols;
   std::vector<Relocation> relocations;
+  /// Address ranges `[startVa, endVa)` remapped read-only by the dynamic
+  /// linker after relocations complete (e.g. ELF `PT_GNU_RELRO`).
+  std::vector<std::pair<uint64_t, uint64_t>> relroRanges;
   std::vector<std::string> neededLibraries;
   std::string soname;
   /// Format-specific data; null for formats that need none. See

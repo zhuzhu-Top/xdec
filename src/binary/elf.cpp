@@ -1062,6 +1062,12 @@ class ElfLoader {
     contents.neededLibraries = std::move(neededLibraries_);
     contents.symbols = std::move(symbols_);
     contents.relocations = std::move(relocations_);
+    for (const ProgramHeader& header : programHeaders_) {
+      if (header.type == kPtGnuRelro && header.memorySize > 0 &&
+          header.vaddr + header.memorySize >= header.vaddr) {
+        contents.relroRanges.emplace_back(header.vaddr, header.vaddr + header.memorySize);
+      }
+    }
 
     contents.sections.reserve(sectionHeaders_.size());
     for (const SectionHeader& header : sectionHeaders_) {

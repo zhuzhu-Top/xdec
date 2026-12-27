@@ -170,7 +170,8 @@ jobs:
           cp -r "${STAGE}" "${TMP_RUN}/xdec-pkg"
           (
             cd "${TMP_RUN}"
-            ./xdec-pkg/xdec js -c "if (!xdec.help().includes('image')) throw new Error('help failed'); console.log('qjs-ok')"
+            printf '%s\n' "if (!xdec.help().includes('image')) throw new Error('help failed'); console.log('qjs-ok')" \
+              | ./xdec-pkg/xdec js --stdin
             ./xdec-pkg/xdec info ./xdec-pkg/xdec
           )
           rm -rf "${TMP_RUN}"
@@ -218,7 +219,8 @@ jobs:
           cp -r "${STAGE}" "${TMP_RUN}/xdec-pkg"
           (
             cd "${TMP_RUN}"
-            /usr/bin/env PATH="/c/Windows/System32:/c/Windows" ./xdec-pkg/xdec.exe js -c "if (!xdec.help().includes('image')) throw new Error('help failed'); console.log('qjs-ok')"
+            printf '%s\n' "if (!xdec.help().includes('image')) throw new Error('help failed'); console.log('qjs-ok')" \
+              | /usr/bin/env PATH="/c/Windows/System32:/c/Windows" ./xdec-pkg/xdec.exe js --stdin
             /usr/bin/env PATH="/c/Windows/System32:/c/Windows" ./xdec-pkg/xdec.exe --help
           )
           rm -rf "${TMP_RUN}"
@@ -286,8 +288,9 @@ jobs:
 
           # Regression check for Issue #1: parallel batch decompile of 60 functions
           # from xdec's own ARM64 ELF binary under ThreadSanitizer.
-          ADDRS=$(setarch "$(uname -m)" -R ./build-tsan/bin/xdec js build-tsan/bin/xdec -c \
-            "console.log(img.functions('', 80).slice(2, 62).map(f => hex(f.va)).join(' '))")
+          ADDRS=$(printf '%s\n' \
+            "console.log(img.functions('', 80).slice(2, 62).map(f => hex(f.va)).join(' '))" \
+            | setarch "$(uname -m)" -R ./build-tsan/bin/xdec js build-tsan/bin/xdec --stdin)
           test -n "${ADDRS}"
           mkdir -p /tmp/xdec-tsan-out
           setarch "$(uname -m)" -R ./build-tsan/bin/xdec decompile build-tsan/bin/xdec ${ADDRS} \
@@ -344,8 +347,9 @@ jobs:
           # own core libraries cross-compiled to AArch64.
           aarch64-linux-gnu-g++ -std=c++20 -O2 -shared -fPIC -Iinclude -Isrc \
             src/il/*.cpp src/support/*.cpp src/obs/*.cpp -o /tmp/libxdec_core.so
-          ADDRS=$(setarch "$(uname -m)" -R ./build-asan/bin/xdec js /tmp/libxdec_core.so -c \
-            "console.log(img.functions('', 80).slice(2, 62).map(f => hex(f.va)).join(' '))")
+          ADDRS=$(printf '%s\n' \
+            "console.log(img.functions('', 80).slice(2, 62).map(f => hex(f.va)).join(' '))" \
+            | setarch "$(uname -m)" -R ./build-asan/bin/xdec js /tmp/libxdec_core.so --stdin)
           test -n "${ADDRS}"
           mkdir -p /tmp/xdec-asan-out
           setarch "$(uname -m)" -R ./build-asan/bin/xdec decompile /tmp/libxdec_core.so ${ADDRS} \

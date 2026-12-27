@@ -330,10 +330,23 @@ bool BinaryImage::isImmutable(uint64_t va, uint64_t size) const noexcept {
   const uint64_t end = va + size;
   while (at < end) {
     const MemoryRegion* region = contents_.memory.regionAt(at);
-    if (region == nullptr || hasPermission(region->permissions, MemoryPermissions::Write)) {
+    if (region == nullptr) {
       return false;
     }
-    at = region->endVa();
+    const uint64_t segEnd = std::min(region->endVa(), end);
+    if (hasPermission(region->permissions, MemoryPermissions::Write)) {
+      // A writable PT_LOAD segment may overlap a PT_GNU_RELRO range that the
+      // dynamic linker remaps read-only after applying relocations. Unresolved
+      // binds inside RELRO (e.g. .got imports) are still rejected by the
+      // relocation scan below.
+      const bool inRelro = std::any_of(
+          contents_.relroRanges.begin(), contents_.relroRanges.end(),
+          [at, segEnd](const auto& range) { return at >= range.first && segEnd <= range.second; });
+      if (!inRelro) {
+        return false;
+      }
+    }
+    at = segEnd;
   }
   if (relocationsByAddress_.empty() || va >= highestRelocationEndVa_ ||
       end <= lowestRelocationVa_) {
