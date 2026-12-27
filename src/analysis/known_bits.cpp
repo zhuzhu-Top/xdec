@@ -206,17 +206,17 @@ struct KnownBitsMemo {
 
 [[nodiscard]] KnownBits computeRec(const il::Function& function, il::ExprId id, unsigned depth,
                                    unsigned maxDepth, std::unordered_set<uint32_t>& active,
-                                   KnownBitsMemo& memo, bool& hitCycle);
+                                   KnownBitsMemo& memo, bool& hitCycle, unsigned& visits);
 
 [[nodiscard]] KnownBits computeRecBody(const il::Function& function, il::ExprId id, unsigned depth,
                                        unsigned maxDepth, std::unordered_set<uint32_t>& active,
-                                       KnownBitsMemo& memo, bool& hitCycle) {
+                                       KnownBitsMemo& memo, bool& hitCycle, unsigned& visits) {
   const il::Expr& expr = function.expr(id);
   const unsigned w = expr.type.bits();
   const uint64_t mask = w >= 64 ? ~uint64_t{0} : lowMask(w);
 
   const auto rec = [&](il::ExprId child) {
-    return computeRec(function, child, depth + 1, maxDepth, active, memo, hitCycle);
+    return computeRec(function, child, depth + 1, maxDepth, active, memo, hitCycle, visits);
   };
 
   switch (expr.op) {
@@ -443,7 +443,12 @@ struct KnownBitsMemo {
 
 [[nodiscard]] KnownBits computeRec(const il::Function& function, il::ExprId id, unsigned depth,
                                    unsigned maxDepth, std::unordered_set<uint32_t>& active,
-                                   KnownBitsMemo& memo, bool& hitCycle) {
+                                   KnownBitsMemo& memo, bool& hitCycle, unsigned& visits) {
+  // Bound total recursive visits per top-level query: in dense cyclic Phi
+  // graphs (e.g. threaded-code bytecode dispatchers with 200+ incoming edges
+  // per Phi), cycle suppression prevents memoization and naive DFS is
+  // exponential in maxDepth.
+  constexpr unsigned kMaxVisits = 512;
   if (!id.valid() || depth > maxDepth) {
     return KnownBits::unknown(0);
   }
@@ -461,10 +466,15 @@ struct KnownBitsMemo {
   if (memo.lookup(id.index(), remaining, cached)) {
     return cached;
   }
+  if (visits >= kMaxVisits) {
+    hitCycle = true;
+    return KnownBits::unknown(w);
+  }
   if (!active.insert(id.index()).second) {
     hitCycle = true;
     return KnownBits::unknown(w);
   }
+  ++visits;
   struct Guard {
     std::unordered_set<uint32_t>& s;
     uint32_t idx;
@@ -473,7 +483,7 @@ struct KnownBitsMemo {
 
   bool childHitCycle = false;
   const KnownBits result =
-      computeRecBody(function, id, depth, maxDepth, active, memo, childHitCycle);
+      computeRecBody(function, id, depth, maxDepth, active, memo, childHitCycle, visits);
   if (childHitCycle) {
     hitCycle = true;
   } else {
@@ -489,7 +499,8 @@ KnownBits computeKnownBits(const il::Function& function, il::ExprId id, unsigned
   std::unordered_set<uint32_t> active;
   KnownBitsMemo memo{cache, {}};
   bool hitCycle = false;
-  return computeRec(function, id, 0, maxDepth, active, memo, hitCycle);
+  unsigned visits = 0;
+  return computeRec(function, id, 0, maxDepth, active, memo, hitCycle, visits);
 }
 
 namespace {

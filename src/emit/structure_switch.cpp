@@ -351,7 +351,7 @@ StmtPtr Structurizer::claimOrCloneSharedCaseBody(il::BlockId dispatcher, il::Blo
     }
     const auto table = analysis::matchJumpTable(function_, predOperands[0]);
     if (!table.has_value() || !table->index.valid() ||
-        !analysis::matchDispatchValues(function_, table->index, 2).has_value()) {
+        !analysis::matchDispatchValues(function_, table->index, 2, &dispatchEval()).has_value()) {
       return nullptr;
     }
   }

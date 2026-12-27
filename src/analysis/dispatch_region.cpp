@@ -8,7 +8,10 @@
 #include <vector>
 
 #include "xdec/analysis/dispatch_values.h"
+#include "xdec/analysis/image_eval.h"
 #include "xdec/analysis/jump_table.h"
+#include "xdec/support/reader.h"
+#include "xdec/support/result.h"
 
 namespace xdec::analysis {
 
@@ -266,6 +269,19 @@ std::optional<DispatcherShape> confirmDispatcherShapeFromRegion(const il::Functi
 std::vector<DispatchRegion> findDispatchRegions(const il::Function& function) {
   std::vector<TableKey> keys;
   std::vector<DispatchRegion> regions;
+  // Share one ImageEval across every dispatch site in the function so its
+  // stack-escape / dominator cache is built at most once instead of once per
+  // IndirectBranch (a threaded-code interpreter can have 200+ sites).
+  std::optional<ImageEval> sharedEval;
+  auto eval = [&]() -> ImageEval* {
+    if (!sharedEval) {
+      sharedEval.emplace(function, ByteReader{[](uint64_t, std::span<std::byte>) -> Result<void> {
+                           return err(DiagCode::UnmappedAddress,
+                                      "dispatch-region recovery reads no memory");
+                         }});
+    }
+    return &*sharedEval;
+  };
 
   for (const il::BlockId blockId : function.blockHandles()) {
     const il::Block& block = function.block(blockId);
@@ -299,7 +315,7 @@ std::vector<DispatchRegion> findDispatchRegions(const il::Function& function) {
     site.dispatchBlock = blockId;
     site.targets.assign(targets.begin(), targets.end());
     site.indexExpr = table->index;
-    if (const auto values = matchDispatchValues(function, table->index, targets.size())) {
+    if (const auto values = matchDispatchValues(function, table->index, targets.size(), eval())) {
       site.caseValues = values->values;
     }
 
