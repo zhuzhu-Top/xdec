@@ -1,5 +1,6 @@
 // QuickJS-ng bindings for Android APK / DEX / AXML / Dalvik-to-Java / JNI Bridge.
-#include "js_bind_internal.h"
+#include "js/js_bind_internal.h"
+#include "js/js_binding_module.h"
 
 #include <memory>
 #include <string>
@@ -310,7 +311,11 @@ const JSCFunctionListEntry kDexFuncs[] = {
 
 }  // namespace
 
-void initDexClass(JSContext* ctx) {
+namespace {
+class DexBindingModule final : public IJsBindingModule {
+ public:
+  std::string_view name() const noexcept override { return "dex"; }
+  void registerInto(JSContext* ctx, JSValue) override {
   JSRuntime* rt = JS_GetRuntime(ctx);
   if (gDexClassId == 0) JS_NewClassID(rt, &gDexClassId);
   JSClassDef def{"Apk", dexFinalizer, nullptr, nullptr, nullptr};
@@ -318,6 +323,13 @@ void initDexClass(JSContext* ctx) {
   JSValue proto = JS_NewObject(ctx);
   JS_SetPropertyFunctionList(ctx, proto, kDexFuncs, static_cast<int>(std::size(kDexFuncs)));
   JS_SetClassProto(ctx, gDexClassId, proto);
+}
+
+};
+}  // namespace
+
+std::unique_ptr<IJsBindingModule> makeDexBindingModule() {
+  return std::make_unique<DexBindingModule>();
 }
 
 JSValue openDexJs(JSContext* ctx, std::string_view path) {

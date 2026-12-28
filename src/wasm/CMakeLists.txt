@@ -1,6 +1,10 @@
 xdec_add_library(xdec_wasm
   SOURCES
     wasm_lift.cpp
+    wasm_lift_control.cpp
+    wasm_lift_memory.cpp
+    wasm_lift_numeric.cpp
+    wasm_module.cpp
     wasm_pipeline.cpp
   DEPS
     xdec_analysis

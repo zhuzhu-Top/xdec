@@ -1,11 +1,17 @@
 xdec_add_library(xdec_emit
   SOURCES
     ast_lower.cpp
+    ast_lower_call.cpp
+    ast_lower_op.cpp
+    ast_lower_stmt.cpp
     backend_c.cpp
     backend_java.cpp
     backend_objc.cpp
     dead_ops.cpp
     hl_goto_elim.cpp
+    hl_goto_loop.cpp
+    hl_goto_relocate.cpp
+    hl_goto_tail_dup.cpp
     hl_coerce.cpp
     hl_simplify.cpp
     hl_types.cpp

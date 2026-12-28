@@ -27,6 +27,7 @@ add_executable(xdec_tests
   analysis/test_analysis_cache.cpp
   analysis/test_address_expr.cpp
   analysis/test_callsite_facts.cpp
+  analysis/test_cfg_structurize.cpp
   analysis/test_dispatch_region.cpp
   analysis/test_dispatch_values.cpp
   analysis/test_dispatcher_shape.cpp

@@ -1,0 +1,27 @@
+{
+  "name": "xdec_js_runtime",
+  "version": "1.2.0",
+  "embeddedSources": {
+    "kSandboxRuntimeSource": "src/concolic/sandbox_rt.js"
+  },
+  "modules": [
+    "src/00_prelude.js",
+    "src/ast/types.js",
+    "src/ast/generate.js",
+    "src/ast/scope.js",
+    "src/ast/traverse.js",
+    "src/passes/registry.js",
+    "src/passes/normalize.js",
+    "src/passes/inline.js",
+    "src/passes/constant_fold.js",
+    "src/passes/unflatten.js",
+    "src/passes/idioms.js",
+    "src/passes/instrument_concolic.js",
+    "src/ir/builder.js",
+    "src/ir/cfg_simplify.js",
+    "src/ir/decompile.js",
+    "src/concolic/driver.js",
+    "src/driver/transform.js",
+    "src/index.js"
+  ]
+}

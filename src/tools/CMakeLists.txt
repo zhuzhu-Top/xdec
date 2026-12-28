@@ -35,12 +35,21 @@ xdec_add_library(xdec_cli
     cli/common.cpp
     cli/dispatch.cpp
     cli/help.cpp
-    cli/js_bind_dex.cpp
-    cli/js_bind_image.cpp
-    cli/js_bind_toolkit.cpp
-    cli/js_bind_wasm.cpp
-    cli/js_engine.cpp
-    cli/js_runtime_assets.cpp
+    cli/js/bind_algebra.cpp
+    cli/js/bind_cfg.cpp
+    cli/js/bind_dex.cpp
+    cli/js/bind_il_builder.cpp
+    cli/js/bind_image_analysis.cpp
+    cli/js/bind_image_core.cpp
+    cli/js/bind_image_exec.cpp
+    cli/js/bind_js_outline.cpp
+    cli/js/bind_sandbox.cpp
+    cli/js/bind_wasm_exec.cpp
+    cli/js/bind_wasm_inspect.cpp
+    cli/js/js_builtin_help.cpp
+    cli/js/js_engine.cpp
+    cli/js/js_helpers.cpp
+    cli/js/js_runtime_assets.cpp
     cli/options.cpp
     cli/run_context.cpp
     cli/session.cpp
@@ -63,6 +72,7 @@ xdec_add_library(xdec_cli
     xdec_support
     $<$<PLATFORM_ID:Windows>:ws2_32>)
 
+target_include_directories(xdec_cli PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/cli")
 target_include_directories(xdec_cli SYSTEM PUBLIC "${quickjs_SOURCE_DIR}")
 
 # The CLI loads the architecture spec from source, so it needs to know where the

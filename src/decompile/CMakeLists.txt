@@ -11,6 +11,7 @@ xdec_add_library(xdec_decompile
     analysis_cache_observer.cpp
     callee_contracts.cpp
     driver.cpp
+    driver_probe.cpp
     emit.cpp
     from_il.cpp
     inline_leaf.cpp

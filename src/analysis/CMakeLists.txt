@@ -11,6 +11,7 @@ xdec_add_library(xdec_analysis
     call_target.cpp
     callee_arity.cpp
     callsite_facts.cpp
+    cfg_structurize.cpp
     dispatch_region.cpp
     dispatch_values.cpp
     dispatcher_shape.cpp
@@ -50,6 +51,8 @@ xdec_add_library(xdec_analysis
     typed_variables.cpp
     value_uses.cpp
     variables.cpp
+    variables_phi.cpp
+    variables_scan.cpp
     vtable_call.cpp
     xrefs.cpp
   DEPS

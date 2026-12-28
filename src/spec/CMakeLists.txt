@@ -4,6 +4,9 @@ xdec_add_library(xdec_spec
     arch_frontend.cpp
     ast.cpp
     check.cpp
+    check_builtins.cpp
+    check_expr.cpp
+    check_stmt.cpp
     compile.cpp
     encoding.cpp
     engine.cpp

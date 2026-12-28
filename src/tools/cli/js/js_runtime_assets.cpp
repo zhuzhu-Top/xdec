@@ -7,8 +7,8 @@
 namespace xdec::cli::js {
 
 namespace {
-#include "js_runtime/acorn_bundle.inc"
-#include "js_runtime/xdec_js_runtime.inc"
+#include "../js_runtime/acorn_bundle.inc"
+#include "../js_runtime/xdec_js_runtime.inc"
 }  // namespace
 
 const unsigned char* embeddedAcornData() noexcept { return kAcornBundle; }
