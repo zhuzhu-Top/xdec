@@ -12,6 +12,17 @@ const t = {
   },
   identifier(name) { return { type: "Identifier", name: String(name) }; },
   literal(value) { return { type: "Literal", value }; },
+  valueToNode(value) {
+    if (value === undefined) return { type: "Identifier", name: "undefined" };
+    if (value === null) return { type: "Literal", value: null };
+    if (typeof value === "number") {
+      if (value < 0 || Object.is(value, -0)) {
+        return { type: "UnaryExpression", operator: "-", prefix: true, argument: { type: "Literal", value: -value } };
+      }
+      return { type: "Literal", value };
+    }
+    return { type: "Literal", value };
+  },
   numericLiteral(value) { return { type: "Literal", value: Number(value) }; },
   stringLiteral(value) { return { type: "Literal", value: String(value) }; },
   booleanLiteral(value) { return { type: "Literal", value: Boolean(value) }; },

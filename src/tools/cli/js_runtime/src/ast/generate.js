@@ -179,9 +179,11 @@ function generate(node, opts = {}) {
       case "LabeledStatement":
         return `${ind}${s.label.name}:${sp}${genStmt(s.body, ind).trimStart()}`;
       case "IfStatement": {
-        const cons = s.consequent.type === "BlockStatement"
-          ? genStmt(s.consequent, ind)
-          : `${nl}${genStmt(s.consequent, ind2)}`;
+        const cons = !s.consequent
+          ? ";"
+          : (s.consequent.type === "BlockStatement"
+              ? genStmt(s.consequent, ind)
+              : `${nl}${genStmt(s.consequent, ind2)}`);
         let out = `${ind}if (${stripOuterParens(genExpr(s.test))})${sp}${cons}`;
         if (s.alternate) {
           const alt = (s.alternate.type === "BlockStatement" || s.alternate.type === "IfStatement")
@@ -233,6 +235,10 @@ function generate(node, opts = {}) {
     }
   }
 
+  if (!node || typeof node !== "object") return "";
+  if (typeof node.type !== "string") {
+    throw new TypeError("xdec.js.generate: AST node is missing string 'type' property");
+  }
   return node.type === "Program" || node.type.endsWith("Statement") || node.type.endsWith("Declaration")
     ? genStmt(node, "")
     : genExpr(node);

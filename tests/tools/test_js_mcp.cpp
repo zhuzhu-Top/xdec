@@ -787,6 +787,12 @@ TEST_CASE("JsEngine toolkit: sandboxEval, simplifyExpr, and createILBuilder",
     const checks = {
       overflowDec: mustThrow(() => xdec.simplifyExpr("99999999999999999999999999999")),
       overflowHex: mustThrow(() => xdec.simplifyExpr("0x1ffffffffffffffff")),
+      overflow32Dec: mustThrow(() => xdec.simplifyExpr("4294967296 * x", { bits: 32 })),
+      overflow32Hex: mustThrow(() => xdec.simplifyExpr("0x100000000 * x", { bits: 32 })),
+      valid64Lit: (() => {
+        const r = xdec.simplifyExpr("4294967296 * x", { bits: 64 });
+        return !r.is_const && r.simplified.includes("x");
+      })(),
       emptyDecomp: mustThrow(() => xdec.createILBuilder({ name: "e2" }).decompile()),
       emptyEval:   mustThrow(() => xdec.createILBuilder({ name: "e3" }).eval()),
       badCastBits: mustThrow(() => emptyB.cast("zext", 13, c0)),
@@ -873,6 +879,72 @@ TEST_CASE("Built-in xdec.js Babel-style AST, Scope/Binding, Passes and Handler S
     const rUnf  = xdec.sandboxEval(unf.code + "\nrun(10, 2, 3)");
     if (!rOrig.ok || !rUnf.ok || rOrig.value !== rUnf.value || rUnf.value !== ((10 + 1) ^ 30)) {
       throw new Error("CFF equivalence failed: " + JSON.stringify({ rOrig, rUnf }));
+    }
+
+    // 4. Regression: constantFold must preserve JS >32-bit integers, `>>> 0` / `| 0`
+    //    coercions, strict `===`/`!==`, float `/` & div-by-zero, negative literals,
+    //    nested dead IfStatements, and fail cleanly on malformed AST / trailing tokens.
+    const cyrb53Src = `
+      function fn_0xd76c(v1, v2) {
+        var r74 = 4294967296 * (2097151 & v2);
+        var r78 = r74 + (v1 >>> 0);
+        return r78;
+      }
+    `;
+    const cyrbFolded = transform(parse(cyrb53Src), [passes.propertyNormalize, passes.constantFold]);
+    if (!cyrbFolded.code.includes("4294967296") || !cyrbFolded.code.includes(">>> 0")) {
+      throw new Error("constantFold corrupted cyrb53:\n" + cyrbFolded.code);
+    }
+    for (const [v1, v2] of [[-1, 1], [-123456789, 0x1fffff], [0x7fffffff, 0xdeadbeef], [0, 0]]) {
+      const a = xdec.sandboxEval(cyrb53Src + `\nfn_0xd76c(${v1}, ${v2})`);
+      const b = xdec.sandboxEval(cyrbFolded.code + `\nfn_0xd76c(${v1}, ${v2})`);
+      if (!a.ok || !b.ok || a.value !== b.value) {
+        throw new Error("cyrb53 semantic mismatch: " + JSON.stringify({ v1, v2, a, b }));
+      }
+    }
+
+    const jsSemanticsSrc = `
+      function sem(a, b) {
+        var w = a | 0;
+        var q = a >> 0;
+        var p = a << 0;
+        var r = a ^ 0;
+        var m = a & -1;
+        var dbl = (a | 0) | 0;
+        var s = a + 0;
+        var n = a * 1;
+        var eq = a === b;
+        var neq = a !== undefined;
+        var inf = 1 / 0;
+        var nan = 0 / 0;
+        var neg = -(1 - 2);
+        if (a) if (false) return -99;
+        return [w, q, p, r, m, dbl, s, n, eq, neq, inf, nan, neg];
+      }
+    `;
+    const semFolded = transform(jsSemanticsSrc, [passes.propertyNormalize, passes.constantFold]);
+    if (!semFolded.code.includes("a === b") || !semFolded.code.includes("a !== undefined") ||
+        semFolded.code.includes("--1") || !semFolded.code.includes("1 / 0") || !semFolded.code.includes("0 / 0")) {
+      throw new Error("constantFold corrupted JS semantics:\n" + semFolded.code);
+    }
+    for (const [aArg, bArg] of [["\"5\"", "5"], ["3.7", "3.7"], ["null", "undefined"], ["undefined", "undefined"]]) {
+      const orig = xdec.sandboxEval(jsSemanticsSrc + `\nJSON.stringify(sem(${aArg}, ${bArg}))`);
+      const fold = xdec.sandboxEval(semFolded.code + `\nJSON.stringify(sem(${aArg}, ${bArg}))`);
+      if (!orig.ok || !fold.ok || orig.value !== fold.value) {
+        throw new Error("JS semantics mismatch for (" + aArg + "," + bArg + "): " +
+                        JSON.stringify({ orig, fold, code: semFolded.code }));
+      }
+    }
+
+    let genErr = "";
+    try { generate({}); } catch (e) { genErr = e.message; }
+    if (!genErr || genErr.includes("endsWith")) {
+      throw new Error("generate({}) should throw clear TypeError, got: " + genErr);
+    }
+    let parseExprThrew = false;
+    try { xdec.js.parseExpression("a <u b"); } catch (_) { parseExprThrew = true; }
+    if (!parseExprThrew) {
+      throw new Error("parseExpression('a <u b') should reject trailing tokens");
     }
   )JS");
   INFO(res.error);

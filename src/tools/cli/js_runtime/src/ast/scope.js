@@ -207,7 +207,13 @@ function evaluateNode(node, scope, depth = 0) {
     return { confident: false, value: undefined };
   }
   if (node.type === "UnaryExpression") {
-    if (node.operator === "void") return { confident: true, value: undefined };
+    if (node.operator === "void") {
+      const arg = node.argument;
+      if (arg && (arg.type === "Literal" || arg.type === "Identifier" || evaluateNode(arg, scope, depth + 1).confident)) {
+        return { confident: true, value: undefined };
+      }
+      return { confident: false, value: undefined };
+    }
     const a = evaluateNode(node.argument, scope, depth + 1);
     if (!a.confident) return { confident: false, value: undefined };
     switch (node.operator) {
@@ -248,11 +254,14 @@ function evaluateNode(node, scope, depth = 0) {
         case "||": return { confident: true, value: lv || rv };
       }
     }
-    // Fallback: if pure integer MBA/opaque predicate, ask xdec.simplifyExpr!
-    if (isPureIntNode(node)) {
+    // Fallback: only evaluate provably 32-bit bitwise-coerced opaque predicates
+    // via C++ xdec.simplifyExpr (never arbitrary JS float/53-bit/`>>>` arithmetic).
+    if (canEvalOpaqueInt32Predicate(node)) {
       try {
         const res = xdec.simplifyExpr(generate(node), { bits: 32, signed_const: true });
-        if (res && res.is_const) return { confident: true, value: res.value };
+        if (res && res.is_const && typeof res.value === "boolean") {
+          return { confident: true, value: res.value };
+        }
       } catch (_) {}
     }
     return { confident: false, value: undefined };
@@ -266,16 +275,101 @@ function evaluateNode(node, scope, depth = 0) {
   return { confident: false, value: undefined };
 }
 
-function isPureIntNode(e) {
+const kInt32BitwiseBinOps = new Set(["&", "|", "^", "<<", ">>"]);
+const kInt32MbaBinOps = new Set(["+", "-", "*", "&", "|", "^", "<<", ">>"]);
+const kNonIntIdents = new Set(["undefined", "NaN", "Infinity"]);
+
+function isInt32Literal(e) {
+  return Boolean(
+    e && e.type === "Literal" && typeof e.value === "number" &&
+    Number.isInteger(e.value) && !Object.is(e.value, -0) &&
+    e.value >= -0x80000000 && e.value <= 0xffffffff
+  );
+}
+
+function isSignedInt32Const(e) {
+  if (isInt32Literal(e)) return true;
+  return Boolean(
+    e && e.type === "UnaryExpression" && e.operator === "-" &&
+    isInt32Literal(e.argument) && e.argument.value <= 0x80000000
+  );
+}
+
+function isSafeInt32Ident(e) {
+  return Boolean(e && e.type === "Identifier" && !kNonIntIdents.has(e.name));
+}
+
+function isBitwiseRoot(e) {
   if (!e) return false;
-  if (e.type === "Literal") return typeof e.value === "number" || typeof e.value === "boolean";
-  if (e.type === "Identifier") return true;
-  if (e.type === "UnaryExpression") return ["-", "+", "~", "!"].includes(e.operator) && isPureIntNode(e.argument);
-  if (e.type === "BinaryExpression" || e.type === "LogicalExpression") {
-    const ok = ["+","-","*","/","%","&","|","^","<<",">>",">>>","==","===","!=","!==","<","<=",">",">=","&&","||"];
-    return ok.includes(e.operator) && isPureIntNode(e.left) && isPureIntNode(e.right);
+  if (e.type === "UnaryExpression") return e.operator === "~";
+  if (e.type === "BinaryExpression") return kInt32BitwiseBinOps.has(e.operator);
+  return false;
+}
+
+function isSafeInt32Subtree(e, depth = 0) {
+  if (!e || depth > 24) return false;
+  if (isInt32Literal(e)) return true;
+  if (isSafeInt32Ident(e)) return true;
+  if (e.type === "UnaryExpression") {
+    return (e.operator === "-" || e.operator === "~") && isSafeInt32Subtree(e.argument, depth + 1);
+  }
+  if (e.type === "BinaryExpression") {
+    return kInt32MbaBinOps.has(e.operator) &&
+           isSafeInt32Subtree(e.left, depth + 1) &&
+           isSafeInt32Subtree(e.right, depth + 1);
   }
   return false;
+}
+
+function isGuaranteedInt32Expr(e, depth = 0) {
+  if (!e || depth > 24) return false;
+  if (isInt32Literal(e)) return true;
+  if (isBitwiseRoot(e)) return isSafeInt32Subtree(e, depth);
+  if (e.type === "UnaryExpression" && e.operator === "-") {
+    return isGuaranteedInt32Expr(e.argument, depth + 1);
+  }
+  if (e.type === "BinaryExpression" && (e.operator === "+" || e.operator === "-" || e.operator === "*")) {
+    return isGuaranteedInt32Expr(e.left, depth + 1) && isGuaranteedInt32Expr(e.right, depth + 1);
+  }
+  return false;
+}
+
+function countInt32Ops(e, stats, depth = 0) {
+  if (!e || depth > 24) return;
+  if (e.type === "UnaryExpression") {
+    stats.total++;
+    if (e.operator === "~") stats.bitwise++;
+    countInt32Ops(e.argument, stats, depth + 1);
+  } else if (e.type === "BinaryExpression") {
+    stats.total++;
+    if (kInt32BitwiseBinOps.has(e.operator)) stats.bitwise++;
+    countInt32Ops(e.left, stats, depth + 1);
+    countInt32Ops(e.right, stats, depth + 1);
+  }
+}
+
+function canEvalOpaqueInt32Predicate(node) {
+  if (!node || node.type !== "BinaryExpression") return false;
+  const op = node.operator;
+  const isEq = op === "==" || op === "===" || op === "!=" || op === "!==";
+  const isRel = op === "<" || op === "<=" || op === ">" || op === ">=";
+  if (!isEq && !isRel) return false;
+  if (!isSafeInt32Subtree(node.left) || !isSafeInt32Subtree(node.right)) return false;
+  const leftCoerced = isBitwiseRoot(node.left) || isSignedInt32Const(node.left);
+  const rightCoerced = isBitwiseRoot(node.right) || isSignedInt32Const(node.right);
+  // Both sides must already be guaranteed 32-bit integers (with at least one
+  // bitwise coercion so we don't touch pure literal or non-bitwise JS compares).
+  return leftCoerced && rightCoerced && (isBitwiseRoot(node.left) || isBitwiseRoot(node.right));
+}
+
+function canSimplifyJsMba(node) {
+  if (!node || node.type !== "BinaryExpression" || !kInt32MbaBinOps.has(node.operator)) return false;
+  if (!isSafeInt32Subtree(node)) return false;
+  const stats = { total: 0, bitwise: 0 };
+  countInt32Ops(node, stats);
+  // Require at least one bitwise op and >= 2 ops total so single-op JS idioms
+  // like `x | 0`, `x >> 0`, `x << 0`, `x ^ 0`, `x & -1`, `x + 0`, `x * 1` are never touched.
+  return stats.bitwise >= 1 && stats.total >= 2;
 }
 
 function isIdentifierReference(path) {

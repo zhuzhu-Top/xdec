@@ -15,7 +15,12 @@ globalObj.__xdec_js_api = {
     });
   },
   parseExpression(code, opts = {}) {
-    return acorn.parseExpressionAt(code, 0, { ecmaVersion: "latest", ...opts });
+    const s = String(code);
+    const node = acorn.parseExpressionAt(s, 0, { ecmaVersion: "latest", ...opts });
+    if (s.slice(node.end).trim().length > 0) {
+      throw new SyntaxError("Unexpected trailing token in expression: " + s.slice(node.end).trim());
+    }
+    return node;
   },
   // Fast native C++ JS outline scanner (~3 ms on 1 MB) & targeted single-function parser
   scanOutline(code, filterName) {

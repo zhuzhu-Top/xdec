@@ -379,6 +379,10 @@ class SimpleExprParser {
         try {
           const uint64_t val =
               std::stoull(std::string{src_.substr(hexStart, pos_ - hexStart)}, nullptr, 16);
+          if (bits_ < 64 && val >= (uint64_t{1} << bits_)) {
+            err_ = std::format("hex literal {:#x} out of {}-bit range", val, bits_);
+            return std::nullopt;
+          }
           return fn_.constant(intType(), val);
         } catch (const std::exception&) {
           err_ = "hex literal out of 64-bit range";
@@ -402,6 +406,10 @@ class SimpleExprParser {
           err_ = "invalid binary literal";
           return std::nullopt;
         }
+        if (bits_ < 64 && val >= (uint64_t{1} << bits_)) {
+          err_ = std::format("binary literal {:#x} out of {}-bit range", val, bits_);
+          return std::nullopt;
+        }
         return fn_.constant(intType(), val);
       }
       while (pos_ < src_.size() && std::isdigit(static_cast<unsigned char>(src_[pos_])) != 0) {
@@ -410,6 +418,10 @@ class SimpleExprParser {
       try {
         const uint64_t val =
             std::stoull(std::string{src_.substr(start, pos_ - start)}, nullptr, 10);
+        if (bits_ < 64 && val >= (uint64_t{1} << bits_)) {
+          err_ = std::format("integer literal {} out of {}-bit range", val, bits_);
+          return std::nullopt;
+        }
         return fn_.constant(intType(), val);
       } catch (const std::exception&) {
         err_ = "integer literal out of 64-bit range";

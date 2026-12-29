@@ -4,6 +4,9 @@ function transform(codeOrAst, plugins = [], opts = {}) {
   const ast = typeof codeOrAst === "string"
     ? acorn.parse(codeOrAst, { ecmaVersion: "latest", allowReturnOutsideFunction: true, allowHashBang: true, ...(opts.parseOpts || {}) })
     : codeOrAst;
+  if (!ast || typeof ast !== "object" || typeof ast.type !== "string") {
+    throw new TypeError("xdec.js.transform: expected JavaScript source string or ESTree AST node with string 'type'");
+  }
 
   const normalized = plugins.map(p => (typeof p === "function" ? p() : p));
   let rounds = 0;
