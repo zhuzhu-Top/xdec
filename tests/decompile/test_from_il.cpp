@@ -388,6 +388,8 @@ TEST_CASE("decompileFromIL settles chained indirect branches and honors sealUnre
     INFO(errStr);
     REQUIRE(res.hasValue());
     INFO(res->cSource);
+    CHECK(res->driverReport.converged);
+    CHECK(res->driverReport.rounds >= 2);
     CHECK(res->cSource.find("0x77") != std::string::npos);
     CHECK(res->cSource.find("__xdec_unimplemented") != std::string::npos);
   }
@@ -399,6 +401,45 @@ TEST_CASE("decompileFromIL settles chained indirect branches and honors sealUnre
     opts.sealUnresolvedBranches = false;
 
     auto res = decompileFromIL(buildCase(), registry, opts);
-    CHECK_FALSE(res.hasValue());
+    REQUIRE_FALSE(res.hasValue());
+    CHECK(res.error().code() == xdec::DiagCode::VerifyFailure);
+  }
+
+  SECTION("Lifted maturity input upgrades to Cfg before settling and sealing") {
+    auto fn = buildCase();
+    fn->setMaturity(Maturity::Lifted);
+
+    DecompileFromILOptions opts;
+    opts.abi = abi;
+    opts.memoryFacts = facts;
+    opts.sealUnresolvedBranches = true;
+
+    auto res = decompileFromIL(std::move(fn), registry, opts);
+    const std::string errStr = res ? std::string{} : res.error().format();
+    INFO(errStr);
+    REQUIRE(res.hasValue());
+    CHECK(res->cSource.find("0x77") != std::string::npos);
+    CHECK(res->cSource.find("__xdec_unimplemented") != std::string::npos);
+  }
+
+  SECTION("Ssa maturity input seals unresolved branch directly without downgrading") {
+    FunctionBuilder b(Arch::Custom64, rf, 0x1000, "ssa_unresolved");
+    const BlockId entry = b.createBlock(0x1000);
+    b.setInsertPoint(entry);
+    b.setCurrentVa(0x1000);
+    b.indirectBranch(b.entryReg(r3));
+    auto built = b.finalize(Maturity::Ssa);
+    REQUIRE(built.hasValue());
+
+    DecompileFromILOptions opts;
+    opts.abi = abi;
+    opts.memoryFacts = facts;
+    opts.sealUnresolvedBranches = true;
+
+    auto res = decompileFromIL(std::move(*built), registry, opts);
+    const std::string errStr = res ? std::string{} : res.error().format();
+    INFO(errStr);
+    REQUIRE(res.hasValue());
+    CHECK(res->cSource.find("__xdec_unimplemented") != std::string::npos);
   }
 }

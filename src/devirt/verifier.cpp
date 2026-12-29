@@ -2,6 +2,7 @@
 
 #include <array>
 #include <format>
+#include <limits>
 #include <unordered_map>
 
 namespace xdec::devirt {
@@ -19,6 +20,9 @@ class LayeredExecMemory final : public il::ExecMemoryBackend {
   [[nodiscard]] bool mapped(uint64_t address, uint64_t size) const override {
     if (size == 0) {
       return true;
+    }
+    if (address > std::numeric_limits<uint64_t>::max() - (size - 1)) {
+      return false;
     }
     if (local_.mapped(address, size)) {
       return true;

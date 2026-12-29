@@ -71,6 +71,9 @@ void bindDevirt(py::module_& m) {
          const std::shared_ptr<PyLayeredMemory>& memory, std::size_t maxNodes,
          const std::vector<std::pair<xdec::il::RegId, int64_t>>& stateSlots)
           -> std::shared_ptr<PyFunctionBox> {
+        if (!fnBox || !fnBox->fn) {
+          throw std::runtime_error("specialize: function is null or already consumed");
+        }
         xdec::devirt::SpecializerOptions opts;
         for (const auto& [regIdx, val] : initialRegs) {
           opts.initialState.set(xdec::il::RegId{regIdx}, val);
@@ -119,6 +122,9 @@ void bindDevirt(py::module_& m) {
          const std::vector<xdec::devirt::DiffVector>& vectors,
          const std::shared_ptr<PyLayeredMemory>& memory,
          std::optional<xdec::analysis::AbiSpec> abi, uint64_t returnSentinelVa) {
+        if (!baseline || !baseline->fn || !candidate || !candidate->fn) {
+          throw std::runtime_error("diff_verify: baseline or candidate function is null");
+        }
         return unwrap(xdec::devirt::DiffVerifier::verify(
             baseline->ref(), candidate->ref(), vectors, memory ? &memory->native() : nullptr,
             abi.has_value() ? &*abi : nullptr, returnSentinelVa));

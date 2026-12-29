@@ -8,8 +8,8 @@
 #include "xdec/analysis/image_literals.h"
 #include "xdec/il/verify.h"
 #include "xdec/obs/context.h"
+#include "xdec/obs/job.h"
 #include "xdec/obs/span.h"
-#include "xdec/passes/resolve_indirect.h"
 #include "xdec/support/stop.h"
 
 namespace xdec::decompile {
@@ -63,25 +63,25 @@ Result<DecompileToCResult> decompileFromIL(std::unique_ptr<il::Function> functio
       return err(DiagCode::UnmappedAddress, "no image bytes mapped at {:#x}", va);
     };
     const ByteReader effectiveReader = reader ? reader : fallbackReader;
-    const auto configureManager = [&](pass::Manager& m, bool sealUnresolved) {
-      m.setImage(effectiveReader);
-      m.setMemoryFacts(facts);
-      m.setSealUnresolvedBranches(sealUnresolved);
-      m.setTypeDatabase(options.types);
-      m.setSyscallTable(options.syscalls);
+    const auto configurePassHost = [&](auto& host, bool sealUnresolved) {
+      host.setImage(effectiveReader);
+      host.setMemoryFacts(facts);
+      host.setSealUnresolvedBranches(sealUnresolved);
+      host.setTypeDatabase(options.types);
+      host.setSyscallTable(options.syscalls);
       if (options.names) {
-        m.setNames(options.names);
+        host.setNames(options.names);
       }
       if (options.abi.has_value()) {
-        m.setAbi(&*options.abi);
+        host.setAbi(&*options.abi);
       }
       if (options.regions != nullptr) {
-        m.setRegions(options.regions);
+        host.setRegions(options.regions);
       }
     };
 
     pass::Manager manager(options.observer);
-    configureManager(manager, options.sealUnresolvedBranches);
+    configurePassHost(manager, options.sealUnresolvedBranches);
 
     DriverReport driverReport;
     driverReport.stop = DriverStop::NoDiscovery;
@@ -102,31 +102,37 @@ Result<DecompileToCResult> decompileFromIL(std::unique_ptr<il::Function> functio
                    manager.runTo(*function, registry, il::Maturity::Cfg));
           (void)cfgStats;
         }
-        if (function->maturity() == il::Maturity::Cfg) {
+        pass::Pass* resolvePass = registry.find("resolve-indirect");
+        pass::Pass* foldPass = registry.find("fold-resolved-branch");
+        if (function->maturity() == il::Maturity::Cfg && resolvePass != nullptr) {
           pass::Manager probeManager;
-          configureManager(probeManager, /*sealUnresolved=*/false);
-          std::unique_ptr<pass::Pass> resolvePass = passes::makeResolveIndirectPass();
+          configurePassHost(probeManager, /*sealUnresolved=*/false);
 
-          for (unsigned round = 0; round < 8; ++round) {
+          constexpr unsigned kMaxSettleRounds = 8;
+          bool grewOnLastRound = false;
+          for (unsigned round = 0; round < kMaxSettleRounds; ++round) {
+            obs::checkpoint("from_il.settle");
+            ++driverReport.rounds;
+            grewOnLastRound = false;
+
             std::unique_ptr<il::Function> probe = function->clone();
             XDEC_TRY(std::vector<pass::RunStats> ssaStats,
                      probeManager.runTo(*probe, registry, il::Maturity::Ssa));
             (void)ssaStats;
 
             pass::Context resolveCtx(*probe);
-            resolveCtx.setImage(effectiveReader);
-            resolveCtx.setMemoryFacts(facts);
-            resolveCtx.setSealUnresolvedBranches(false);
-            resolveCtx.setTypeDatabase(options.types);
-            resolveCtx.setSyscallTable(options.syscalls);
-            if (options.names) {
-              resolveCtx.setNames(options.names);
-            }
-            if (options.abi.has_value()) {
-              resolveCtx.setAbi(&*options.abi);
-            }
-            if (options.regions != nullptr) {
-              resolveCtx.setRegions(options.regions);
+            configurePassHost(resolveCtx, /*sealUnresolved=*/false);
+
+            // Fold already-resolved branches (e.g. 2-way select -> CondBranch)
+            // on the disposable probe before resolving downstream hops, so
+            // dominating conditions and SCCP facts propagate across rounds.
+            if (foldPass != nullptr) {
+              for (unsigned iter = 0; iter < 16; ++iter) {
+                XDEC_TRY(const bool folded, foldPass->run(resolveCtx));
+                if (!folded) {
+                  break;
+                }
+              }
             }
 
             XDEC_TRY(const bool resolvedAny, resolvePass->run(resolveCtx));
@@ -136,7 +142,7 @@ Result<DecompileToCResult> decompileFromIL(std::unique_ptr<il::Function> functio
 
             bool addedAnyEdge = false;
             for (const il::BlockId bid : probe->blockHandles()) {
-              if (bid.index() >= function->blockCount()) {
+              if (!function->hasBlock(bid)) {
                 continue;
               }
               const il::Block& pBlk = probe->block(bid);
@@ -160,7 +166,7 @@ Result<DecompileToCResult> decompileFromIL(std::unique_ptr<il::Function> functio
               std::vector<il::BlockId> merged(existing.begin(), existing.end());
               bool blockGrew = false;
               for (const il::BlockId pt : pTargets) {
-                if (pt.index() >= function->blockCount() ||
+                if (!function->hasBlock(pt) ||
                     probe->block(pt).va != function->block(pt).va) {
                   continue;
                 }
@@ -177,11 +183,17 @@ Result<DecompileToCResult> decompileFromIL(std::unique_ptr<il::Function> functio
             if (!addedAnyEdge) {
               break;
             }
+            grewOnLastRound = true;
             function->rebuildEdges();
+          }
+          if (grewOnLastRound && hasUnresolvedIndirectBranch(*function)) {
+            driverReport.converged = false;
+            driverReport.stop = DriverStop::RoundCap;
+          } else {
+            driverReport.stop = DriverStop::Converged;
           }
         }
       }
-      manager.setSealUnresolvedBranches(options.sealUnresolvedBranches);
       XDEC_TRY(std::vector<pass::RunStats> stats,
                manager.runTo(*function, registry, il::Maturity::Vars));
       (void)stats;

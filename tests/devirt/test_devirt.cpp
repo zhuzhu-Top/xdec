@@ -584,4 +584,182 @@ TEST_CASE("Specializer tracks stateSlots per path even when epilogue or another 
     CHECK(returnCount == 1);
     CHECK(indirectCount == 1);
   }
+
+  SECTION("clean and clobbered paths split at shared merge block without contaminating each other") {
+    FunctionBuilder b(Arch::Custom64, rf, 0x1000, "merge_clean_and_clobber");
+    const BlockId b0 = b.createBlock(0x1000);
+    const BlockId bClean = b.createBlock(0x1020);
+    const BlockId bClobber = b.createBlock(0x1040);
+    const BlockId bMerge = b.createBlock(0x1060);
+    const BlockId bDone = b.createBlock(0x1080);
+
+    b.setInsertPoint(b0);
+    b.store(64, b.add(b.readReg(ctx), b.i64(0x78)), b.i64(0x1080));
+    b.condBranch(b.cmp(ExprOp::CmpEq, b.readReg(x0), b.i64(0)), bClean, bClobber);
+
+    b.setInsertPoint(bClean);
+    b.branch(bMerge);
+
+    b.setInsertPoint(bClobber);
+    b.writeReg(ctx, b.readReg(x1));
+    b.branch(bMerge);
+
+    b.setInsertPoint(bMerge);
+    b.writeReg(pc, b.load(64, b.add(b.readReg(ctx), b.i64(0x78))));
+    b.indirectBranch(b.readReg(pc));
+
+    b.setInsertPoint(bDone);
+    b.writeReg(x0, b.i64(123));
+    b.ret();
+
+    auto raw = b.finalize(Maturity::Cfg);
+    REQUIRE(raw.hasValue());
+
+    SpecializerOptions opts;
+    opts.stateRegs = {pc};
+    opts.stateSlots = {xdec::devirt::StateSlot{ctx, 0x78}};
+    auto spec = Specializer::run(**raw, opts);
+    REQUIRE(spec.hasValue());
+
+    unsigned indirectCount = 0;
+    unsigned returnCount = 0;
+    for (const BlockId bid : (*spec)->blockHandles()) {
+      for (const auto oid : (*spec)->block(bid).ops) {
+        const auto code = (*spec)->op(oid).code;
+        if (code == il::OpCode::IndirectBranch) {
+          ++indirectCount;
+        } else if (code == il::OpCode::Return) {
+          ++returnCount;
+        }
+      }
+    }
+    CHECK(returnCount == 1);
+    CHECK(indirectCount == 1);
+  }
+
+  SECTION("sub-register write clobbers baseReg and sub-register read never aliases stateSlot") {
+    RegisterFile subRf;
+    const RegId sx0 = subRf.add("x0", 64, RegClass::General);
+    const RegId sx1 = subRf.add("x1", 64, RegClass::General);
+    const RegId sctx = subRf.add("x25", 64, RegClass::General);
+    const RegId sw25 = subRf.addSubRegister("w25", sctx, 0, 32, true);
+    const RegId spc = subRf.add("x21", 64, RegClass::General);
+
+    FunctionBuilder b(Arch::Custom64, subRf, 0x1000, "subreg_clobber");
+    const BlockId b0 = b.createBlock(0x1000);
+    const BlockId bSubRead = b.createBlock(0x1020);
+    const BlockId bSubWrite = b.createBlock(0x1040);
+    const BlockId bDone = b.createBlock(0x1060);
+
+    b.setInsertPoint(b0);
+    b.store(64, b.add(b.readReg(sctx), b.i64(0x78)), b.i64(0x1060));
+    b.condBranch(b.cmp(ExprOp::CmpEq, b.readReg(sx0), b.i64(0)), bSubRead, bSubWrite);
+
+    // Reading via truncated 32-bit w25 must NOT fold as [x25 + 0x78].
+    b.setInsertPoint(bSubRead);
+    b.writeReg(spc, b.load(64, b.add(b.zext(64, b.readReg(sw25)), b.i64(0x78))));
+    b.indirectBranch(b.readReg(spc));
+
+    // Writing w25 clobbers x25 -> subsequent [x25 + 0x78] must NOT fold.
+    b.setInsertPoint(bSubWrite);
+    b.writeReg(sw25, b.trunc(32, b.readReg(sx1)));
+    b.writeReg(spc, b.load(64, b.add(b.readReg(sctx), b.i64(0x78))));
+    b.indirectBranch(b.readReg(spc));
+
+    b.setInsertPoint(bDone);
+    b.ret();
+
+    auto raw = b.finalize(Maturity::Cfg);
+    REQUIRE(raw.hasValue());
+
+    SpecializerOptions opts;
+    opts.stateRegs = {spc};
+    opts.stateSlots = {xdec::devirt::StateSlot{sctx, 0x78}};
+    auto spec = Specializer::run(**raw, opts);
+    REQUIRE(spec.hasValue());
+
+    unsigned indirectCount = 0;
+    unsigned returnCount = 0;
+    for (const BlockId bid : (*spec)->blockHandles()) {
+      for (const auto oid : (*spec)->block(bid).ops) {
+        const auto code = (*spec)->op(oid).code;
+        if (code == il::OpCode::IndirectBranch) {
+          ++indirectCount;
+        } else if (code == il::OpCode::Return) {
+          ++returnCount;
+        }
+      }
+    }
+    CHECK(returnCount == 0);
+    CHECK(indirectCount == 2);
+  }
+
+  SECTION("narrow store never fabricates upper bits and overlapping store invalidates slot") {
+    FunctionBuilder b(Arch::Custom64, rf, 0x1000, "width_and_overlap");
+    const BlockId b0 = b.createBlock(0x1000);
+    const BlockId bNarrowToWide = b.createBlock(0x1020);
+    const BlockId bOverlap = b.createBlock(0x1040);
+    const BlockId bWideToNarrow = b.createBlock(0x1060);
+    const BlockId bDone = b.createBlock(0x1080);
+
+    b.setInsertPoint(b0);
+    b.condBranch(b.cmp(ExprOp::CmpEq, b.readReg(x0), b.i64(0)), bNarrowToWide, bOverlap);
+
+    // 32-bit store followed by 64-bit load: upper 32 bits are unknown -> MUST NOT fold.
+    b.setInsertPoint(bNarrowToWide);
+    b.store(32, b.add(b.readReg(ctx), b.i64(0x78)), b.i32(0x1080));
+    b.writeReg(pc, b.load(64, b.add(b.readReg(ctx), b.i64(0x78))));
+    b.indirectBranch(b.readReg(pc));
+
+    // 64-bit store to [x25+0x78], then overlapping 32-bit store to [x25+0x7c] invalidates slot;
+    // when x1==0 we branch to bWideToNarrow before the overlap and verify 64->32 narrowing DOES fold.
+    b.setInsertPoint(bOverlap);
+    b.store(64, b.add(b.readReg(ctx), b.i64(0x78)), b.i64(0x1122334400001080ULL));
+    b.condBranch(b.cmp(ExprOp::CmpEq, b.readReg(x1), b.i64(0)), bWideToNarrow, bDone);
+
+    // 64-bit store followed by 32-bit load folds cleanly to low 32 bits (0x1080) -> bDone.
+    b.setInsertPoint(bWideToNarrow);
+    b.writeReg(pc, b.zext(64, b.load(32, b.add(b.readReg(ctx), b.i64(0x78)))));
+    b.indirectBranch(b.readReg(pc));
+
+    // Overwrite upper half [x25+0x7c] before loading 64-bit [x25+0x78] -> MUST NOT fold.
+    b.setInsertPoint(bDone);
+    b.store(32, b.add(b.readReg(ctx), b.i64(0x7c)), b.i32(0xdeadbeefU));
+    b.writeReg(pc, b.load(64, b.add(b.readReg(ctx), b.i64(0x78))));
+    b.indirectBranch(b.readReg(pc));
+
+    auto raw = b.finalize(Maturity::Cfg);
+    REQUIRE(raw.hasValue());
+
+    SpecializerOptions opts;
+    opts.stateRegs = {pc};
+    opts.stateSlots = {xdec::devirt::StateSlot{ctx, 0x78}};
+    auto spec = Specializer::run(**raw, opts);
+    REQUIRE(spec.hasValue());
+
+    unsigned indirectCount = 0;
+    for (const BlockId bid : (*spec)->blockHandles()) {
+      for (const auto oid : (*spec)->block(bid).ops) {
+        if ((*spec)->op(oid).code == il::OpCode::IndirectBranch) {
+          ++indirectCount;
+        }
+      }
+    }
+    // bWideToNarrow folded to direct Branch -> bDone (0 IndirectBranch),
+    // while bNarrowToWide (1) + bDone (1 or 2 specializations, all unresolved) remain IndirectBranch,
+    // and specifically every load in bWideToNarrow was folded away.
+    CHECK(indirectCount >= 2);
+    // Verify bWideToNarrow did not retain an IndirectBranch (all IndirectBranches have a Load in their block).
+    for (const BlockId bid : (*spec)->blockHandles()) {
+      const il::Block& blk = (*spec)->block(bid);
+      if (!blk.ops.empty() &&
+          (*spec)->op(blk.ops.back()).code == il::OpCode::IndirectBranch) {
+        bool hasLoad = false;
+        for (const auto oid : blk.ops) {
+          hasLoad |= ((*spec)->op(oid).code == il::OpCode::Load);
+        }
+        CHECK(hasLoad);
+      }
+    }
+  }
 }

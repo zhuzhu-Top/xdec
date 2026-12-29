@@ -10,6 +10,7 @@
 
 #include "xdec/il/ceval.h"
 #include "xdec/il/verify.h"
+#include "xdec/obs/job.h"
 #include "xdec/support/bits.h"
 
 namespace xdec::devirt {
@@ -27,6 +28,9 @@ namespace {
   }
   std::string key;
   for (const il::RegId r : opts.stateRegs) {
+    if (!rf.contains(r)) {
+      continue;
+    }
     const il::RegId root = rf.rootOf(r);
     if (const auto v = state.get(root)) {
       key += std::format("{}:{:x};", root.index(), *v);
@@ -56,6 +60,19 @@ void markBaseClobbered(std::vector<uint32_t>& clobbered, uint32_t rootIdx) {
   }
 }
 
+/// Overflow-free byte-interval intersection test for `[aStart, aStart + aLen)`
+/// and `[bStart, bStart + bLen)` over signed 64-bit offsets.
+[[nodiscard]] bool rangesOverlap(int64_t aStart, uint64_t aLen, int64_t bStart,
+                                 uint64_t bLen) noexcept {
+  if (aLen == 0 || bLen == 0) {
+    return false;
+  }
+  if (aStart <= bStart) {
+    return (static_cast<uint64_t>(bStart) - static_cast<uint64_t>(aStart)) < aLen;
+  }
+  return (static_cast<uint64_t>(aStart) - static_cast<uint64_t>(bStart)) < bLen;
+}
+
 [[nodiscard]] std::optional<std::pair<uint32_t, int64_t>> matchBaseRegOffset(
     const il::Function& fn, const il::RegisterFile& rf, il::ExprId id,
     const std::unordered_set<uint32_t>& unclobberedBaseReads, unsigned depth = 0) {
@@ -64,7 +81,11 @@ void markBaseClobbered(std::vector<uint32_t>& clobbered, uint32_t rootIdx) {
   }
   const il::Expr& e = fn.expr(id);
   if (e.op == il::ExprOp::EntryReg) {
-    const il::RegId root = rf.rootOf(il::RegId{static_cast<uint32_t>(e.immediate)});
+    const il::RegId reg{static_cast<uint32_t>(e.immediate)};
+    if (!rf.contains(reg) || rf[reg].isSubRegister()) {
+      return std::nullopt;
+    }
+    const il::RegId root = rf.rootOf(reg);
     return std::pair{root.index(), int64_t{0}};
   }
   if (e.op == il::ExprOp::Value) {
@@ -72,8 +93,10 @@ void markBaseClobbered(std::vector<uint32_t>& clobbered, uint32_t rootIdx) {
     if (unclobberedBaseReads.contains(val.index()) && fn.hasValue(val)) {
       const il::OpId defId = fn.value(val).definition;
       if (defId.valid() && fn.hasOp(defId) && fn.op(defId).code == il::OpCode::ReadReg) {
-        const il::RegId root = rf.rootOf(fn.op(defId).reg());
-        return std::pair{root.index(), int64_t{0}};
+        const il::RegId reg = fn.op(defId).reg();
+        if (rf.contains(reg)) {
+          return std::pair{rf.rootOf(reg).index(), int64_t{0}};
+        }
       }
     }
     return std::nullopt;
@@ -86,16 +109,16 @@ void markBaseClobbered(std::vector<uint32_t>& clobbered, uint32_t rootIdx) {
     if (fn.asConstant(e.operands[1], c)) {
       if (const auto base =
               matchBaseRegOffset(fn, rf, e.operands[0], unclobberedBaseReads, depth + 1)) {
-        const int64_t delta = static_cast<int64_t>(c);
-        return std::pair{base->first,
-                         e.op == il::ExprOp::Add ? (base->second + delta)
-                                                 : (base->second - delta)};
+        const uint64_t lhs = static_cast<uint64_t>(base->second);
+        const uint64_t next = e.op == il::ExprOp::Add ? (lhs + c) : (lhs - c);
+        return std::pair{base->first, static_cast<int64_t>(next)};
       }
     }
     if (e.op == il::ExprOp::Add && fn.asConstant(e.operands[0], c)) {
       if (const auto base =
               matchBaseRegOffset(fn, rf, e.operands[1], unclobberedBaseReads, depth + 1)) {
-        return std::pair{base->first, base->second + static_cast<int64_t>(c)};
+        const uint64_t rhs = static_cast<uint64_t>(base->second);
+        return std::pair{base->first, static_cast<int64_t>(rhs + c)};
       }
     }
   }
@@ -132,6 +155,10 @@ struct NodeKey {
   /// Sorted root register indices from `stateSlots` whose values were
   /// overwritten along the path reaching this node.
   std::vector<uint32_t> clobberedBaseRegs;
+  /// Sorted `(slotIdx, widthBits)` for active `stateSlots` whose known stored
+  /// width is narrower than 64 bits, preventing narrow-store and full-store
+  /// paths from merging into one specialized block.
+  std::vector<std::pair<uint32_t, uint16_t>> narrowSlotWidths;
 
   friend bool operator==(const NodeKey&, const NodeKey&) = default;
 };
@@ -143,14 +170,46 @@ struct NodeKeyHash {
     for (const uint32_t r : k.clobberedBaseRegs) {
       h ^= std::hash<uint32_t>{}(r) + 0x9e3779b9 + (h << 6) + (h >> 2);
     }
+    for (const auto& [slotIdx, width] : k.narrowSlotWidths) {
+      const uint64_t packed = (static_cast<uint64_t>(slotIdx) << 16) | width;
+      h ^= std::hash<uint64_t>{}(packed) + 0x9e3779b9 + (h << 6) + (h >> 2);
+    }
     return h;
   }
 };
 
 struct PathState {
   SpecializerState state;
+  /// Known stored bit width (`1..64`) per active entry in `state.slotValues`.
+  /// Entries omitted here (e.g. seeded via `initialState`) default to 64 bits.
+  std::unordered_map<uint32_t, uint16_t> slotWidths;
   std::vector<uint32_t> clobberedBaseRegs;
 };
+
+[[nodiscard]] uint16_t slotWidthBits(const PathState& ps, uint32_t slotIdx) noexcept {
+  if (const auto it = ps.slotWidths.find(slotIdx); it != ps.slotWidths.end()) {
+    return it->second;
+  }
+  return 64;
+}
+
+[[nodiscard]] std::vector<std::pair<uint32_t, uint16_t>> collectNarrowSlotWidths(
+    const PathState& ps) {
+  std::vector<std::pair<uint32_t, uint16_t>> out;
+  for (const auto& [slotIdx, width] : ps.slotWidths) {
+    if (width < 64 && ps.state.slotValues.contains(slotIdx)) {
+      out.emplace_back(slotIdx, width);
+    }
+  }
+  std::sort(out.begin(), out.end());
+  return out;
+}
+
+[[nodiscard]] NodeKey makeNodeKey(const il::RegisterFile& rf, const SpecializerOptions& opts,
+                                  uint32_t blockIdx, uint64_t pc, const PathState& ps) {
+  return NodeKey{blockIdx, computeKey(rf, opts, pc, ps.state), ps.clobberedBaseRegs,
+                 collectNarrowSlotWidths(ps)};
+}
 
 /// Rebuilds an expression in `outFn`, substituting concrete register/value
 /// constants where known and preserving symbolic expressions otherwise, then
@@ -268,13 +327,13 @@ Result<std::unique_ptr<il::Function>> Specializer::run(const il::Function& input
   const il::RegisterFile& rf = input.registers();
   std::unordered_set<uint32_t> stateRoots;
   for (const il::RegId r : options.stateRegs) {
-    if (r.valid()) {
+    if (rf.contains(r)) {
       stateRoots.insert(rf.rootOf(r).index());
     }
   }
   std::unordered_set<uint32_t> slotBaseRoots;
   for (const StateSlot& slot : options.stateSlots) {
-    if (slot.baseReg.valid()) {
+    if (rf.contains(slot.baseReg)) {
       slotBaseRoots.insert(rf.rootOf(slot.baseReg).index());
     }
   }
@@ -290,7 +349,7 @@ Result<std::unique_ptr<il::Function>> Specializer::run(const il::Function& input
     }
     for (uint32_t i = 0; i < options.stateSlots.size(); ++i) {
       const StateSlot& slot = options.stateSlots[i];
-      if (slot.baseReg.valid() &&
+      if (rf.contains(slot.baseReg) &&
           rf.rootOf(slot.baseReg).index() == matched->first &&
           slot.offset == matched->second) {
         return i;
@@ -314,6 +373,7 @@ Result<std::unique_ptr<il::Function>> Specializer::run(const il::Function& input
       }
     }
     projected.state.slotValues = full.state.slotValues;
+    projected.slotWidths = full.slotWidths;
     projected.clobberedBaseRegs = full.clobberedBaseRegs;
     return projected;
   };
@@ -361,14 +421,14 @@ Result<std::unique_ptr<il::Function>> Specializer::run(const il::Function& input
       writeRegWithViews(rf, reg, val, normalizedInitial.state);
     }
   }
-  const NodeKey entryKey{
-      input.entryBlock().index(),
-      computeKey(rf, options, input.block(input.entryBlock()).va, normalizedInitial.state),
-      normalizedInitial.clobberedBaseRegs};
+  const NodeKey entryKey = makeNodeKey(
+      rf, options, input.entryBlock().index(),
+      input.block(input.entryBlock()).va, normalizedInitial);
   (void)getOrCreateOutBlock(entryKey, normalizedInitial, /*isEntry=*/true);
 
   std::size_t visitedCount = 0;
   while (!worklist.empty()) {
+    obs::checkpoint("specializer");
     if (++visitedCount > options.maxNodes) {
       return err(DiagCode::AnalysisLimit,
                  "Specializer exceeded maxNodes ({})", options.maxNodes);
@@ -412,7 +472,7 @@ Result<std::unique_ptr<il::Function>> Specializer::run(const il::Function& input
             }
           }
           const il::ValueId v = outFn->appendReadReg(outBlock, op.va, op.reg());
-          if (op.reg().valid() && !rf[op.reg()].isSubRegister()) {
+          if (rf.contains(op.reg()) && !rf[op.reg()].isSubRegister()) {
             const uint32_t rootIdx = rf.rootOf(op.reg()).index();
             if (slotBaseRoots.contains(rootIdx) &&
                 !isBaseClobbered(pathState.clobberedBaseRegs, rootIdx)) {
@@ -425,13 +485,18 @@ Result<std::unique_ptr<il::Function>> Specializer::run(const il::Function& input
         case il::OpCode::WriteReg: {
           const il::ExprId val =
               cloneAndFoldExpr(input, *outFn, operands[0], valueMap, exprMemo);
+          if (!rf.contains(op.reg())) {
+            outFn->appendWriteReg(outBlock, op.va, op.reg(), val);
+            break;
+          }
           const il::RegId root = rf.rootOf(op.reg());
           if (slotBaseRoots.contains(root.index())) {
             markBaseClobbered(pathState.clobberedBaseRegs, root.index());
             for (uint32_t i = 0; i < options.stateSlots.size(); ++i) {
-              if (options.stateSlots[i].baseReg.valid() &&
+              if (rf.contains(options.stateSlots[i].baseReg) &&
                   rf.rootOf(options.stateSlots[i].baseReg).index() == root.index()) {
                 state.slotValues.erase(i);
+                pathState.slotWidths.erase(i);
               }
             }
           }
@@ -472,10 +537,11 @@ Result<std::unique_ptr<il::Function>> Specializer::run(const il::Function& input
               break;
             }
           }
-          if (op.type.isScalarInteger()) {
+          if (op.type.isScalarInteger() && op.type.bits() >= 1 && op.type.bits() <= 64) {
             if (const auto slotIdx = matchStateSlot(addr, unclobberedBaseReads)) {
               if (const auto it = state.slotValues.find(*slotIdx);
-                  it != state.slotValues.end()) {
+                  it != state.slotValues.end() &&
+                  op.type.bits() <= slotWidthBits(pathState, *slotIdx)) {
                 valueMap[op.result.index()] =
                     outFn->constant(op.type, zeroExtend(it->second, op.type.bits()));
                 break;
@@ -491,12 +557,38 @@ Result<std::unique_ptr<il::Function>> Specializer::run(const il::Function& input
               cloneAndFoldExpr(input, *outFn, operands[0], valueMap, exprMemo);
           const il::ExprId val =
               cloneAndFoldExpr(input, *outFn, operands[1], valueMap, exprMemo);
-          if (const auto slotIdx = matchStateSlot(addr, unclobberedBaseReads)) {
-            uint64_t c = 0;
-            if (op.type.isScalarInteger() && outFn->asConstant(val, c)) {
-              state.slotValues[*slotIdx] = zeroExtend(c, op.type.bits());
-            } else {
-              state.slotValues.erase(*slotIdx);
+          if (!options.stateSlots.empty()) {
+            if (const auto matched =
+                    matchBaseRegOffset(*outFn, rf, addr, unclobberedBaseReads)) {
+              const uint64_t storeBytes = std::max<uint64_t>(
+                  1, (static_cast<uint64_t>(op.type.bits()) + 7) / 8);
+              uint64_t c = 0;
+              const bool isScalarConst = op.type.isScalarInteger() &&
+                                         op.type.bits() >= 1 && op.type.bits() <= 64 &&
+                                         outFn->asConstant(val, c);
+              for (uint32_t i = 0; i < options.stateSlots.size(); ++i) {
+                const StateSlot& slot = options.stateSlots[i];
+                if (!rf.contains(slot.baseReg) ||
+                    rf.rootOf(slot.baseReg).index() != matched->first) {
+                  continue;
+                }
+                if (slot.offset == matched->second) {
+                  if (isScalarConst) {
+                    state.slotValues[i] = zeroExtend(c, op.type.bits());
+                    pathState.slotWidths[i] = static_cast<uint16_t>(op.type.bits());
+                  } else {
+                    state.slotValues.erase(i);
+                    pathState.slotWidths.erase(i);
+                  }
+                } else if (state.slotValues.contains(i)) {
+                  const uint64_t slotBytes = std::max<uint64_t>(
+                      1, (static_cast<uint64_t>(slotWidthBits(pathState, i)) + 7) / 8);
+                  if (rangesOverlap(matched->second, storeBytes, slot.offset, slotBytes)) {
+                    state.slotValues.erase(i);
+                    pathState.slotWidths.erase(i);
+                  }
+                }
+              }
             }
           }
           outFn->appendStore(outBlock, op.va, op.type, addr, val);
@@ -548,10 +640,8 @@ Result<std::unique_ptr<il::Function>> Specializer::run(const il::Function& input
             break;
           }
           const PathState outState = projectEdgeState(pathState);
-          const NodeKey nextKey{
-              tgt.index(),
-              computeKey(rf, options, input.block(tgt).va, outState.state),
-              outState.clobberedBaseRegs};
+          const NodeKey nextKey =
+              makeNodeKey(rf, options, tgt.index(), input.block(tgt).va, outState);
           const il::BlockId nextOut = getOrCreateOutBlock(nextKey, outState);
           outFn->appendBranch(outBlock, op.va, nextOut);
           terminated = true;
@@ -572,22 +662,16 @@ Result<std::unique_ptr<il::Function>> Specializer::run(const il::Function& input
               break;
             }
             const PathState outState = projectEdgeState(pathState);
-            const NodeKey nextKey{
-                chosen.index(),
-                computeKey(rf, options, input.block(chosen).va, outState.state),
-                outState.clobberedBaseRegs};
+            const NodeKey nextKey =
+                makeNodeKey(rf, options, chosen.index(), input.block(chosen).va, outState);
             const il::BlockId nextOut = getOrCreateOutBlock(nextKey, outState);
             outFn->appendBranch(outBlock, op.va, nextOut);
           } else {
             const PathState outState = projectEdgeState(pathState);
-            const NodeKey tKey{
-                tgts[0].index(),
-                computeKey(rf, options, input.block(tgts[0]).va, outState.state),
-                outState.clobberedBaseRegs};
-            const NodeKey fKey{
-                tgts[1].index(),
-                computeKey(rf, options, input.block(tgts[1]).va, outState.state),
-                outState.clobberedBaseRegs};
+            const NodeKey tKey =
+                makeNodeKey(rf, options, tgts[0].index(), input.block(tgts[0]).va, outState);
+            const NodeKey fKey =
+                makeNodeKey(rf, options, tgts[1].index(), input.block(tgts[1]).va, outState);
             const il::BlockId tOut = getOrCreateOutBlock(tKey, outState);
             const il::BlockId fOut = getOrCreateOutBlock(fKey, outState);
             outFn->appendCondBranch(outBlock, op.va, cond, tOut, fOut);
@@ -603,9 +687,8 @@ Result<std::unique_ptr<il::Function>> Specializer::run(const il::Function& input
           if (outFn->asConstant(targetExpr, targetVa)) {
             const il::BlockId tgt = input.blockAt(targetVa);
             if (tgt.valid()) {
-              const NodeKey nextKey{tgt.index(),
-                                    computeKey(rf, options, targetVa, outState.state),
-                                    outState.clobberedBaseRegs};
+              const NodeKey nextKey =
+                  makeNodeKey(rf, options, tgt.index(), targetVa, outState);
               const il::BlockId nextOut = getOrCreateOutBlock(nextKey, outState);
               outFn->appendBranch(outBlock, op.va, nextOut);
               terminated = true;
@@ -614,10 +697,8 @@ Result<std::unique_ptr<il::Function>> Specializer::run(const il::Function& input
           }
           std::vector<il::BlockId> outTgts;
           for (const il::BlockId t : input.targets(op)) {
-            const NodeKey nextKey{
-                t.index(),
-                computeKey(rf, options, input.block(t).va, outState.state),
-                outState.clobberedBaseRegs};
+            const NodeKey nextKey =
+                makeNodeKey(rf, options, t.index(), input.block(t).va, outState);
             outTgts.push_back(getOrCreateOutBlock(nextKey, outState));
           }
           const il::OpId br = outFn->appendIndirectBranch(outBlock, op.va, targetExpr);
