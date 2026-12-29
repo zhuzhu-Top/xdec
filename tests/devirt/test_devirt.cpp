@@ -474,3 +474,114 @@ TEST_CASE("Specializer does not attempt to intern Flags-typed constants",
   auto spec = Specializer::run(**raw, SpecializerOptions{});
   REQUIRE(spec.hasValue());
 }
+
+TEST_CASE("Specializer tracks stateSlots per path even when epilogue or another path writes baseReg",
+          "[devirt][specializer]") {
+  RegisterFile rf;
+  const RegId x0 = rf.add("x0", 64, RegClass::General);
+  const RegId x1 = rf.add("x1", 64, RegClass::General);
+  const RegId sp = rf.add("sp", 64, RegClass::StackPointer);
+  const RegId ctx = rf.add("x25", 64, RegClass::General);
+  const RegId pc = rf.add("x21", 64, RegClass::General);
+
+  SECTION("epilogue and unreachable handler writing baseReg do not disable stateSlots") {
+    FunctionBuilder b(Arch::Custom64, rf, 0x1000, "epilogue_restores_base");
+    const BlockId b0 = b.createBlock(0x1000);
+    const BlockId b1 = b.createBlock(0x1020);
+    const BlockId bEpilogue = b.createBlock(0x1040);
+    const BlockId bUnrelated = b.createBlock(0x1060);
+
+    b.setInsertPoint(b0);
+    b.store(64, b.add(b.readReg(ctx), b.i64(0x78)), b.i64(0x1040));
+    (void)b.call(b.i64(0x9000), {});
+    b.branch(b1);
+
+    b.setInsertPoint(b1);
+    b.writeReg(pc, b.load(64, b.add(b.readReg(ctx), b.i64(0x78))));
+    b.indirectBranch(b.readReg(pc));
+
+    // Epilogue restores callee-saved x25 from stack right before returning.
+    b.setInsertPoint(bEpilogue);
+    b.writeReg(x0, b.i64(123));
+    b.writeReg(ctx, b.load(64, b.add(b.readReg(sp), b.i64(0x30))));
+    b.ret();
+
+    // Unrelated extra_entry handler also overwrites x25.
+    b.setInsertPoint(bUnrelated);
+    b.writeReg(ctx, b.i64(0x2000));
+    b.ret();
+
+    auto raw = b.finalize(Maturity::Cfg);
+    REQUIRE(raw.hasValue());
+
+    SpecializerOptions opts;
+    opts.stateRegs = {pc};
+    opts.stateSlots = {xdec::devirt::StateSlot{ctx, 0x78}};
+    auto spec = Specializer::run(**raw, opts);
+    REQUIRE(spec.hasValue());
+
+    bool sawIndirect = false;
+    bool sawReturn = false;
+    for (const BlockId bid : (*spec)->blockHandles()) {
+      for (const auto oid : (*spec)->block(bid).ops) {
+        const auto code = (*spec)->op(oid).code;
+        sawIndirect |= (code == il::OpCode::IndirectBranch);
+        sawReturn |= (code == il::OpCode::Return);
+      }
+    }
+    CHECK_FALSE(sawIndirect);
+    CHECK(sawReturn);
+  }
+
+  SECTION("mid-path write to baseReg invalidates stateSlots only on that path") {
+    FunctionBuilder b(Arch::Custom64, rf, 0x1000, "clobber_one_arm");
+    const BlockId b0 = b.createBlock(0x1000);
+    const BlockId bClean = b.createBlock(0x1020);
+    const BlockId bClobber = b.createBlock(0x1060);
+    const BlockId bDone = b.createBlock(0x1040);
+
+    b.setInsertPoint(b0);
+    b.store(64, b.add(b.readReg(ctx), b.i64(0x78)), b.i64(0x1040));
+    b.condBranch(b.cmp(ExprOp::CmpEq, b.readReg(x0), b.i64(0)), bClean, bClobber);
+
+    // Clean arm: x25 untouched -> [x25 + 0x78] folds to 0x1040 -> bDone.
+    b.setInsertPoint(bClean);
+    b.writeReg(pc, b.load(64, b.add(b.readReg(ctx), b.i64(0x78))));
+    b.indirectBranch(b.readReg(pc));
+
+    // Clobbered arm: x25 overwritten with x1 -> [x25 + 0x78] MUST NOT fold to 0x1040.
+    b.setInsertPoint(bClobber);
+    b.writeReg(ctx, b.readReg(x1));
+    b.writeReg(pc, b.load(64, b.add(b.readReg(ctx), b.i64(0x78))));
+    b.indirectBranch(b.readReg(pc));
+
+    b.setInsertPoint(bDone);
+    b.writeReg(x0, b.i64(123));
+    b.ret();
+
+    auto raw = b.finalize(Maturity::Cfg);
+    REQUIRE(raw.hasValue());
+
+    SpecializerOptions opts;
+    opts.stateRegs = {pc};
+    opts.stateSlots = {xdec::devirt::StateSlot{ctx, 0x78}};
+    auto spec = Specializer::run(**raw, opts);
+    REQUIRE(spec.hasValue());
+
+    unsigned indirectCount = 0;
+    unsigned returnCount = 0;
+    for (const BlockId bid : (*spec)->blockHandles()) {
+      for (const auto oid : (*spec)->block(bid).ops) {
+        const auto code = (*spec)->op(oid).code;
+        if (code == il::OpCode::IndirectBranch) {
+          ++indirectCount;
+        } else if (code == il::OpCode::Return) {
+          ++returnCount;
+        }
+      }
+    }
+    // Clean arm folded directly to bDone (1 Return); clobbered arm stayed unresolved (1 IndirectBranch).
+    CHECK(returnCount == 1);
+    CHECK(indirectCount == 1);
+  }
+}
