@@ -316,3 +316,89 @@ TEST_CASE("decompileFromIL respects partial overlay contents and immutability",
     CHECK(result->cSource.find("0x44bbaa11") != std::string::npos);
   }
 }
+
+TEST_CASE("decompileFromIL settles chained indirect branches and honors sealUnresolvedBranches",
+          "[decompile][from-il][resolve]") {
+  RegisterFile rf;
+  const RegId r0 = rf.add("r0", 64, RegClass::General);
+  const RegId r1 = rf.add("r1", 64, RegClass::General);
+  const RegId r2 = rf.add("r2", 64, RegClass::General);
+  const RegId r3 = rf.add("r3", 64, RegClass::General);
+
+  AbiSpec abi;
+  abi.name = "settle-64";
+  abi.intArgRegs = {r0, r3};
+  abi.intRetRegs = {r0};
+
+  auto buildCase = [&]() {
+    FunctionBuilder b(Arch::Custom64, rf, 0x1000, "settle_and_seal");
+    const BlockId entry = b.createBlock(0x1000);
+    const BlockId hop1 = b.createBlock(0x1020);
+    const BlockId hop2 = b.createBlock(0x1040);
+    const BlockId retBlk = b.createBlock(0x1060);
+    const BlockId unresBlk = b.createBlock(0x1080);
+
+    // Round 1: resolves `brind r1` -> hop1 (0x1020).
+    b.setInsertPoint(entry);
+    b.setCurrentVa(0x1000);
+    b.writeReg(r1, b.i64(0x1020));
+    b.indirectBranch(b.readReg(r1));
+
+    // Round 2: requires SSA propagation of `r1 = 0x1020` from entry into hop1
+    // to resolve `brind (r1 + 0x20)` -> hop2 (0x1040).
+    b.setInsertPoint(hop1);
+    b.setCurrentVa(0x1020);
+    b.writeReg(r2, b.add(b.readReg(r1), b.i64(0x20)));
+    b.indirectBranch(b.readReg(r2));
+
+    // Reached after two settle rounds: one clean return arm, one genuinely
+    // unresolvable indirect branch arm (`brind r3`).
+    b.setInsertPoint(hop2);
+    b.setCurrentVa(0x1040);
+    b.condBranch(b.cmp(ExprOp::CmpEq, b.readReg(r0), b.i64(0)), retBlk, unresBlk);
+
+    b.setInsertPoint(retBlk);
+    b.setCurrentVa(0x1060);
+    b.writeReg(r0, b.i64(0x77));
+    b.ret();
+
+    b.setInsertPoint(unresBlk);
+    b.setCurrentVa(0x1080);
+    b.indirectBranch(b.readReg(r3));
+
+    auto built = b.finalize(Maturity::Cfg);
+    REQUIRE(built.hasValue());
+    return std::move(*built);
+  };
+
+  xdec::pass::Registry registry;
+  xdec::passes::registerBuiltinPasses(registry);
+
+  xdec::MemoryFacts facts;
+  facts.executable = [](uint64_t va) { return va >= 0x1000 && va < 0x1100; };
+
+  SECTION("sealUnresolvedBranches=true settles chained targets and seals remaining hole") {
+    DecompileFromILOptions opts;
+    opts.abi = abi;
+    opts.memoryFacts = facts;
+    opts.sealUnresolvedBranches = true;
+
+    auto res = decompileFromIL(buildCase(), registry, opts);
+    const std::string errStr = res ? std::string{} : res.error().format();
+    INFO(errStr);
+    REQUIRE(res.hasValue());
+    INFO(res->cSource);
+    CHECK(res->cSource.find("0x77") != std::string::npos);
+    CHECK(res->cSource.find("__xdec_unimplemented") != std::string::npos);
+  }
+
+  SECTION("sealUnresolvedBranches=false fails verification on remaining unresolved branch") {
+    DecompileFromILOptions opts;
+    opts.abi = abi;
+    opts.memoryFacts = facts;
+    opts.sealUnresolvedBranches = false;
+
+    auto res = decompileFromIL(buildCase(), registry, opts);
+    CHECK_FALSE(res.hasValue());
+  }
+}
